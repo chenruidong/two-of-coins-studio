@@ -371,8 +371,24 @@
     const next = JSON.parse(JSON.stringify(project));
     const existing = Array.isArray(next.sync?.collapsedRanges) ? next.sync.collapsedRanges : [];
     const existingGaps = Array.isArray(next.sync?.insertedGaps) ? next.sync.insertedGaps : [];
+    const openings = syncedOpeningRanges(next.sync);
     const masterParts = timelineToMasterRanges(existing, spans, existingGaps);
     next.sync.collapsedRanges = mergeRanges([...existing, ...masterParts]);
+    if (existingGaps.length) {
+      const updatedGaps = [];
+      for (const o of openings) {
+        let overlap = 0;
+        for (const s of spans) {
+          if (s.end <= o.start + EPS) continue;
+          if (s.start >= o.end - EPS) break;
+          overlap += Math.max(0, Math.min(o.end, s.end) - Math.max(o.start, s.start));
+        }
+        const rem = o.duration - overlap;
+        if (rem > 0.001) updatedGaps.push({ at: o.at, duration: rem });
+      }
+      if (updatedGaps.length) next.sync.insertedGaps = updatedGaps;
+      else delete next.sync.insertedGaps;
+    }
     const syncedIds = new Set(projectTracks(next).filter(t => t.role === 'speaker' || t.role === 'reference').map(t => t.id));
     const deleteSpecs = [];
     for (const trackId of syncedIds) {
@@ -494,31 +510,27 @@
 
     return validate(next);
   }
-  function findFillerOnlySilences(projectAfterFillerRemoval, removedFillerRanges, options = {}) {
-    if (!Array.isArray(removedFillerRanges) || !removedFillerRanges.length) return [];
-    const tracks = projectTracks(projectAfterFillerRemoval);
+  function protectedSilenceRanges(project, options = {}) {
+    const tracks = projectTracks(project);
     const activeSpeakers = tracks.filter(t => t.role === 'speaker' && !t.muted);
     const activeSpeakerIds = new Set(activeSpeakers.map(t => t.id));
-    if (!activeSpeakerIds.size) return [];
+    if (!activeSpeakerIds.size) return { activeSpeakerIds, mergedOccupied: [] };
     const wordPad = Number.isFinite(options.wordPad) ? options.wordPad : 0.03;
-    const minCollapseDuration = Number.isFinite(options.minCollapseDuration) ? options.minCollapseDuration : 0.05;
-    const maxBridgeGap = Number.isFinite(options.maxBridgeGap) ? options.maxBridgeGap : 0.35;
     const occupied = [];
-    for (const w of projectWords(projectAfterFillerRemoval)) {
+    for (const w of projectWords(project)) {
       if (!activeSpeakerIds.has(w.track)) continue;
       occupied.push({ start: Math.max(0, w.start - wordPad), end: w.end + wordPad });
     }
-    const useProcessedPeaks = Boolean(projectAfterFillerRemoval.audioProcessing?.enabled);
-    const sourceMap = new Map((projectAfterFillerRemoval.sources || []).map(s => [s.id, s]));
+    const useProcessedPeaks = Boolean(project.audioProcessing?.enabled);
     const sourceThresholds = new Map();
-    for (const s of projectAfterFillerRemoval.sources || []) {
+    for (const s of project.sources || []) {
       const peaks = (useProcessedPeaks && Array.isArray(s.processedPeaks) && s.processedPeaks.length) ? s.processedPeaks : s.peaks;
       if (!Array.isArray(peaks) || !peaks.length) continue;
       const sorted = [...peaks].sort((a, b) => a - b);
       const p95 = sorted[Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * 0.95))] || 0;
       sourceThresholds.set(s.id, { peaks, pps: peaks.length / s.duration, threshold: Math.max(0.02, p95 * 0.14) });
     }
-    for (const c of projectAfterFillerRemoval.clips || []) {
+    for (const c of project.clips || []) {
       if (!activeSpeakerIds.has(c.track) || c.kind === 'silence') continue;
       const info = sourceThresholds.get(c.sourceId);
       if (!info) continue;
@@ -539,7 +551,26 @@
         occupied.push({ start: Math.max(c.start, runStart - wordPad), end: c.start + c.duration });
       }
     }
-    const mergedOccupied = mergeRanges(occupied);
+    // Protect intentional synced openings and any transition music on separate music tracks.
+    if (options.protectMusic !== false) {
+      for (const gap of syncedOpeningRanges(project.sync)) {
+        occupied.push({ start: gap.start, end: gap.end });
+      }
+      const musicTrackIds = new Set(tracks.filter(t => t.role === 'music' && !t.muted).map(t => t.id));
+      for (const c of project.clips || []) {
+        if (musicTrackIds.has(c.track) && c.kind !== 'silence' && c.duration > EPS) {
+          occupied.push({ start: c.start, end: c.start + c.duration });
+        }
+      }
+    }
+    return { activeSpeakerIds, mergedOccupied: mergeRanges(occupied) };
+  }
+  function findFillerOnlySilences(projectAfterFillerRemoval, removedFillerRanges, options = {}) {
+    if (!Array.isArray(removedFillerRanges) || !removedFillerRanges.length) return [];
+    const minCollapseDuration = Number.isFinite(options.minCollapseDuration) ? options.minCollapseDuration : 0.05;
+    const maxBridgeGap = Number.isFinite(options.maxBridgeGap) ? options.maxBridgeGap : 0.35;
+    const { activeSpeakerIds, mergedOccupied } = protectedSilenceRanges(projectAfterFillerRemoval, options);
+    if (!activeSpeakerIds.size) return [];
     const sortedCandidates = mergeRanges(removedFillerRanges.map(r => ({ start: Math.max(0, r.start), end: r.end })));
     if (!sortedCandidates.length) return [];
     const bridged = [sortedCandidates[0]];
@@ -566,6 +597,36 @@
       if (cand.end - cursor >= minCollapseDuration) collapse.push({ start: cursor, end: cand.end });
     }
     return mergeRanges(collapse);
+  }
+  function findCollapsibleEditGaps(project, options = {}) {
+    if (!isSyncLocked(project)) return [];
+    const tracks = projectTracks(project);
+    const sources = new Map((project.sources || []).map(s => [s.id, s]));
+    const editGaps = [];
+    for (const t of tracks) {
+      if (t.role !== 'speaker' || t.muted) continue;
+      const source = sources.get(t.sourceId);
+      if (!source || !Number.isFinite(t.syncOffset)) continue;
+      const startMaster = Math.max(0, t.syncOffset);
+      const endMaster = t.syncOffset + source.duration;
+      if (endMaster <= startMaster + EPS) continue;
+      const extentStart = masterToTimeline(project.sync, startMaster);
+      const extentEnd = masterToTimeline(project.sync, endMaster);
+      if (extentEnd <= extentStart + EPS) continue;
+      const covered = mergeRanges(
+        (project.clips || [])
+          .filter(c => c.track === t.id)
+          .map(c => ({ start: Math.max(extentStart, c.start), end: Math.min(extentEnd, c.start + c.duration) }))
+      );
+      let cursor = extentStart;
+      for (const cov of covered) {
+        if (cov.start > cursor + EPS) editGaps.push({ start: cursor, end: cov.start });
+        cursor = Math.max(cursor, cov.end);
+      }
+      if (extentEnd > cursor + EPS) editGaps.push({ start: cursor, end: extentEnd });
+    }
+    if (!editGaps.length) return [];
+    return findFillerOnlySilences(project, editGaps, options);
   }
   function createMultiSpeakerProject({ name = 'Untitled episode', sources = [], alignments = [], method = 'clap', referenceSourceId = null, musicSources = [], trimPreRoll = false } = {}) {
     if (!Array.isArray(alignments) || alignments.length < 2) {
@@ -676,7 +737,12 @@
     });
     return trimPreRoll ? trimSyncedPreRoll(project) : project;
   }
-  function renderableClips(project, { forExport = false } = {}) {
+  function monitorEntryFor(monitor, trackId) {
+    if (!monitor) return null;
+    if (monitor instanceof Map) return monitor.get(trackId) || monitor.get(String(trackId)) || null;
+    return monitor[trackId] ?? monitor[String(trackId)] ?? null;
+  }
+  function renderableClips(project, { forExport = false, monitor = null } = {}) {
     const tracks = projectTracks(project);
     const trackMap = new Map(tracks.map(t => [t.id, t]));
     const hasSolo = !forExport && tracks.some(t => t.solo);
@@ -689,11 +755,13 @@
         if (t.muted) return false;
         return true;
       }
+      const mon = monitorEntryFor(monitor, t.id);
+      if (mon?.muted) return false;
       if (hasSolo) return Boolean(t.solo);
       return !t.muted;
     }).map(c => ({ ...c }));
   }
-  function renderableTracks(project, { forExport = false, timeOffset = 0 } = {}) {
+  function renderableTracks(project, { forExport = false, timeOffset = 0, monitor = null } = {}) {
     const tracks = projectTracks(project);
     const hasSolo = !forExport && tracks.some(t => t.solo);
     return tracks.filter(t => {
@@ -703,14 +771,22 @@
         if (t.muted) return false;
         return true;
       }
+      const mon = monitorEntryFor(monitor, t.id);
+      if (mon?.muted) return false;
       if (hasSolo) return Boolean(t.solo);
       return !t.muted;
-    }).map(t => ({
-      id: t.id,
-      gain: Number.isFinite(t.gain) ? t.gain : 1,
-      timeOffset: Number.isFinite(timeOffset) ? timeOffset : 0,
-      volumeRegions: Array.isArray(t.volumeRegions) ? t.volumeRegions.map(r => ({ ...r })) : []
-    }));
+    }).map(t => {
+      const baseGain = Number.isFinite(t.gain) ? t.gain : 1;
+      const mon = forExport ? null : monitorEntryFor(monitor, t.id);
+      const monGain = mon && Number.isFinite(mon.gain) ? Math.max(0, Math.min(2, mon.gain)) : 1;
+      const effectiveGain = forExport ? baseGain : Math.min(4, Math.max(0, baseGain * monGain));
+      return {
+        id: t.id,
+        gain: effectiveGain,
+        timeOffset: Number.isFinite(timeOffset) ? timeOffset : 0,
+        volumeRegions: Array.isArray(t.volumeRegions) ? t.volumeRegions.map(r => ({ ...r })) : []
+      };
+    });
   }
   function deleteProjectRanges(project, ranges) {
     if (!isSyncLocked(project)) {
@@ -1163,6 +1239,6 @@
     }
     return p;
   }
-  const api={uid,DEFAULT_COLORS,DEFAULT_VOLUME_RAMP,magicFillerLabels,collapsedBefore,insertedBefore,masterToTimeline,syncedOpeningRanges,timelineToMasterPoint,regionMultiplierAt,trackGainAt,projectTracks,ensureProjectTracks,remapVolumeRegionsForRemovals,remapVolumeRegionsForGap,isFreeTrack,ensureMusicTrack,setTrackGain,upsertTrackVolumeRegion,removeTrackVolumeRegion,isMultiSpeaker,isSyncLocked,isSyncedTrack,validTrackIds,assertSyncEditAllowed,trimSyncedPreRoll,collapseSyncedRanges,splitSpeakersAndOpenGap,findFillerOnlySilences,createMultiSpeakerProject,renderableClips,renderableTracks,deleteProjectRanges,normalizeClip,clipGain,trimClip,placeOnFreeTrack,insertionPoint,moveClip,pasteClip,insertSilence,duration,mergeRanges,deleteRanges,split,projectWords,wordIndex,wordsIn,sentences,labels,findMatches,isMatchLocked,filterUnlockedMatches,setWordsLocked,mergeMatchProposals,exportSubtitles,searchable,validate};
+  const api={uid,DEFAULT_COLORS,DEFAULT_VOLUME_RAMP,magicFillerLabels,collapsedBefore,insertedBefore,masterToTimeline,syncedOpeningRanges,timelineToMasterPoint,regionMultiplierAt,trackGainAt,projectTracks,ensureProjectTracks,remapVolumeRegionsForRemovals,remapVolumeRegionsForGap,isFreeTrack,ensureMusicTrack,setTrackGain,upsertTrackVolumeRegion,removeTrackVolumeRegion,isMultiSpeaker,isSyncLocked,isSyncedTrack,validTrackIds,assertSyncEditAllowed,trimSyncedPreRoll,collapseSyncedRanges,splitSpeakersAndOpenGap,findFillerOnlySilences,findCollapsibleEditGaps,createMultiSpeakerProject,renderableClips,renderableTracks,deleteProjectRanges,normalizeClip,clipGain,trimClip,placeOnFreeTrack,insertionPoint,moveClip,pasteClip,insertSilence,duration,mergeRanges,deleteRanges,split,projectWords,wordIndex,wordsIn,sentences,labels,findMatches,isMatchLocked,filterUnlockedMatches,setWordsLocked,mergeMatchProposals,exportSubtitles,searchable,validate};
   if(typeof module!=='undefined')module.exports=api;else root.StudioCore=api;
 })(typeof window!=='undefined'?window:this);
