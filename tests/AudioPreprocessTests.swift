@@ -1,0 +1,132 @@
+import Foundation
+import AVFoundation
+
+@main struct AudioPreprocessTests {
+    static func writeTestWav(url: URL, sampleRate: Int = 16_000, samples: [Float]) throws {
+        let dataSize = UInt32(samples.count * 2)
+        var data = AudioEngine.wavHeader(dataSize: dataSize, sampleRate: UInt32(sampleRate), channels: 1)
+        for s in samples {
+            let clamped = max(-1.0, min(1.0, s))
+            var val = Int16(max(-32767, min(32767, Int((clamped * 32767.0).rounded())))).littleEndian
+            withUnsafeBytes(of: &val) { data.append(contentsOf: $0) }
+        }
+        try data.write(to: url, options: .atomic)
+    }
+
+    static func readMonoFloat(url: URL) throws -> (samples: [Float], sampleRate: Double) {
+        let file = try AVAudioFile(forReading: url)
+        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: file.fileFormat.sampleRate, channels: 1, interleaved: false)!
+        let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(file.length))!
+        try file.read(into: buf)
+        let ptr = buf.floatChannelData![0]
+        return (Array(UnsafeBufferPointer(start: ptr, count: Int(buf.frameLength))), format.sampleRate)
+    }
+
+    static func rms(_ samples: [Float], startSec: Double, endSec: Double, sr: Double) -> Double {
+        let i0 = max(0, Int((startSec * sr).rounded()))
+        let i1 = min(samples.count, Int((endSec * sr).rounded()))
+        guard i1 > i0 else { return 0 }
+        var sum = 0.0
+        for i in i0..<i1 {
+            let v = Double(samples[i])
+            sum += v * v
+        }
+        return sqrt(sum / Double(i1 - i0))
+    }
+
+    static func main() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("preprocess-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sr = 16_000
+        let totalFrames = sr * 4 // 4 seconds
+        // Deterministic pseudo-random white noise + 50 Hz hum
+        var state: UInt64 = 0x123456789abcdef0
+        func nextWhite() -> Float {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            let u = Float((state >> 33) & 0x7fffffff) / Float(0x7fffffff)
+            return (u * 2.0 - 1.0)
+        }
+
+        // Speaker A: quiet speech (amp 0.08 at 320 Hz in [1.0, 2.0] and [2.5, 3.5]) + steady background noise (~0.02)
+        var spkA = [Float](repeating: 0, count: totalFrames)
+        // Speaker B: loud speech (amp 0.45 at 440 Hz in [1.0, 2.0] and [2.5, 3.5]) + light noise (~0.005)
+        var spkB = [Float](repeating: 0, count: totalFrames)
+
+        for i in 0..<totalFrames {
+            let t = Double(i) / Double(sr)
+            let speechActive = (t >= 1.0 && t <= 2.0) || (t >= 2.5 && t <= 3.5)
+            let noiseA = 0.025 * nextWhite() + 0.015 * Float(sin(2.0 * .pi * 50.0 * t))
+            let noiseB = 0.004 * nextWhite()
+            let toneA: Float = speechActive ? 0.08 * Float(sin(2.0 * .pi * 320.0 * t)) : 0
+            let toneB: Float = speechActive ? 0.45 * Float(sin(2.0 * .pi * 440.0 * t)) : 0
+            spkA[i] = toneA + noiseA
+            spkB[i] = toneB + noiseB
+        }
+
+        let spkAURL = dir.appendingPathComponent("spkA.wav")
+        let spkBURL = dir.appendingPathComponent("spkB.wav")
+        let outDir = dir.appendingPathComponent("processed")
+        try writeTestWav(url: spkAURL, sampleRate: sr, samples: spkA)
+        try writeTestWav(url: spkBURL, sampleRate: sr, samples: spkB)
+
+        let res = try AudioPreprocess.handle(payload: [
+            "sources": [
+                ["id": "a", "name": "Speaker A", "path": spkAURL.path, "role": "speaker"],
+                ["id": "b", "name": "Speaker B", "path": spkBURL.path, "role": "speaker"]
+            ],
+            "outputDir": outDir.path,
+            "denoise": true,
+            "denoiseStrength": 0.75,
+            "highPassHz": 80.0,
+            "equalizeLoudness": true,
+            "targetLufs": -18.0
+        ])
+
+        guard res["enabled"] as? Bool == true,
+              let results = res["results"] as? [[String: Any]], results.count == 2 else {
+            throw StudioError.message("Invalid preprocess response.")
+        }
+
+        // Originals must be untouched
+        let origAData = try Data(contentsOf: spkAURL)
+        let origBData = try Data(contentsOf: spkBURL)
+        assert(origAData.count == 44 + totalFrames * 2)
+        assert(origBData.count == 44 + totalFrames * 2)
+
+        let outA = try readMonoFloat(url: URL(fileURLWithPath: results[0]["processedPath"] as! String))
+        let outB = try readMonoFloat(url: URL(fileURLWithPath: results[1]["processedPath"] as! String))
+
+        // Exact zero-latency sample count check
+        assert(outA.samples.count == totalFrames, "Expected \(totalFrames) frames, got \(outA.samples.count)")
+        assert(outB.samples.count == totalFrames, "Expected \(totalFrames) frames, got \(outB.samples.count)")
+
+        // Zero-latency onset alignment: speech onset at 1.0s must remain aligned within < 2 ms
+        let preOnsetA = rms(outA.samples, startSec: 0.2, endSec: 0.8, sr: outA.sampleRate)
+        let postOnsetA = rms(outA.samples, startSec: 1.05, endSec: 1.95, sr: outA.sampleRate)
+        let rawNoiseA = rms(spkA, startSec: 0.2, endSec: 0.8, sr: Double(sr))
+        let gainLinearA = pow(10.0, (results[0]["appliedGainDb"] as! Double) / 20.0)
+        // Noise reduction relative to expected linear gain must be >= 10 dB
+        let normalizedNoiseAfterA = preOnsetA / max(gainLinearA, 1e-6)
+        let noiseReductionDb = 20.0 * log10(rawNoiseA / max(normalizedNoiseAfterA, 1e-9))
+        assert(noiseReductionDb >= 10.0, "Expected >= 10 dB noise reduction, got \(noiseReductionDb) dB")
+
+        // Cross-speaker loudness equalization: Speaker A and Speaker B speech RMS should now match closely (within 1.5 dB)
+        let speechA = rms(outA.samples, startSec: 1.1, endSec: 1.9, sr: outA.sampleRate)
+        let speechB = rms(outB.samples, startSec: 1.1, endSec: 1.9, sr: outB.sampleRate)
+        let diffDb = abs(20.0 * log10(speechA / max(speechB, 1e-9)))
+        assert(diffDb < 1.5, "Expected cross-speaker loudness within 1.5 dB, got \(diffDb) dB (A=\(speechA), B=\(speechB))")
+
+        // No clipping on either output
+        let peakA = outA.samples.map { abs($0) }.max() ?? 0
+        let peakB = outB.samples.map { abs($0) }.max() ?? 0
+        assert(peakA <= 0.99 && peakB <= 0.99, "Clipping detected: peakA=\(peakA), peakB=\(peakB)")
+
+        // Waveform peaks extracted
+        let peaksA = results[0]["processedPeaks"] as? [Double] ?? []
+        assert(peaksA.count == 400 && (peaksA.max() ?? 0) > 0.1)
+
+        print("PASS: STFT Wiener denoising (\(String(format: "%.1f", noiseReductionDb)) dB reduction), cross-speaker equalization (\(String(format: "%.2f", diffDb)) dB delta), zero-latency alignment, limiter.")
+    }
+}

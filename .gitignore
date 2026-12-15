@@ -1,0 +1,9 @@
+.DS_Store
+.build/
+dist/
+Resources/bin/
+*.podcaststudio
+.thread-*
+
+.threads/
+*.twoofcoins

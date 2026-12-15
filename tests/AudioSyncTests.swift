@@ -1,0 +1,186 @@
+import Foundation
+import AVFoundation
+
+@main
+enum AudioSyncTests {
+    static func writeWav(url: URL, sampleRate: Int, samples: [Float]) throws {
+        let byteCount = samples.count * 2
+        var data = AudioEngine.wavHeader(dataSize: UInt32(byteCount), sampleRate: UInt32(sampleRate), channels: 1)
+        for sample in samples {
+            let clamped = max(-1.0, min(1.0, sample))
+            var int16 = Int16((clamped * 32_767.0).rounded()).littleEndian
+            withUnsafeBytes(of: &int16) { data.append(contentsOf: $0) }
+        }
+        try data.write(to: url, options: .atomic)
+    }
+
+    static func deterministicNoise(_ seed: inout UInt64) -> Float {
+        seed = seed &* 6364136223846793005 &+ 1442695040888963407
+        let val = Double((seed >> 33) & 0x7FFFFFFF) / Double(0x7FFFFFFF)
+        return Float(val * 2.0 - 1.0)
+    }
+
+    static func addClap(to samples: inout [Float], at time: Double, sampleRate: Int, amplitude: Float = 0.9) {
+        let start = Int(time * Double(sampleRate))
+        let len = Int(0.015 * Double(sampleRate))
+        var seed: UInt64 = 0xCAFEBABE
+        for i in 0..<len where start + i < samples.count {
+            let env = exp(-Double(i) / (0.0035 * Double(sampleRate)))
+            samples[start + i] += Float(env) * amplitude * deterministicNoise(&seed)
+        }
+    }
+
+    static func addSpeechBurst(to samples: inout [Float], start: Double, duration: Double, freq: Double, sampleRate: Int, seedInit: UInt64) {
+        let s0 = max(0, Int(start * Double(sampleRate)))
+        let s1 = min(samples.count, Int((start + duration) * Double(sampleRate)))
+        var seed = seedInit
+        let modA = 3.1 + Double(seedInit % 7) * 0.7
+        let modB = 5.3 + Double((seedInit / 7) % 5) * 0.9
+        let phase = Double(seedInit % 13) * 0.5
+        for i in s0..<s1 {
+            let t = Double(i - s0) / Double(sampleRate)
+            // Distinct syllable cadence and formants per utterance
+            let syll = max(0.0, sin(2.0 * .pi * modA * t + phase) * 0.6 + sin(2.0 * .pi * modB * t) * 0.4)
+            let env = 0.5 * (1.0 - cos(2.0 * .pi * t / duration)) * (0.2 + 0.8 * syll)
+            let carrier = sin(2.0 * .pi * freq * t) + 0.5 * sin(2.0 * .pi * (freq * 2.13) * t) + 0.25 * Double(deterministicNoise(&seed))
+            samples[i] += Float(0.32 * env * carrier)
+        }
+    }
+
+    static func main() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("audio-sync-tests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let sr = 44_100
+        let duration = 45.0
+        let count = Int(duration * Double(sr))
+
+        var sp0 = [Float](repeating: 0, count: count)
+        var sp1 = [Float](repeating: 0, count: count)
+        var sp2 = [Float](repeating: 0, count: count)
+
+        // True timeline alignment relative to sp0 (offset=0):
+        // sp0 starts at t=0.0, sp1 starts at t=3.5 (so sp1_t = t - 3.5), sp2 starts at t=-2.0 (so sp2_t = t + 2.0)
+        // Simultaneous clap at timeline t=6.0 -> sp0_clap=6.0, sp1_clap=2.5, sp2_clap=8.0
+        addClap(to: &sp0, at: 6.0, sampleRate: sr)
+        addClap(to: &sp1, at: 2.5, sampleRate: sr)
+        addClap(to: &sp2, at: 8.0, sampleRate: sr)
+
+        // Add earlier sustained speech bursts so clap detector must ignore non-impulsive speech
+        addSpeechBurst(to: &sp0, start: 1.5, duration: 1.8, freq: 240, sampleRate: sr, seedInit: 11)
+        addSpeechBurst(to: &sp1, start: 0.4, duration: 1.4, freq: 310, sampleRate: sr, seedInit: 22)
+        addSpeechBurst(to: &sp2, start: 3.0, duration: 2.0, freq: 195, sampleRate: sr, seedInit: 33)
+
+        // Add distinct turn-taking speech across timeline t = 9..39s
+        let turns: [(who: Int, t: Double, dur: Double, freq: Double, seed: UInt64)] = [
+            (0, 9.0, 2.2, 230, 101),
+            (1, 11.4, 2.5, 330, 202),
+            (2, 14.1, 2.4, 185, 303),
+            (0, 16.8, 2.0, 260, 404),
+            (1, 19.0, 2.1, 350, 505),
+            (2, 21.3, 2.3, 210, 606),
+            (0, 24.0, 2.6, 245, 707),
+            (1, 27.0, 1.9, 315, 808),
+            (2, 29.2, 2.8, 175, 909),
+            (0, 32.3, 2.1, 270, 1010),
+            (1, 34.7, 2.4, 340, 1111),
+            (2, 37.3, 2.2, 205, 1212)
+        ]
+        for turn in turns {
+            switch turn.who {
+            case 0: addSpeechBurst(to: &sp0, start: turn.t, duration: turn.dur, freq: turn.freq, sampleRate: sr, seedInit: turn.seed)
+            case 1: addSpeechBurst(to: &sp1, start: turn.t - 3.5, duration: turn.dur, freq: turn.freq, sampleRate: sr, seedInit: turn.seed)
+            default: addSpeechBurst(to: &sp2, start: turn.t + 2.0, duration: turn.dur, freq: turn.freq, sampleRate: sr, seedInit: turn.seed)
+            }
+        }
+
+        let sp0URL = dir.appendingPathComponent("sp0.wav")
+        let sp1URL = dir.appendingPathComponent("sp1.wav")
+        let sp2URL = dir.appendingPathComponent("sp2.wav")
+        try writeWav(url: sp0URL, sampleRate: sr, samples: sp0)
+        try writeWav(url: sp1URL, sampleRate: sr, samples: sp1)
+        try writeWav(url: sp2URL, sampleRate: sr, samples: sp2)
+
+        // 1. Test 2-speaker clap sync
+        let clap2 = try AudioSync.alignByClap(tracks: [
+            .init(id: "sp0", name: "S0", path: sp0URL.path),
+            .init(id: "sp1", name: "S1", path: sp1URL.path)
+        ], searchWindowSeconds: 30)
+        let al2 = clap2["alignments"] as! [[String: Any]]
+        let off2_0 = al2[0]["syncOffset"] as! Double
+        let off2_1 = al2[1]["syncOffset"] as! Double
+        guard abs((off2_1 - off2_0) - 3.5) < 0.005 else {
+            throw StudioError.message("2-speaker clap offset mismatch: \(off2_1 - off2_0) != 3.5")
+        }
+
+        // 2. Test 3-speaker clap sync
+        let clap3 = try AudioSync.alignByClap(tracks: [
+            .init(id: "sp0", name: "S0", path: sp0URL.path),
+            .init(id: "sp1", name: "S1", path: sp1URL.path),
+            .init(id: "sp2", name: "S2", path: sp2URL.path)
+        ], searchWindowSeconds: 30)
+        let al3 = clap3["alignments"] as! [[String: Any]]
+        let cOff0 = al3[0]["syncOffset"] as! Double
+        let cOff1 = al3[1]["syncOffset"] as! Double
+        let cOff2 = al3[2]["syncOffset"] as! Double
+        guard abs((cOff0 - cOff2) - 2.0) < 0.005, abs((cOff1 - cOff2) - 5.5) < 0.005 else {
+            throw StudioError.message("3-speaker clap offset mismatch: \(cOff0), \(cOff1), \(cOff2)")
+        }
+
+        // 3. Build a 48 kHz AAC Zoom combined reference starting at timeline t=1.25s (without claps!)
+        let zoomSr = 48_000
+        let zoomDur = 40.0
+        var zoomSamples = [Float](repeating: 0, count: Int(zoomDur * Double(zoomSr)))
+        for turn in turns {
+            addSpeechBurst(to: &zoomSamples, start: turn.t - 1.25, duration: turn.dur, freq: turn.freq, sampleRate: zoomSr, seedInit: turn.seed)
+        }
+        let zoomWavURL = dir.appendingPathComponent("zoom.wav")
+        try writeWav(url: zoomWavURL, sampleRate: zoomSr, samples: zoomSamples)
+        let zoomSrc = try AudioEngine.inspect(url: zoomWavURL)
+        let zoomM4AURL = dir.appendingPathComponent("zoom.m4a")
+        let sem = DispatchSemaphore(value: 0)
+        var expErr: Error?
+        AudioEngine.export(payload: [
+            "sources": [zoomSrc],
+            "clips": [["id": "z", "sourceId": zoomSrc["id"]!, "sourceStart": 0, "duration": zoomDur, "start": 0, "track": 0]]
+        ], to: zoomM4AURL, format: "m4a", progress: { _ in }) { err in expErr = err; sem.signal() }
+        guard sem.wait(timeout: .now() + 30) == .success, expErr == nil else {
+            throw expErr ?? StudioError.message("Zoom M4A creation failed.")
+        }
+
+        // 4. Test 2-speaker & 3-speaker Zoom correlation sync (mixed 44.1k WAV vs 48k AAC M4A)
+        let zoom2 = try AudioSync.alignByReference(
+            reference: .init(id: "zoom", name: "Zoom", path: zoomM4AURL.path),
+            tracks: [
+                .init(id: "sp0", name: "S0", path: sp0URL.path),
+                .init(id: "sp1", name: "S1", path: sp1URL.path)
+            ]
+        )
+        let zAl2 = zoom2["alignments"] as! [[String: Any]]
+        let z2_0 = zAl2[0]["syncOffset"] as! Double
+        let z2_1 = zAl2[1]["syncOffset"] as! Double
+        guard abs((z2_1 - z2_0) - 3.5) < 0.015 else {
+            throw StudioError.message("2-speaker Zoom offset mismatch: \(z2_1 - z2_0) != 3.5")
+        }
+
+        let zoom3 = try AudioSync.alignByReference(
+            reference: .init(id: "zoom", name: "Zoom", path: zoomM4AURL.path),
+            tracks: [
+                .init(id: "sp0", name: "S0", path: sp0URL.path),
+                .init(id: "sp1", name: "S1", path: sp1URL.path),
+                .init(id: "sp2", name: "S2", path: sp2URL.path)
+            ]
+        )
+        let zAl3 = zoom3["alignments"] as! [[String: Any]]
+        let z3_0 = zAl3[0]["syncOffset"] as! Double
+        let z3_1 = zAl3[1]["syncOffset"] as! Double
+        let z3_2 = zAl3[2]["syncOffset"] as! Double
+        guard abs((z3_0 - z3_2) - 2.0) < 0.015, abs((z3_1 - z3_2) - 5.5) < 0.015 else {
+            let debug = String(data: try JSONSerialization.data(withJSONObject: zoom3, options: [.prettyPrinted, .sortedKeys]), encoding: .utf8) ?? ""
+            throw StudioError.message("3-speaker Zoom offset mismatch: \(z3_0), \(z3_1), \(z3_2)\n\(debug)")
+        }
+
+        print("PASS: 2-speaker & 3-speaker clap sync (<5ms) and Zoom AAC reference correlation (<15ms, including negative pre-roll offset).")
+    }
+}
