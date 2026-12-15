@@ -1,3 +1,5 @@
+English | [简体中文](README.zh-CN.md)
+
 # Two Of Coins Studio · 两块钱编辑室
 
 A macOS podcast editor for transcribing and editing single- and multi-speaker episodes locally.
@@ -23,9 +25,7 @@ brew install --cask chenruidong/tap/two-of-coins-studio
 
 ### First launch
 
-Open the app, click **Model** in the right sidebar, and download a speech model (Large v3 Turbo is the default, ~1.6 GB; supports English and Chinese). After download, everything runs offline.
-
-Click **中文 / English** in the top right to switch the interface language.
+Open the app, click **Model** in the right sidebar, and download a speech model. After download, everything runs offline.
 
 ## How to edit a podcast
 
