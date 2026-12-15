@@ -4,6 +4,8 @@ English | [简体中文](README.zh-CN.md)
 
 A macOS podcast editor for transcribing and editing single- and multi-speaker episodes locally.
 
+![Two Of Coins Studio demo: multi-speaker sync and filler-word removal](docs/demo-en.gif)
+
 ## Install
 
 Requires Apple silicon and macOS 14+.
