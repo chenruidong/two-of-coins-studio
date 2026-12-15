@@ -4,9 +4,26 @@ A macOS podcast editor for transcribing and editing single- and multi-speaker ep
 
 ## Install
 
-1. Open the `.dmg` file and drag **Two Of Coins Studio** to **Applications** (Apple silicon, macOS 14+).
-2. If macOS blocks the first launch, allow it in **System Settings → Privacy & Security**.
-3. Open the app, click **Model** in the right sidebar, and download a speech model (Large v3 Turbo is the default, ~1.6 GB; supports English and Chinese). After download, everything runs offline.
+Requires Apple silicon and macOS 14+.
+
+### Homebrew (recommended)
+
+```bash
+brew tap chenruidong/tap
+brew trust chenruidong/tap
+brew install --cask chenruidong/tap/two-of-coins-studio
+```
+
+> Note: This is a personal project, so Apple notarization is not performed; the Homebrew cask clears `com.apple.quarantine` in `postflight_steps` after install and upgrade.
+
+### Direct download
+
+1. Download the `.dmg` from the [latest release](https://github.com/chenruidong/two-of-coins-studio/releases/latest), open it, and drag **Two Of Coins Studio** to **Applications**.
+2. Since the app is not Apple-notarized, if macOS blocks the first launch, allow it in **System Settings → Privacy & Security**.
+
+### First launch
+
+Open the app, click **Model** in the right sidebar, and download a speech model (Large v3 Turbo is the default, ~1.6 GB; supports English and Chinese). After download, everything runs offline.
 
 Click **中文 / English** in the top right to switch the interface language.
 
