@@ -707,5 +707,8 @@
   "Playback monitoring only — ignored by editing & export": "仅用于播放监听 — 不影响剪辑与导出",
   "Playback-only mute (does not affect editing or export)": "仅播放静音（不影响剪辑与导出）",
   "Playback-only volume — does not affect editing or export (double-click to reset)": "仅播放音量 — 不影响剪辑与导出（双击重置为 100%）",
-  "Playback-only monitor volume": "仅播放监听音量"
+  "Playback-only monitor volume": "仅播放监听音量",
+  "Mute track (affects playback & export)": "静音轨道（同时作用于播放与导出）",
+  "Collapse track": "折叠轨道",
+  "Expand track": "展开轨道"
 }

@@ -18,7 +18,7 @@ const near = (a, b, eps = 1e-6, msg = '') => {
   assert.ok(Math.abs(a - b) <= eps, msg ? `${msg} (${a} != ${b})` : `${a} != ${b}`);
 };
 
-function make3SpeakerFixture({ withMusic = false } = {}) {
+function make3SpeakerFixture({ withMusic = false, withReference = false } = {}) {
   const mkPeaks = (dur, activeSpans) => {
     const n = dur * 10;
     const peaks = Array(n).fill(0.004);
@@ -64,15 +64,24 @@ function make3SpeakerFixture({ withMusic = false } = {}) {
     });
     musicSources.push({ sourceId: 'mus0', start: 10.5 });
   }
+  let referenceSourceId = null;
+  if (withReference) {
+    sources.push({
+      id: 'zref', name: 'Zoom_Reference.m4a', path: '/tmp/zoom.m4a', duration: 40, channels: 2,
+      peaks: Array(400).fill(0.25)
+    });
+    referenceSourceId = 'zref';
+  }
   return core.createMultiSpeakerProject({
     name: '3-Speaker Episode',
     sources,
     alignments: [
-      { sourceId: 'sp0', name: 'Alice', syncOffset: 0 },
-      { sourceId: 'sp1', name: 'Bob', syncOffset: 0 },
-      { sourceId: 'sp2', name: 'Carol', syncOffset: 0 }
+      { sourceId: 'sp0', name: 'Alice', syncOffset: 0, ...(withReference ? { referenceOffset: 0.5 } : {}) },
+      { sourceId: 'sp1', name: 'Bob', syncOffset: 0, ...(withReference ? { referenceOffset: 0.5 } : {}) },
+      { sourceId: 'sp2', name: 'Carol', syncOffset: 0, ...(withReference ? { referenceOffset: 0.5 } : {}) }
     ],
-    method: 'clap',
+    method: withReference ? 'zoom' : 'clap',
+    referenceSourceId,
     musicSources
   });
 }
@@ -109,14 +118,21 @@ function createGuiHarness(initialProject) {
       removeAttribute(name) { delete this.attributes[name]; },
       setPointerCapture() {},
       click() { if (!this.disabled) return this.onclick?.(); },
-      appendChild(child) { this.children.push(child); return child; },
+      appendChild(child) { child.parentNode = this; this.children.push(child); return child; },
       insertBefore(child, ref) {
+        child.parentNode = this;
         const idx = this.children.indexOf(ref);
         if (idx >= 0) this.children.splice(idx, 0, child);
         else this.children.push(child);
         return child;
       },
-      remove() {},
+      remove() {
+        if (this.parentNode) {
+          const i = this.parentNode.children.indexOf(this);
+          if (i >= 0) this.parentNode.children.splice(i, 1);
+          this.parentNode = null;
+        }
+      },
       querySelector(selector) {
         if (selector === 'canvas') return this.children.find(c => c.tagName === 'CANVAS') || makeNode('canvas');
         if (selector === 'span') return this._span || (this._span = makeNode('span'));
@@ -224,12 +240,7 @@ function createGuiHarness(initialProject) {
       el('timeline').onpointerup({ pointerId: 7 });
     },
     toggleMonitorMute: trackId => el('trackLabels').onclick({ target: { closest: s => s === '[data-monitor-mute]' ? { dataset: { monitorMute: String(trackId) } } : null } }),
-    setMonitorGain: (trackId, pct, commit = true) => {
-      const target = { dataset: { monitorGain: String(trackId) }, value: String(pct), parentElement: { querySelector: () => null } };
-      el('trackLabels').oninput({ target });
-      if (commit) el('trackLabels').onchange({ target });
-    },
-    resetMonitorGain: trackId => el('trackLabels').ondblclick({ target: { closest: s => s === '[data-monitor-gain]' ? { dataset: { monitorGain: String(trackId) } } : null } }),
+    toggleCollapse: trackId => el('trackLabels').onclick({ target: { closest: s => s === '[data-collapse-track]' ? { dataset: { collapseTrack: String(trackId) } } : null } }),
     setMixGain: (trackId, pct) => {
       const target = { dataset: { trackGain: String(trackId) }, value: String(pct), parentElement: { querySelector: () => null } };
       el('trackLabels').oninput({ target });
@@ -360,31 +371,35 @@ test('GUI Combined visualization track renders below all 3 speakers, draws combi
   near(core.duration(ui.project()), beforeDur);
 });
 
-test('Playback-only Monitor Mute and Monitor Volume affect playback only and never affect editing, dead-air detection, combined waveform, dirty state, undo, or export', async () => {
+test('Playback-only Monitor Mute sits next to M without Solo or playback volume slider, and affects playback only', async () => {
   const fixture = make3SpeakerFixture();
   const aliceClip = fixture.clips.find(c => c.track === 0);
   // Delete Alice's "erm" [18, 19] where Carol is actively speaking [18.1, 18.9]
   fixture.clips = core.deleteProjectRanges(fixture, [{ start: 18.0, end: 19.0, track: 0, clipId: aliceClip.id }]);
 
   const ui = createGuiHarness(fixture);
+  // Verify track controls markup: has data-mute and data-monitor-mute, no data-solo and no data-monitor-gain
+  const labelsHtml = ui.el('trackLabels').innerHTML;
+  assert.match(labelsHtml, /data-mute="0"/);
+  assert.match(labelsHtml, /data-monitor-mute="0"/);
+  assert.doesNotMatch(labelsHtml, /data-solo=/, 'Solo button must be removed');
+  assert.doesNotMatch(labelsHtml, /data-monitor-gain=/, 'Playback monitor volume slider must be removed');
+
   // Set Mix volume on Alice (track 0) to 120% (persisted mix setting)
   ui.setMixGain(0, 120);
   near(ui.project().tracks[0].gain, 1.2);
   const undoCountBeforeMonitor = ui.read('undoStack.length');
-  const dirtyBeforeMonitor = ui.read('dirty');
   vm.runInContext('dirty = false', ui.context);
 
-  // 1. Playback-only Monitor Mute on Carol (track 2) and Monitor Volume 50% on Alice (track 0)
+  // 1. Playback-only Monitor Mute on Carol (track 2)
   ui.toggleMonitorMute(2);
-  ui.setMonitorGain(0, 50, true);
 
   // Must NOT mutate project.tracks, must NOT mark dirty, must NOT add undo entries
   assert.equal(ui.project().tracks[2].muted, false, 'Monitor mute must not mutate project track.muted');
-  near(ui.project().tracks[0].gain, 1.2, 'Monitor volume must not mutate project track.gain');
-  assert.equal(ui.read('dirty'), false, 'Monitor controls must not mark project dirty');
-  assert.equal(ui.read('undoStack.length'), undoCountBeforeMonitor, 'Monitor controls must not push undo entries');
+  assert.equal(ui.read('dirty'), false, 'Monitor mute must not mark project dirty');
+  assert.equal(ui.read('undoStack.length'), undoCountBeforeMonitor, 'Monitor mute must not push undo entries');
 
-  // 2. Playback honors monitor mute (Carol excluded) and monitor volume (Alice effective gain = 1.2 * 0.5 = 0.6)
+  // 2. Playback honors monitor mute (Carol excluded) and uses Alice Mix gain 1.2
   await ui.click('play');
   await new Promise(r => setImmediate(r));
   const playCall = ui.nativeCalls.filter(c => c.action === 'play').at(-1);
@@ -392,8 +407,7 @@ test('Playback-only Monitor Mute and Monitor Volume affect playback only and nev
   assert.equal(playCall.payload.clips.some(c => c.track === 2), false, 'Monitor-muted Carol excluded from playback');
   assert.equal(playCall.payload.clips.some(c => c.track === 0), true, 'Alice included in playback');
   assert.equal(playCall.payload.clips.some(c => c.track === 1), true, 'Bob included in playback');
-  const alicePlayTrack = playCall.payload.tracks.find(t => t.id === 0);
-  near(alicePlayTrack.gain, 0.6);
+  near(playCall.payload.tracks.find(t => t.id === 0).gain, 1.2);
 
   // 3. Toggling Monitor Mute LIVE while playing restarts playback immediately with updated tracks
   ui.toggleMonitorMute(2); // unmute Carol for playback
@@ -410,18 +424,58 @@ test('Playback-only Monitor Mute and Monitor Volume affect playback only and nev
   const spans = core.findCollapsibleEditGaps(ui.project());
   assert.equal(spans.some(s => s.end > 18.07 && s.start < 18.93), false, 'Monitor-muted Carol speech must still protect dead-air collapse');
 
-  // 5. Export COMPLETELY ignores monitor mute (Carol included) and monitor volume (Alice uses pure Mix gain 1.2)
+  // 5. Export COMPLETELY ignores monitor mute (Carol included) and uses Mix gain 1.2
   await ui.click('exportConfirm');
   await new Promise(r => setImmediate(r));
   const exportCall = ui.nativeCalls.filter(c => c.action === 'exportAudio').at(-1);
   assert.ok(exportCall, 'Export was invoked');
   assert.equal(exportCall.payload.clips.some(c => c.track === 2), true, 'Export must include monitor-muted Carol');
-  const aliceExportTrack = exportCall.payload.tracks.find(t => t.id === 0);
-  near(aliceExportTrack.gain, 1.2, 'Export must use Mix gain (1.2), ignoring Monitor volume (0.5)');
+  near(exportCall.payload.tracks.find(t => t.id === 0).gain, 1.2, 'Export must use Mix gain (1.2)');
+});
 
-  // 6. Double-clicking monitor slider resets monitor gain to 100% without undo/dirty
-  ui.resetMonitorGain(0);
+test('Zoom reference track is hidden from timeline, all tracks collapse/expand vertically, and zoom anchors to selected time point', () => {
+  const fixture = make3SpeakerFixture({ withMusic: true, withReference: true });
+  const ui = createGuiHarness(fixture);
+
+  // Reference track exists in project data (track 3), Music is track 4
+  assert.equal(ui.project().tracks.find(t => t.role === 'reference').id, 3);
+  const lanes = ui.updateDynamicLanes();
+  const trackIds = lanes.map(l => l.dataset.track);
+  // Zoom reference (track 3) MUST be hidden from rendered lanes!
+  assert.deepEqual(trackIds, ['0', '1', '2', 'combined', '4']);
+  assert.doesNotMatch(ui.el('trackLabels').innerHTML, /Zoom Reference/);
+
+  // Collapse Alice (track 0) and Combined track without mutating project/dirty/undo
+  vm.runInContext('dirty = false', ui.context);
+  const undoBefore = ui.read('undoStack.length');
+  const heightBefore = parseInt(ui.el('timeline').style.height, 10);
+  ui.toggleCollapse(0);
+  ui.toggleCollapse('combined');
+  const heightCollapsed = parseInt(ui.el('timeline').style.height, 10);
+  assert.ok(heightCollapsed < heightBefore - 100, `Collapsed timeline should shrink (${heightCollapsed} < ${heightBefore})`);
   assert.equal(ui.read('dirty'), false);
-  assert.equal(ui.read('undoStack.length'), undoCountBeforeMonitor);
-  assert.equal(typeof dirtyBeforeMonitor, 'boolean');
+  assert.equal(ui.read('undoStack.length'), undoBefore);
+  const collapsedLanes = ui.updateDynamicLanes();
+  assert.equal(collapsedLanes[0].classList.contains('collapsed-lane'), true);
+  assert.equal(collapsedLanes[3].classList.contains('collapsed-lane'), true);
+
+  // Expanding restores original height
+  ui.toggleCollapse(0);
+  ui.toggleCollapse('combined');
+  assert.equal(parseInt(ui.el('timeline').style.height, 10), heightBefore);
+
+  // Zoom towards selected time point: seek to t=25s, ensure it stays pinned at its screen X when zooming in
+  vm.runInContext('time = 25; scale = 12; $("timelineScroll").scrollLeft = 0;', ui.context);
+  const screenXBefore = 25 * ui.read('scale') - ui.el('timelineScroll').scrollLeft; // 300px
+  vm.runInContext('zoom(65)', ui.context);
+  const scaleAfter = ui.read('scale');
+  const scrollAfter = ui.el('timelineScroll').scrollLeft;
+  assert.ok(scaleAfter > 20);
+  near(25 * scaleAfter - scrollAfter, screenXBefore, 1e-3, 'Zooming in should pin the selected playhead time to its screen X');
+
+  // When a range [26, 30] is selected (midpoint 28s) and scrolled off-screen, zoom centers on midpoint 28s
+  vm.runInContext('range = { start: 26, end: 30, track: 0 }; $("timelineScroll").scrollLeft = 2000; zoom(65);', ui.context);
+  const scaleRange = ui.read('scale');
+  const scrollRange = ui.el('timelineScroll').scrollLeft;
+  near(28 * scaleRange - scrollRange, 400, 1e-3, 'Zooming when selected range is off-screen should center its midpoint');
 });

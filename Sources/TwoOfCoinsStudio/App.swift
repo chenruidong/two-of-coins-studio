@@ -68,18 +68,25 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         webView.setValue(false, forKey: "drawsBackground")
         if #available(macOS 13.3, *) { webView.isInspectable = ProcessInfo.processInfo.environment["PODCAST_STUDIO_DEBUG"] == "1" }
         let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let rect = NSRect(x: 0, y: 0, width: min(1400, screen.width - 40), height: min(880, screen.height - 50))
-        window = NSWindow(contentRect: rect, styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        let styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
+        let maxFrameWidth = max(960, screen.width - 24)
+        let maxFrameHeight = max(580, screen.height - 24)
+        let targetFrame = NSRect(x: 0, y: 0, width: min(1400, maxFrameWidth), height: min(860, maxFrameHeight))
+        let contentRect = NSWindow.contentRect(forFrameRect: targetFrame, styleMask: styleMask)
+        window = NSWindow(contentRect: contentRect, styleMask: styleMask, backing: .buffered, defer: false)
         window.title = StudioLanguage.appName
         window.appearance = NSAppearance(named: .aqua)
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .visible
         window.backgroundColor = NSColor(calibratedRed: 0.966, green: 0.958, blue: 0.942, alpha: 1)
-        window.minSize = NSSize(width: 1060, height: 720)
+        window.minSize = NSSize(width: min(960, screen.width), height: min(580, screen.height))
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.contentView = webView
-        window.center(); window.makeKeyAndOrderFront(nil)
+        let originX = screen.origin.x + floor((screen.width - window.frame.width) / 2)
+        let originY = screen.origin.y + floor((screen.height - window.frame.height) / 2)
+        window.setFrameOrigin(NSPoint(x: max(screen.origin.x, originX), y: max(screen.origin.y, originY)))
+        window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         audio.eventHandler = { [weak self] name, value in self?.emit(name, value) }
         transcriber.eventHandler = { [weak self] name, value in self?.emit(name, value) }
