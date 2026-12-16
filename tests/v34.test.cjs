@@ -348,13 +348,12 @@ test('8 & 11: Single-click segment selects & opens bottom volume bar without see
   near(ui.read('time'), 18.0);
   assert.equal(ui.read('range'), null);
 
-  // Dragging OUTSIDE #playhead selects range without moving playhead
+  // Dragging OUTSIDE #playhead selects overlapping segment(s) in box without moving playhead or leaving range shading
   ui.dragOutsideCursor(5.0, 9.0, 0);
   near(ui.read('time'), 18.0);
-  const r = ui.read('range');
-  assert.ok(r);
-  near(r.start, 5.0);
-  near(r.end, 9.0);
+  assert.equal(ui.read('range'), null);
+  assert.equal(ui.read('selectedClip'), 'c0');
+  assert.equal(ui.el('rangeOverlay').hidden, true);
 });
 
 test('9: Track volume percent text input accepts typed values (0-400%) and syncs slider', () => {

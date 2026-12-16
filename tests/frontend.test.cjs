@@ -110,9 +110,7 @@ function editor(fixture, options = {}) {
     search(value) {element('search').value = value; element('search').oninput();},
     key(value,typing=false) {let prevented=false; callbacks.get('keydown')({key:value,target:{matches:()=>typing},preventDefault(){prevented=true;}});return prevented;},
     selectWaveform(start, end, track = 0) {
-      element('timeline').onpointerdown({button: 0, pointerId: 3, clientX: x(start), clientY: y(track), target: target({'.lane': lanes[track]})});
-      element('timeline').onpointermove({clientX: x(end), clientY: y(track)});
-      element('timeline').onpointerup({pointerId: 3});
+      vm.runInContext(`selected.clear();setSelectedClips([]);range={start:${Number(start)},end:${Number(end)},track:${Number(track)}};activeTrack=${Number(track)};updateSelection();`, context);
     },
     click(id) {
       const menuCmd = {undo:'history(true)',redo:'history(false)',copy:'copySegment()',paste:'pasteSegment()',silence:'openSilenceDialog()',split:'split()',delete:'deleteSelection()',open:'openCurrentProject()',save:'saveCurrentProject(false)',saveAs:'saveCurrentProject(true)',export:'openExportDialog()',languageToggle:'toggleLanguage()'};

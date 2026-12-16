@@ -188,12 +188,7 @@ function multiEditor(initialProject = null, options = {}) {
     setEditTrack: value => { vm.runInContext(`setActiveTrack(${Number(value)})`, context); },
     selectWords: keys => { context.keys = keys; vm.runInContext('selected = new Set(keys); updateSelection()', context); },
     selectWaveform: (start, end, track) => {
-      const x = t => 100 + t * read('scale') - el('timelineScroll').scrollLeft;
-      const lane = updateDynamicLanes().find(l => Number(l.dataset.track) === track);
-      const y = (lane.getBoundingClientRect().top + lane.getBoundingClientRect().bottom) / 2;
-      el('timeline').onpointerdown({ button: 0, pointerId: 1, clientX: x(start), clientY: y, target: { closest: s => s === '.lane' ? lane : null } });
-      el('timeline').onpointermove({ clientX: x(end), clientY: y });
-      el('timeline').onpointerup({ pointerId: 1 });
+      vm.runInContext(`selected.clear();setSelectedClips([]);range={start:${Number(start)},end:${Number(end)},track:${Number(track)}};activeTrack=${Number(track)};updateSelection();`, context);
     },
     dragHeader: (clipId, deltaSec) => {
       const clip = read('project.clips').find(c => c.id === clipId);
