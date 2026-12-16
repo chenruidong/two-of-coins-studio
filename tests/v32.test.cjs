@@ -199,12 +199,8 @@ function v32Editor(initialProject = null, options = {}) {
   };
 }
 
-test('playback speed control offers 0.5, 0.75, 1, 1.1, 1.2, 1.25, 1.5, 2x and keeps timeline synced on live speed changes', async () => {
-  const rateSelectMatch = indexHtml.match(/<select id="rate"[^>]*>([\s\S]*?)<\/select>/);
-  assert.ok(rateSelectMatch, 'Missing #rate select');
-  const values = [...rateSelectMatch[1].matchAll(/<option value="([^"]+)"/g)].map(m => m[1]);
-  assert.deepEqual(values, ['0.5', '0.75', '1', '1.1', '1.2', '1.25', '1.5', '2']);
-  assert.match(rateSelectMatch[1], /<option value="1" selected>1×<\/option>/);
+test('playback speed control offers continuous 0.5-2.0x slider and keeps timeline synced on live speed changes', async () => {
+  assert.match(indexHtml, /<input id="rate" type="range" min="0\.5" max="2\.0" step="0\.1" value="1"/);
 
   const ui = v32Editor(makeMultiFixture());
   ui.el('rate').value = '1.2';
@@ -214,12 +210,12 @@ test('playback speed control offers 0.5, 0.75, 1, 1.1, 1.2, 1.25, 1.5, 2x and ke
 
   // Switch speed live while playing — must use live setRate without restarting or losing playhead sync
   const pauseCountBefore = ui.nativeCalls.filter(c => c.action === 'pause').length;
-  for (const nextRate of ['0.5', '0.75', '1.1', '1.25', '1.5', '2']) {
+  for (const nextRate of ['0.5', '0.8', '1.1', '1.3', '1.5', '2']) {
     ui.el('rate').value = nextRate;
-    ui.el('rate').onchange();
+    ui.el('rate').oninput();
   }
   const setRateCalls = ui.nativeCalls.filter(c => c.action === 'setRate').map(c => c.payload.rate);
-  assert.deepEqual(setRateCalls, [0.5, 0.75, 1.1, 1.25, 1.5, 2]);
+  assert.deepEqual(setRateCalls, [0.5, 0.8, 1.1, 1.3, 1.5, 2]);
   assert.equal(ui.nativeCalls.filter(c => c.action === 'pause').length, pauseCountBefore);
 
   // Playback events drive playhead pixel position and time display in lockstep
@@ -286,13 +282,10 @@ test('unlocked music track imports without speaker lock and moves freely to any 
       return {};
     }
   });
-  // Before music exists, moveTool is disabled because all tracks are locked
-  assert.equal(ui.el('moveTool').disabled, true);
   await ui.click('importMusic');
   const afterImport = ui.project();
   const mt = afterImport.tracks.find(t => t.role === 'music');
   assert.ok(mt, 'importMusic creates an unlocked Music track automatically');
-  assert.equal(ui.el('moveTool').disabled, false, 'Move tool unlocks once an unlocked Music track exists');
   const musicClips = afterImport.clips.filter(c => c.track === mt.id).sort((a, b) => a.start - b.start);
   assert.equal(musicClips.length, 2);
   near(musicClips[0].start, 0);

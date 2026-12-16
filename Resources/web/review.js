@@ -102,7 +102,7 @@
       const trackMeta=tracksMap.get(clip.track);
       for(const [a,b] of spans) {
         let start;
-        if(C.isSyncedTrack(project,clip.track)&&trackMeta&&Number.isFinite(trackMeta.syncOffset)){
+        if(C.isSyncedTrack(project,clip.track)&&trackMeta&&Number.isFinite(trackMeta.syncOffset)&&!clip.manualPosition){
           const masterStart=a+trackMeta.syncOffset;
           start=Math.max(0,masterStart-C.collapsedBefore(collapsed,masterStart)+C.insertedBefore(inserted,masterStart));
         }else{

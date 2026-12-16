@@ -235,7 +235,8 @@ test('SRT and WebVTT follow edited timeline placements, ripple cuts, moves and i
   p.clips=C.deleteRanges(p.clips,[{clipId:'two',start:0,end:1,track:0}]);
   p.clips=C.insertSilence(p.clips,0,0,3599.875);
   assert.equal(exportText('srt'),'1\n01:00:00,000 --> 01:00:00,875\nHello, world!\n\n');
-  assert.throws(()=>exportText('txt'),/subtitle format/);
+  assert.equal(exportText('txt'),'Hello, world!\n');
+  assert.throws(()=>exportText('ass'),/subtitle format/);
 });
 
 test('subtitle cues split at pauses, punctuation, script budgets and five seconds',()=>{

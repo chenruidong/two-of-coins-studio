@@ -309,6 +309,41 @@
     }
     return validate(next);
   }
+  function isSourceInUse(project, sourceId) {
+    if (!project || typeof sourceId !== 'string' || !sourceId) return false;
+    if ((project.clips || []).some(c => c.sourceId === sourceId)) return true;
+    if ((project.review?.baselineClips || []).some(c => c.sourceId === sourceId)) return true;
+    if (isSyncLocked(project)) {
+      if ((project.tracks || []).some(t => (t.role === 'speaker' || t.role === 'reference') && t.sourceId === sourceId)) return true;
+      if (project.sync?.referenceSourceId === sourceId) return true;
+    }
+    return false;
+  }
+  function deleteSource(project, sourceId) {
+    if (project?.review) throw Error('Finish review before deleting a resource.');
+    if (!Array.isArray(project?.sources) || !project.sources.some(s => s.id === sourceId)) {
+      throw Error('Resource not found.');
+    }
+    if (isSourceInUse(project, sourceId)) {
+      throw Error('This resource is currently used in a track and cannot be deleted.');
+    }
+    const next = JSON.parse(JSON.stringify(project));
+    next.sources = next.sources.filter(s => s.id !== sourceId);
+    if (Array.isArray(next.tracks)) {
+      for (const t of next.tracks) {
+        if (t.sourceId === sourceId && !isSyncedTrack(next, t.id)) {
+          delete t.sourceId;
+        }
+      }
+    }
+    if (next.audioProcessing?.perSource && Object.prototype.hasOwnProperty.call(next.audioProcessing.perSource, sourceId)) {
+      delete next.audioProcessing.perSource[sourceId];
+      if (!Object.keys(next.audioProcessing.perSource).length) {
+        delete next.audioProcessing;
+      }
+    }
+    return validate(next);
+  }
   function addMusicTrack(project, {
     name = '',
     source = null,
@@ -1340,6 +1375,148 @@
     const byId=new Map(result.map(c=>[c.id,c]));
     return clips.map(c=>byId.get(c.id));
   }
+  function slideClip(project, clipId, targetStart) {
+    if (project?.review) throw Error('Finish review to rearrange clips.');
+    const clips = project?.clips || [];
+    const clip = clips.find(c => c.id === clipId);
+    if (!clip) return clips.map(c => ({ ...c }));
+    const desired = Math.max(0, Number.isFinite(targetStart) ? targetStart : clip.start);
+    if (Math.abs(desired - clip.start) < EPS) return clips.map(c => ({ ...c }));
+    if (isSyncedTrack(project, clip.track)) {
+      const others = clips.filter(c => c.track === clip.track && c.id !== clip.id).sort((a, b) => a.start - b.start);
+      const dur = clip.duration;
+      const intervals = [];
+      let prevEnd = 0;
+      for (const o of others) {
+        if (o.start - prevEnd >= dur - EPS) intervals.push([prevEnd, Math.max(prevEnd, o.start - dur)]);
+        prevEnd = Math.max(prevEnd, o.start + o.duration);
+      }
+      intervals.push([prevEnd, Infinity]);
+      let best = clip.start, bestDist = Infinity;
+      for (const [lo, hi] of intervals) {
+        const cand = Math.max(lo, Math.min(hi, desired));
+        const dist = Math.abs(cand - desired);
+        if (dist < bestDist - EPS) { best = cand; bestDist = dist; }
+      }
+      if (Math.abs(best - clip.start) < EPS) return clips.map(c => ({ ...c }));
+      const updated = { ...clip, start: best };
+      const trackMeta = projectTracks(project).find(t => t.id === clip.track);
+      const collapsed = Array.isArray(project.sync?.collapsedRanges) ? project.sync.collapsedRanges : [];
+      const inserted = Array.isArray(project.sync?.insertedGaps) ? project.sync.insertedGaps : [];
+      const masterStart = clip.sourceStart + (trackMeta?.syncOffset ?? 0);
+      const masterEnd = masterStart + clip.duration;
+      const expectedStart = masterToTimeline(project.sync, masterStart);
+      const overlapsCollapsed = collapsed.some(r => r.start < masterEnd - 0.001 && r.end > masterStart + 0.001);
+      const straddlesInserted = inserted.some(g => g.at > masterStart + 0.001 && g.at < masterEnd - 0.001);
+      if (!overlapsCollapsed && !straddlesInserted && Math.abs(best - expectedStart) <= 0.001) {
+        delete updated.manualPosition;
+      } else {
+        updated.manualPosition = true;
+      }
+      const result = clips.map(c => c.id === clip.id ? updated : { ...c });
+      validate({ ...project, clips: result });
+      return result;
+    }
+    const placed = placeOnFreeTrack(clips, clip, desired, clip.track);
+    const byId = new Map(placed.map(c => [c.id, c]));
+    const result = clips.map(c => byId.get(c.id));
+    validate({ ...project, clips: result });
+    return result;
+  }
+  function isSingleTrackProject(project) {
+    if (!project || !Array.isArray(project.clips) || !project.clips.length) return false;
+    if (isSyncLocked(project)) return false;
+    return new Set(project.clips.map(c => c.track)).size === 1;
+  }
+  function findSingleTrackSilences(project, { thresholdDb = -40, keepGap = 0.35 } = {}) {
+    if (!Number.isFinite(thresholdDb) || thresholdDb < -80 || thresholdDb > -5) {
+      throw Error('Silence threshold must be between -80 dB and -5 dB.');
+    }
+    if (!Number.isFinite(keepGap) || keepGap < 0 || keepGap > 10) {
+      throw Error('Remaining silence gap must be between 0 and 10 seconds.');
+    }
+    if (!isSingleTrackProject(project)) return [];
+    const trackId = project.clips[0].track;
+    const trackMeta = projectTracks(project).find(t => t.id === trackId);
+    const sources = new Map((project.sources || []).map(s => [s.id, s]));
+    const useProcessed = Boolean(project.audioProcessing?.enabled);
+    const linearThreshold = Math.pow(10, thresholdDb / 20);
+    const trackClips = project.clips.filter(c => c.track === trackId).sort((a, b) => a.start - b.start);
+    const totalDuration = trackClips.reduce((m, c) => Math.max(m, c.start + c.duration), 0);
+    const active = [];
+    for (const c of trackClips) {
+      if (c.kind === 'silence') continue;
+      const source = sources.get(c.sourceId);
+      const peaks = (useProcessed && Array.isArray(source?.processedPeaks) && source.processedPeaks.length)
+        ? source.processedPeaks
+        : source?.peaks;
+      if (!Array.isArray(peaks) || !peaks.length) {
+        throw Error('Waveform data is unavailable for silence detection.');
+      }
+      const pps = peaks.length / source.duration;
+      const i0 = Math.max(0, Math.floor(c.sourceStart * pps));
+      const i1 = Math.min(peaks.length, Math.ceil((c.sourceStart + c.duration) * pps));
+      let runStart = null;
+      for (let i = i0; i < i1; i++) {
+        const binStartSrc = i / pps;
+        const binEndSrc = (i + 1) / pps;
+        const binStartTl = Math.max(c.start, c.start + (binStartSrc - c.sourceStart));
+        const binEndTl = Math.min(c.start + c.duration, c.start + (binEndSrc - c.sourceStart));
+        if (binEndTl <= binStartTl + EPS) continue;
+        const midTl = (binStartTl + binEndTl) / 2;
+        const midRel = midTl - c.start;
+        const eff = (peaks[i] || 0) * clipGain(c, midRel) * trackGainAt(trackMeta, midTl);
+        if (eff >= linearThreshold) {
+          if (runStart === null) runStart = binStartTl;
+        } else if (runStart !== null) {
+          active.push({ start: runStart, end: binStartTl });
+          runStart = null;
+        }
+      }
+      if (runStart !== null) {
+        active.push({ start: runStart, end: c.start + c.duration });
+      }
+    }
+    const mergedActive = mergeRanges(active);
+    if (!mergedActive.length) return [];
+    const minCutDelta = 0.05;
+    const minInteriorSpan = Math.max(0.15, keepGap + minCutDelta);
+    const cuts = [];
+    if (mergedActive[0].start >= keepGap + minCutDelta) {
+      cuts.push({ start: 0, end: mergedActive[0].start - keepGap, track: trackId });
+    }
+    for (let i = 0; i < mergedActive.length - 1; i++) {
+      const prevEnd = mergedActive[i].end;
+      const nextStart = mergedActive[i + 1].start;
+      const gapLen = nextStart - prevEnd;
+      if (gapLen >= minInteriorSpan && gapLen - keepGap >= minCutDelta) {
+        const pad = keepGap / 2;
+        cuts.push({ start: prevEnd + pad, end: nextStart - pad, track: trackId });
+      }
+    }
+    const lastEnd = mergedActive[mergedActive.length - 1].end;
+    if (totalDuration - lastEnd >= keepGap + minCutDelta) {
+      cuts.push({ start: lastEnd + keepGap, end: totalDuration, track: trackId });
+    }
+    return cuts;
+  }
+  function removeSingleTrackSilences(project, { thresholdDb = -40, keepGap = 0.35 } = {}) {
+    if (project?.review) throw Error('Finish review before removing silence.');
+    const cuts = findSingleTrackSilences(project, { thresholdDb, keepGap });
+    if (!cuts.length) {
+      return { project: JSON.parse(JSON.stringify(project)), count: 0, removedSeconds: 0, cuts: [] };
+    }
+    const removedSeconds = cuts.reduce((sum, r) => sum + (r.end - r.start), 0);
+    const trackId = cuts[0].track;
+    const next = JSON.parse(JSON.stringify(project));
+    next.clips = deleteRanges(next.clips, cuts, true);
+    if (Array.isArray(next.tracks)) {
+      next.tracks = next.tracks.map(t => t.id === trackId && Array.isArray(t.volumeRegions)
+        ? { ...t, volumeRegions: remapVolumeRegionsForRemovals(t.volumeRegions, cuts) }
+        : t);
+    }
+    return { project: validate(next), count: cuts.length, removedSeconds, cuts };
+  }
   function pasteClip(clips,copiedClip,time,track=copiedClip?.track??0,options={}) {
     if(options.lockedTracks?.has(track))throw Error('Sync lock is active. Clips cannot be pasted onto synced tracks.');
     if(!copiedClip||!Number.isFinite(copiedClip.duration)||copiedClip.duration<=EPS)return clips.map(c=>({...c}));
@@ -1569,10 +1746,36 @@
     if(last)yield last;
   }
   function exportSubtitles(words,format,tracks=null){
-    if(!['srt','vtt'].includes(format))throw Error('Invalid subtitle format.');
-    const vtt=format==='vtt',lines=vtt?['WEBVTT','']:[],pad=n=>String(n).padStart(2,'0');
+    if(!['txt','srt','vtt'].includes(format))throw Error('Invalid subtitle format.');
     const speakerNames=Array.isArray(tracks)?new Map(tracks.filter(t=>t.role==='speaker').map(t=>[t.id,t.name])):new Map();
     const labelSpeakers=speakerNames.size>1;
+    const cjk=/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}，。！？、；：]/u;
+    if(format==='txt'){
+      const paragraphs=[];
+      let text='',end=0,currentTrack=null;
+      const flushTxt=()=>{
+        if(!text)return;
+        const prefix=labelSpeakers&&speakerNames.has(currentTrack)?speakerNames.get(currentTrack)+': ':'';
+        paragraphs.push(prefix+text);
+        text='';currentTrack=null;
+      };
+      for(const w of subtitleWords(words)){
+        const token=w.text.trim().replace(/\s+/g,' ');
+        if(!token||w.end<=w.start)continue;
+        const gap=text?w.start-end:0;
+        if(text&&labelSpeakers&&(w.track!==currentTrack||gap>2.5))flushTxt();
+        else if(text&&!labelSpeakers&&gap>1.2)flushTxt();
+        const space=text&&!cjk.test(text.at(-1))&&!cjk.test(token[0])&&!/^[,.:;!?%’')\]]/.test(token)&&!/[“‘(\[]$/.test(text)?' ':'';
+        if(!text)currentTrack=w.track;
+        text+=(text?space:'')+token;
+        end=Math.max(end,w.end);
+        if(!labelSpeakers&&/[.!?。！？][”"’'）)\]]*$/.test(token))flushTxt();
+      }
+      flushTxt();
+      if(!paragraphs.length)return '';
+      return paragraphs.join(labelSpeakers?'\n\n':'\n')+'\n';
+    }
+    const vtt=format==='vtt',lines=vtt?['WEBVTT','']:[],pad=n=>String(n).padStart(2,'0');
     function stamp(ms){
       const secs=Math.floor(ms/1000);
       return [Math.floor(secs/3600),Math.floor(secs/60)%60,secs%60].map(pad).join(':')+
@@ -1586,7 +1789,6 @@
       lines.push(stamp(start)+' --> '+stamp(end),(prefix+text).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;'),'');
       text='';currentTrack=null;
     }
-    const cjk=/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}，。！？、；：]/u;
     const cost=s=>Array.from(s).reduce((n,ch)=>n+(cjk.test(ch)?1/22:1/42),0);
     for(const w of subtitleWords(words)){
       const token=w.text.trim().replace(/\s+/g,' ');
@@ -1665,6 +1867,7 @@
       if(c.kind==='silence'){if(c.sourceStart!==0)throw Error('Invalid silence segment.');}
       else if(!sources.has(c.sourceId)||c.sourceStart+c.duration>sources.get(c.sourceId).duration+.05)throw Error('Invalid timeline segment.');
       if(c.gain!==undefined&&(!Number.isFinite(c.gain)||c.gain<0||c.gain>4))throw Error('Invalid segment volume.');
+      if(c.manualPosition!==undefined&&typeof c.manualPosition!=='boolean')throw Error('Invalid timeline segment.');
       if(['fadeIn','fadeOut'].some(key=>c[key]!==undefined&&(!Number.isFinite(c[key])||c[key]<0||c[key]>c.duration+EPS)))throw Error('Invalid segment fade.');
       if((c.fadeIn||0)+(c.fadeOut||0)>c.duration+EPS)throw Error('Segment fades exceed its duration.');
     }
@@ -1682,17 +1885,19 @@
         for(const c of trackClips){
           if(c.kind==='silence')throw Error('Silence clips cannot be inserted on sync-locked tracks.');
           if(c.sourceId!==t.sourceId)throw Error('Sync-locked track clip does not match its synced source.');
-          const masterStart=c.sourceStart+t.syncOffset;
-          const masterEnd=masterStart+c.duration;
-          if(collapsed.some(r=>r.start<masterEnd-0.001&&r.end>masterStart+0.001)){
-            throw Error('Sync lock violation: clip timing overlaps a collapsed silence range.');
-          }
-          if(inserted.some(g=>g.at>masterStart+0.001&&g.at<masterEnd-0.001)){
-            throw Error('Sync lock violation: clip straddles a synced opening gap.');
-          }
-          const expectedStart=masterStart-collapsedBefore(collapsed,masterStart)+insertedBefore(inserted,masterStart);
-          if(Math.abs(c.start-expectedStart)>0.001){
-            throw Error('Sync lock violation: clip timing drifted from its synced track offset.');
+          if(c.manualPosition!==true){
+            const masterStart=c.sourceStart+t.syncOffset;
+            const masterEnd=masterStart+c.duration;
+            if(collapsed.some(r=>r.start<masterEnd-0.001&&r.end>masterStart+0.001)){
+              throw Error('Sync lock violation: clip timing overlaps a collapsed silence range.');
+            }
+            if(inserted.some(g=>g.at>masterStart+0.001&&g.at<masterEnd-0.001)){
+              throw Error('Sync lock violation: clip straddles a synced opening gap.');
+            }
+            const expectedStart=masterStart-collapsedBefore(collapsed,masterStart)+insertedBefore(inserted,masterStart);
+            if(Math.abs(c.start-expectedStart)>0.001){
+              throw Error('Sync lock violation: clip timing drifted from its synced track offset.');
+            }
           }
           if(c.start<prevEnd-EPS)throw Error('Sync-locked track contains overlapping segments.');
           prevEnd=c.start+c.duration;
@@ -1706,6 +1911,6 @@
     }
     return p;
   }
-  const api={uid,DEFAULT_COLORS,DEFAULT_VOLUME_RAMP,magicFillerLabels,collapsedBefore,insertedBefore,masterToTimeline,syncedOpeningRanges,timelineToMasterPoint,regionMultiplierAt,trackGainAt,projectTracks,ensureProjectTracks,remapVolumeRegionsForRemovals,remapVolumeRegionsForGap,isFreeTrack,nextTrackId,ensureMusicTrack,buildSyncedTrackClips,deleteTrack,addMusicTrack,addSyncedVoiceTrack,setTrackGain,upsertTrackVolumeRegion,removeTrackVolumeRegion,isMultiSpeaker,isSyncLocked,isSyncedTrack,validTrackIds,assertSyncEditAllowed,trimSyncedPreRoll,collapseSyncedRanges,splitSpeakersAndOpenGap,findFillerOnlySilences,findCollapsibleEditGaps,createMultiSpeakerProject,renderableClips,renderableTracks,deleteProjectRanges,normalizeClip,clipGain,trimClip,placeOnFreeTrack,insertionPoint,moveClip,pasteClip,insertSilence,duration,mergeRanges,deleteRanges,split,projectWords,wordIndex,wordsIn,sentences,labels,findMatches,isMatchLocked,filterUnlockedMatches,setWordsLocked,mergeMatchProposals,exportSubtitles,searchable,validate};
+  const api={uid,DEFAULT_COLORS,DEFAULT_VOLUME_RAMP,magicFillerLabels,collapsedBefore,insertedBefore,masterToTimeline,syncedOpeningRanges,timelineToMasterPoint,regionMultiplierAt,trackGainAt,projectTracks,ensureProjectTracks,remapVolumeRegionsForRemovals,remapVolumeRegionsForGap,isFreeTrack,nextTrackId,ensureMusicTrack,buildSyncedTrackClips,deleteTrack,isSourceInUse,deleteSource,addMusicTrack,addSyncedVoiceTrack,setTrackGain,upsertTrackVolumeRegion,removeTrackVolumeRegion,isMultiSpeaker,isSyncLocked,isSyncedTrack,validTrackIds,assertSyncEditAllowed,trimSyncedPreRoll,collapseSyncedRanges,splitSpeakersAndOpenGap,findFillerOnlySilences,findCollapsibleEditGaps,createMultiSpeakerProject,renderableClips,renderableTracks,deleteProjectRanges,normalizeClip,clipGain,trimClip,placeOnFreeTrack,insertionPoint,moveClip,slideClip,isSingleTrackProject,findSingleTrackSilences,removeSingleTrackSilences,pasteClip,insertSilence,duration,mergeRanges,deleteRanges,split,projectWords,wordIndex,wordsIn,sentences,labels,findMatches,isMatchLocked,filterUnlockedMatches,setWordsLocked,mergeMatchProposals,exportSubtitles,searchable,validate};
   if(typeof module!=='undefined')module.exports=api;else root.StudioCore=api;
 })(typeof window!=='undefined'?window:this);

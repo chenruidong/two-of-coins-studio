@@ -185,7 +185,7 @@ function multiEditor(initialProject = null, options = {}) {
     project: () => read('project'),
     click: id => el(id).onclick(),
     setFilter: value => { el('speakerFilter').value = value; el('speakerFilter').onchange({ target: el('speakerFilter') }); },
-    setEditTrack: value => { el('editTrack').value = String(value); el('editTrack').onchange({ target: el('editTrack') }); },
+    setEditTrack: value => { vm.runInContext(`setActiveTrack(${Number(value)})`, context); },
     selectWords: keys => { context.keys = keys; vm.runInContext('selected = new Set(keys); updateSelection()', context); },
     selectWaveform: (start, end, track) => {
       const x = t => 100 + t * read('scale') - el('timelineScroll').scrollLeft;
@@ -346,8 +346,7 @@ test('GUI enforces sync lock, performs non-ripple filler deletion, speaker filte
   const ui = multiEditor(p);
 
   // GUI sync lock checks
-  assert.equal(ui.el('syncLockBar').hidden, false);
-  assert.equal(ui.el('moveTool').disabled, true);
+  assert.equal(ui.el('collapseDeadAir').hidden, false);
   assert.equal(ui.el('applyPosition').disabled, true);
   assert.equal(ui.el('speakerFilterRow').hidden, false);
   // Menu commands for silence/paste are blocked by sync lock
@@ -457,9 +456,8 @@ test('multi-speaker setup dialog imports speakers and reference, runs clap & zoo
   assert.equal(p.tracks[2].includeInExport, false);
   assert.doesNotThrow(() => core.validate(p));
 
-  // Trim pre-roll via toolbar button
-  await ui.click('trimPreRoll');
-  const trimmed = ui.project();
+  // Trim pre-roll via core helper (and msTrimPreRoll checkbox in Multi-speaker dialog)
+  const trimmed = core.trimSyncedPreRoll(p);
   assert.equal(trimmed.tracks[0].syncOffset, 0);
   assert.equal(trimmed.tracks[1].syncOffset, -4.0);
   assert.doesNotThrow(() => core.validate(trimmed));

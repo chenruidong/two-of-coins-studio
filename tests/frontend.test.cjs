@@ -64,9 +64,23 @@ function editor(fixture, options = {}) {
     querySelectorAll: selector => selector === '.lane' ? lanes : selector === '[data-ui-text]' ? [...elements.values()].filter(el => Object.hasOwn(el.dataset,'uiText')) : [],
     querySelector: selector => selector === '[name="format"]:checked' ? {value: 'wav'} : selector==='dialog[open]' ? [...elements.values()].find(e=>e.open) : null
   };
-  let toastTimeouts = 0;
+  let toastTimeouts = 0, nextTimerId = 1;
+  const timers = new Map();
   const context = vm.createContext({StudioCore: core, StudioReview: review, StudioCutTiming: timing, window, document,
-    CSS: {escape: s => s}, setTimeout: () => ++toastTimeouts, clearTimeout() {}, requestAnimationFrame: fn => fn()});
+    CSS: {escape: s => s},
+    setTimeout: (fn, ms) => {
+      if (ms >= 5000) toastTimeouts++;
+      const id = nextTimerId++;
+      timers.set(id, {fn, ms});
+      return id;
+    },
+    clearTimeout: id => { timers.delete(id); },
+    requestAnimationFrame: fn => fn()});
+  const flushShortTimers = () => {
+    for (const [id, entry] of [...timers]) {
+      if (entry.ms <= 300) { timers.delete(id); entry.fn(); }
+    }
+  };
   vm.runInContext(i18nScript, context, {filename: 'i18n.js'});
   context.StudioI18n = window.StudioI18n;
   vm.runInContext(appScript, context, {filename: 'app.js'});
@@ -105,14 +119,14 @@ function editor(fixture, options = {}) {
       if (menuCmd[id]) return vm.runInContext(menuCmd[id], context);
       return element(id).onclick();
     },
-    select(id) {const c = read('project.clips').find(c => c.id === id); begin(id, c.start + c.duration / 2); element('timeline').onpointerup({pointerId: 1});},
+    select(id) {const c = read('project.clips').find(c => c.id === id); begin(id, c.start + c.duration / 2); element('timeline').onpointerup({pointerId: 1}); flushShortTimers();},
     begin,
     move(at, track = 0) {element('timeline').onpointermove({clientX: x(at), clientY: track === null ? 500 : y(track)});},
     moveClient(clientX, track = 0) {element('timeline').onpointermove({clientX, clientY: y(track)});},
     end() {element('timeline').onpointerup({pointerId: 1});},
     cancel() {element('timeline').onpointercancel();},
-    ruler(at) {element('timeline').onpointerdown({button: 0, pointerId: 2, clientX: x(at), clientY: 10, target: target({'.ruler': element('ruler')})});},
-    track(track) {element('editTrack').value = String(track); element('editTrack').onchange({target: element('editTrack')});},
+    ruler(at) {element('timeline').ondblclick({clientX: x(at), clientY: 10, target: target({'.ruler': element('ruler')})});},
+    track(track) {vm.runInContext(`activeTrack = ${Number(track)}; renderTimeline();`, context);},
     zoom(value) {element('zoom').value = String(value); element('zoom').oninput({target: element('zoom')});},
     sentence(at) {element('transcript').onclick({target: target({'[data-time]': {dataset: {time: String(at)}}})});},
     lane(track=0) {return lanes[track].children.map(el=>el.innerHTML).join('');},
@@ -120,7 +134,7 @@ function editor(fixture, options = {}) {
     nudge(boundary,ms) {element('reviewBoundaries').onclick({target:target({'[data-boundary]':{dataset:{boundary,ms:String(ms)}}})});},
     doubleClick(wordKey) {return element('timeline').ondblclick({target:target({'[data-word-key]':{dataset:{wordKey}}})});},
     caption(at,wordKey) {element('timeline').onpointerdown({button: 0, pointerId: 2, clientX: x(at), clientY: 90,
-      target: target({'.lane': lanes[0], '[data-word-time]': {dataset: {wordTime: String(at),wordKey}}})});},
+      target: target({'.lane': lanes[0], '[data-word-time]': {dataset: {wordTime: String(at),wordKey}}})}); flushShortTimers();},
     contextMenuWord(wordKey, clientX = 300, clientY = 200) {
       let prevented = false;
       element('transcript').oncontextmenu({clientX, clientY, preventDefault() {prevented = true;},
@@ -298,7 +312,7 @@ test('sentence timestamps and inline transcript words seek and reveal an offscre
   ui.sentence(21);
   assert.equal(ui.read('time'), 21);
   near(ui.element('timelineScroll').scrollLeft, 21 * ui.read('scale') - 70);
-  ui.caption(1);
+  ui.sentence(1);
   assert.equal(ui.read('time'), 1);
   near(ui.element('timelineScroll').scrollLeft, Math.max(0, ui.read('scale') - 70));
   assert.equal(ui.read('undoStack.length'), 0); assert.equal(ui.read('dirty'), false);
@@ -487,7 +501,7 @@ test('boundary changes use source time, reject overlap without mutation, and inv
 test('active review guards arrangement mutations and routes Delete into another reversible proposal', async () => {
   const ui = await batchReview(), before = ui.project(), historySize = ui.read('undoStack.length');
   ui.select(before.clips[0].id); ui.click('copy');
-  for(const id of ['import', 'paste', 'silence', 'split', 'applyEffects', 'applyPosition', 'moveTool']) await ui.click(id);
+  for(const id of ['import', 'paste', 'silence', 'split', 'applyEffects', 'applyPosition']) await ui.click(id);
   assert.deepEqual(ui.project(), before);
   assert.equal(ui.read('undoStack.length'), historySize);
   assert.equal(ui.nativeCalls.some(c => c.action === 'importAudio'), false);
@@ -735,17 +749,14 @@ test('language toggle preserves project, text, selection, playback time, and und
   ui.select('a'); ui.element('fadeIn').value = '1'; ui.element('fadeOut').value = '0'; ui.element('clipGain').value = '100'; ui.click('applyEffects');
   ui.ruler(4); ui.select('b');
   const before = ui.project(), time = ui.read('time'), selected = ui.read('selectedClip'), history = ui.read('undoStack.length');
-  ui.element('projectName').value = 'An unfinished title draft';
   await ui.click('languageToggle');
   assert.equal(ui.read('displayLanguage'), 'zh');
-  assert.equal(ui.element('saveState').textContent, '有未保存的修改');
   assert.equal(ui.element('toast').textContent, '');
-  assert.equal(ui.element('projectName').value, 'An unfinished title draft');
   assert.deepEqual(ui.project(), before); assert.equal(ui.read('time'), time);
   assert.equal(ui.read('selectedClip'), selected); assert.equal(ui.read('undoStack.length'), history);
   assert.ok(ui.read('words').every(w => before.sources.flatMap(s => s.words).some(original => original.text === w.text)));
   await ui.click('languageToggle');
-  assert.equal(ui.read('displayLanguage'), 'en'); assert.equal(ui.element('saveState').textContent, 'Unsaved changes');
+  assert.equal(ui.read('displayLanguage'), 'en');
   assert.deepEqual(ui.project(), before); assert.equal(ui.read('undoStack.length'), history);
   assert.deepEqual(ui.nativeCalls.filter(c => c.action === 'setLanguage').map(c => c.payload.language), ['zh','en']);
 });
@@ -819,10 +830,12 @@ test('800 px/s lane renders only buffered words at clip-relative positions near 
   ui.label('嗯');assert.match(ui.lane(),/word match filler/);
   ui.caption(40.87,'a:current');
   assert.deepEqual(ui.read('[...selected]'),['a:current']);assert.equal(ui.read('anchor'),'a:current');
-  near(ui.read('time'),40.87);near(parseFloat(ui.element('rangeOverlay').style.left),40.87*800);
+  near(parseFloat(ui.element('rangeOverlay').style.left),40.87*800);
   near(parseFloat(ui.element('rangeOverlay').style.width),120);
   assert.match(ui.element('selectionInfo').textContent,/1 word/);
   await ui.doubleClick('a:current');
+  near(ui.read('time'),40.87);
+  await ui.click('play');
   near(ui.nativeCalls.find(c=>c.action==='play').payload.time,40.87);
   scroll.onscroll();assert.match(ui.lane(),/word selected match filler playing/);
   ui.click('fillersToggle');assert.match(ui.element('transcript').innerHTML,/word selected match filler playing/);
@@ -889,10 +902,10 @@ test('review keyboard, original waveform labels, nudges, auto-advance and finish
   ui.click('reviewApproveAll');
   const approved=ui.project();assert.deepEqual(approved.review.cuts.map(c=>c.status),['restored','approved']);
   ui.click('reviewCommit');assert.equal(ui.project().review,undefined);
-  assert.equal(ui.element('import').disabled,false);assert.equal(ui.key('q'),false);
+  assert.equal(ui.element('import').disabled,false);assert.equal(ui.key('v'),false);
   near(core.duration(ui.project()),11.51);
   ui.click('undo');assert.deepEqual(ui.project(),approved);assert.equal(ui.read('sidebarMode'),'review');
-  ui.click('redo');assert.equal(ui.element('moveTool').disabled,false);
+  ui.click('redo');assert.equal(ui.project().review,undefined);
 });
 
 test('subtitle export uses the edited timeline regardless of search, holds pending reviews and preserves the project',async()=>{

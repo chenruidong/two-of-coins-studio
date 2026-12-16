@@ -55,7 +55,7 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var pendingProject: URL?
     private var pendingOperations = 0
     private var documentTitle: String?
-    private var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.4.2" }
+    private var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.5.0" }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
@@ -177,14 +177,22 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         edit.addItem(withTitle: StudioLanguage.text("Split Selected Track"), action: #selector(splitCommand), keyEquivalent: "")
         edit.addItem(withTitle: StudioLanguage.text("Insert Silence…"), action: #selector(silenceCommand), keyEquivalent: "")
         edit.addItem(withTitle: StudioLanguage.text("Delete Selection"), action: #selector(deleteCommand), keyEquivalent: "")
+        edit.addItem(.separator())
+        edit.addItem(withTitle: StudioLanguage.text("Audio Preprocessing…"), action: #selector(preprocessCommand), keyEquivalent: "")
         let windowRoot = NSMenuItem(); menu.addItem(windowRoot); windowRoot.submenu = NSMenu(title: StudioLanguage.text("Window"))
         windowRoot.submenu?.addItem(withTitle: StudioLanguage.text("Minimize"), action: #selector(NSWindow.miniaturize(_:)), keyEquivalent: "m")
         windowRoot.submenu?.addItem(withTitle: StudioLanguage.text("Zoom"), action: #selector(NSWindow.zoom(_:)), keyEquivalent: "")
         windowRoot.submenu?.addItem(.separator())
         let languageTitle = StudioLanguage.current == "zh" ? "语言：切换为 English" : "Language: Switch to 中文"
         windowRoot.submenu?.addItem(withTitle: languageTitle, action: #selector(toggleLanguageCommand), keyEquivalent: "")
+        let helpRoot = NSMenuItem(); menu.addItem(helpRoot)
+        let helpMenu = NSMenu(title: StudioLanguage.text("Help"))
+        helpRoot.submenu = helpMenu
+        let cheatsheet = helpMenu.addItem(withTitle: StudioLanguage.text("Show Cheatsheet"), action: #selector(showCheatsheetCommand), keyEquivalent: "/")
+        cheatsheet.keyEquivalentModifierMask = [.command, .shift]
         NSApp.mainMenu = menu
         NSApp.windowsMenu = windowRoot.submenu
+        NSApp.helpMenu = helpMenu
     }
 
     @objc private func about() {
@@ -209,7 +217,9 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     @objc private func splitCommand() { emit("command", ["command": "split"]) }
     @objc private func silenceCommand() { emit("command", ["command": "silence"]) }
     @objc private func deleteCommand() { emit("command", ["command": "delete"]) }
+    @objc private func preprocessCommand() { emit("command", ["command": "preprocess"]) }
     @objc private func toggleLanguageCommand() { emit("command", ["command": "toggleLanguage"]) }
+    @objc private func showCheatsheetCommand() { emit("command", ["command": "cheatsheet"]) }
     @objc private func copyCommand() { clipboardCommand("copy", fallback: #selector(NSText.copy(_:))) }
     @objc private func pasteCommand() { clipboardCommand("paste", fallback: #selector(NSText.paste(_:))) }
     private func clipboardCommand(_ command: String, fallback: Selector) {
@@ -366,14 +376,14 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func exportSubtitles(id: Any, payload: [String: Any]) {
-        guard let format = payload["format"] as? String, ["srt", "vtt"].contains(format),
-              let type = UTType(filenameExtension: format),
+        guard let format = payload["format"] as? String, ["txt", "srt", "vtt"].contains(format),
+              let type = (format == "txt" ? UTType.plainText : UTType(filenameExtension: format)),
               let text = payload["text"] as? String, !text.isEmpty else {
             resolve(id: id, error: StudioError.message("Invalid subtitle format."))
             return
         }
         let panel = NSSavePanel()
-        panel.title = StudioLanguage.text("Export subtitles")
+        panel.title = StudioLanguage.text("Export transcript")
         panel.prompt = StudioLanguage.text("Save")
         panel.allowedContentTypes = [type]
         panel.nameFieldStringValue = (payload["name"] as? String ?? StudioLanguage.text("Podcast edit")) + "." + format
@@ -720,10 +730,17 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             allowedTracks = parsedTracks
         }
         let isSyncLocked = (project["mode"] as? String == "multispeaker") && ((project["sync"] as? [String: Any])?["locked"] as? Bool == true)
-        var parsedClips = [StudioClip]()
+        var parsedClips = [(clip: StudioClip, manualPosition: Bool)]()
         for data in clips {
             guard ["start", "duration", "sourceStart", "track"].allSatisfy({ number(data[$0])?.isFinite == true }) else {
                 throw invalid("timeline timing")
+            }
+            var manualPosition = false
+            if let rawManual = data["manualPosition"] {
+                guard let flag = rawManual as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else {
+                    throw invalid("timeline segments")
+                }
+                manualPosition = flag.boolValue
             }
             let clip = try StudioClip(data)
             guard let rawTrack = number(data["track"]), floor(rawTrack) == rawTrack, allowedTracks.contains(Int(rawTrack)) else {
@@ -737,7 +754,7 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                     throw invalid("timeline segments")
                 }
             }
-            parsedClips.append(clip)
+            parsedClips.append((clip, manualPosition))
         }
         if isSyncLocked {
             guard !trackSpecs.isEmpty else { throw invalid("sync-locked track metadata") }
@@ -793,19 +810,24 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                       let syncOffset = spec.syncOffset, syncOffset.isFinite else {
                     throw invalid("sync-locked track metadata")
                 }
-                let trackClips = parsedClips.filter { $0.track == trackId }.sorted { $0.start < $1.start }
+                let trackClips = parsedClips.filter { $0.clip.track == trackId }.sorted { $0.clip.start < $1.clip.start }
                 var previousEnd = -Double.infinity
-                for clip in trackClips {
-                    let masterStart = clip.sourceStart + syncOffset
-                    let masterEnd = masterStart + clip.duration
-                    let overlapsCollapsed = collapsed.contains { $0.start < masterEnd - 0.001 && $0.end > masterStart + 0.001 }
-                    let straddlesInserted = inserted.contains { $0.at > masterStart + 0.001 && $0.at < masterEnd - 0.001 }
-                    let expectedStart = masterStart - collapsedBefore(masterStart) + insertedBefore(masterStart)
+                for entry in trackClips {
+                    let clip = entry.clip
                     guard !clip.isSilence, clip.sourceID == sourceId,
-                          !overlapsCollapsed, !straddlesInserted,
-                          abs(clip.start - expectedStart) <= 0.001,
                           clip.start >= previousEnd - 0.000001 else {
                         throw invalid("sync-locked timeline segments")
+                    }
+                    if !entry.manualPosition {
+                        let masterStart = clip.sourceStart + syncOffset
+                        let masterEnd = masterStart + clip.duration
+                        let overlapsCollapsed = collapsed.contains { $0.start < masterEnd - 0.001 && $0.end > masterStart + 0.001 }
+                        let straddlesInserted = inserted.contains { $0.at > masterStart + 0.001 && $0.at < masterEnd - 0.001 }
+                        let expectedStart = masterStart - collapsedBefore(masterStart) + insertedBefore(masterStart)
+                        guard !overlapsCollapsed, !straddlesInserted,
+                              abs(clip.start - expectedStart) <= 0.001 else {
+                            throw invalid("sync-locked timeline segments")
+                        }
                     }
                     previousEnd = clip.start + clip.duration
                 }

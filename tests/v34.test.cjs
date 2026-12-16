@@ -119,11 +119,20 @@ function createV34Harness(initialProject, options = {}) {
     }
   };
 
+  let nextTimerId = 1;
+  const timers = new Map();
   const context = vm.createContext({
     StudioCore: core, StudioReview: review, StudioCutTiming: timing,
     window: windowObj, document: documentObj, CSS: { escape: s => s },
-    setTimeout: () => 1, clearTimeout() {}, requestAnimationFrame: fn => fn()
+    setTimeout: (fn, ms) => { const id = nextTimerId++; timers.set(id, { fn, ms }); return id; },
+    clearTimeout: id => { timers.delete(id); },
+    requestAnimationFrame: fn => fn()
   });
+  const flushShortTimers = () => {
+    for (const [id, entry] of [...timers]) {
+      if (entry.ms <= 300) { timers.delete(id); entry.fn(); }
+    }
+  };
   vm.runInContext(i18nScript, context);
   context.StudioI18n = windowObj.StudioI18n;
   vm.runInContext(appScript, context);
@@ -159,6 +168,7 @@ function createV34Harness(initialProject, options = {}) {
       const target = { closest: s => s === '.lane' ? lanes[laneIdx] : s === '[data-clip]' ? { dataset: { clip: clipId } } : null };
       el('timeline').onpointerdown({ button: 0, pointerId: 1, clientX: x(t), clientY: y(laneIdx), target });
       el('timeline').onpointerup({ pointerId: 1 });
+      flushShortTimers();
     },
     dblClickLane: (t, laneIdx = 0) => {
       const lanes = updateDynamicLanes();
@@ -280,12 +290,11 @@ test('4: Save as… menu command triggers saveProject with saveAs:true and updat
   assert.ok(saveCall);
   assert.equal(saveCall.payload.saveAs, true);
   assert.equal(ui.project().name, 'My Renamed Podcast');
-  assert.equal(ui.el('projectName').value, 'My Renamed Podcast');
 });
 
-test('5, 6, 7: Combined track removed, docked horizontal scrollbar syncs bidirectionally, compact wave & larger 16px subtitles', () => {
-  assert.match(css, /\.clip-caption\{[^}]*font-size:16px/);
-  assert.match(css, /\.clip-caption \.word\{[^}]*font-size:16px/);
+test('5, 6, 7: Combined track removed, docked horizontal scrollbar syncs bidirectionally, and larger 19px subtitles', () => {
+  assert.match(css, /\.clip-caption\{[^}]*font-size:19px/);
+  assert.match(css, /\.clip-caption \.word\{[^}]*font-size:19px/);
   assert.match(css, /\.timeline-hscroll::-webkit-scrollbar\{height:22px/);
 
   const ui = createV34Harness(makeMultiFixture());
@@ -303,9 +312,9 @@ test('5, 6, 7: Combined track removed, docked horizontal scrollbar syncs bidirec
   ui.el('timelineScroll').onscroll();
   assert.equal(ui.el('timelineHScroll').scrollLeft, 110);
 
-  // Waveform heights are reduced (<= 42px multi-speaker, <= 52px single)
+  // Decluttered v3.5.0 multi-speaker waveform height is 58px (taller than v3.4.0's 42px)
   const lm = vm.runInContext('laneMetrics(0)', ui.context);
-  assert.ok(lm.waveHeight <= 42, `Expected compact multi-speaker waveHeight <= 42, got ${lm.waveHeight}`);
+  assert.equal(lm.waveHeight, 58);
 });
 
 test('8 & 11: Single-click segment selects & opens bottom volume bar without seeking; double-click seeks; drag cursor scrubs vs drag outside selects', () => {

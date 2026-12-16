@@ -317,7 +317,7 @@ test('GUI Magic Edit defaults to Zoom sync, trims pre-roll, transcribes without 
 
   const autoSave = ui.nativeCalls.filter(c => c.action === 'autoSaveProject').at(-1);
   assert.ok(autoSave);
-  assert.equal(ui.el('saveState').textContent.startsWith('Auto-saved'), true);
+  assert.equal(ui.read('dirty'), false);
 
   // Now lock "uh" via right-click context menu, select both filler chips ("um" + "uh"), and bulk remove:
   // "uh" stays protected, while "um" [5, 6] is removed and its filler-only silence is collapsed across all speakers!
@@ -410,23 +410,22 @@ test('GUI audio preprocessing updates sources, enables processed audio in playba
     }
   });
 
-  await ui.click('preprocessBtn');
+  vm.runInContext("window.nativeEvent('command', { command: 'preprocess' })", ui.context);
   assert.equal(ui.el('preprocessDialog').open, true);
   await ui.click('ppRun');
   await new Promise(r => setTimeout(r, 10));
 
   assert.equal(ui.project().audioProcessing.enabled, true);
   assert.equal(ui.project().sources[0].processedPath, '/tmp/projects/pp/cache/processed/s0.wav');
-  assert.equal(ui.el('preprocessPill').hidden, false);
-  assert.equal(ui.el('preprocessPill').textContent, 'Processed');
 
   await ui.click('play');
   const play1 = ui.nativeCalls.filter(c => c.action === 'play').at(-1);
   assert.equal(play1.payload.sources[0].useProcessed, true);
   assert.equal(play1.payload.sources[0].processedPath, '/tmp/projects/pp/cache/processed/s0.wav');
 
-  // Toggle to Original via pill
-  await ui.click('preprocessPill');
+  // Toggle to Original via preprocess dialog bypass button
+  vm.runInContext("window.nativeEvent('command', { command: 'preprocess' })", ui.context);
+  assert.equal(ui.el('ppBypass').hidden, false);
+  await ui.click('ppBypass');
   assert.equal(ui.project().audioProcessing.enabled, false);
-  assert.equal(ui.el('preprocessPill').textContent, 'Original');
 });
