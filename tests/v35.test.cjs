@@ -509,7 +509,7 @@ test('Req 13 & 14: Zoomed-out Chinese subtitles show first few chars + ellipsis 
   assert.match(css, /\.clip-caption\{[^}]*height:44px[^}]*font-size:19px/);
   assert.match(css, /\.track-labels,\.tracks-container\.multispeaker \.track-labels\{width:192px/);
 
-  // Zoomed-out Chinese subtitles: show first few chars + "…" with ZERO ordinary .compact vertical bars!
+  // Zoomed-out Chinese subtitles: show first few chars + "..." with ZERO ordinary .compact vertical bars!
   const chars = ['你', '是', '一', '个', '很', '好', '的', '朋', '友', '吧'];
   const p = {
     version: 3,
@@ -524,7 +524,8 @@ test('Req 13 & 14: Zoomed-out Chinese subtitles show first few chars + ellipsis 
   // Set zoom to 40 px/s -> 10 chars span 1.5s = 60px (cannot fit all 10 chars at 19px each!)
   vm.runInContext('scale = 40; renderTimeline();', ui.context);
   const laneHtml = ui.laneHtml(0);
-  assert.match(laneHtml, /class="caption-ellipsis"[^>]*>…<\/span>/, 'Zoomed-out Chinese subtitles must show ellipsis');
+  assert.match(laneHtml, /class="caption-ellipsis"[^>]*>\.\.\.<\/span>/, 'Zoomed-out Chinese subtitles must show three-dot ellipsis');
   assert.doesNotMatch(laneHtml, /class="word compact"/, 'Ordinary omitted Chinese chars must NOT render as .compact vertical bars');
   assert.match(laneHtml, />你<\/button>/, 'First character of dense cluster must be visible');
+  assert.match(laneHtml, />是<\/button>/, 'At least two characters of dense cluster must be visible');
 });

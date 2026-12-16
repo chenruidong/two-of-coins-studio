@@ -672,26 +672,49 @@ function captionButton(w,left,width,displayText){
   const key=escape(w.key),title=escape(wordTitle(w,true));
   return `<button class="${wordClasses(w)}${text?'':' compact'}" data-key="${key}" data-word-key="${key}"${w.locked?' data-locked="true"':''} data-bulk-state="${state}" data-word-time="${w.start}" data-word-end="${w.end}" style="left:${left.toFixed(2)}px;width:${width.toFixed(2)}px" title="${title}" aria-label="${title}">${text?escape(text):''}</button>`;
 }
+const CAPTION_CJK_RE=/[\u3000-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF]/;
+const CAPTION_CJK_LETTER_RE=/[\u3400-\u9FFF\uF900-\uFAFF]/;
+const CAPTION_PUNCT_RE=/^[\p{P}\p{S}\s]+$/u;
+const CAPTION_ELLIPSIS='...';
+const CAPTION_ELLIPSIS_W=20;
+const CAPTION_CHUNK_MAX_PX=128;
+const CAPTION_CHUNK_GAP_PX=8;
+const CAPTION_PAUSE_SEC=0.45;
+const CAPTION_MIN_CHARS=2;
 function captionCharWidth(ch){
-  return /[\u3000-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF]/.test(ch)?19:10.5;
+  return CAPTION_CJK_RE.test(ch)?19:10.5;
 }
 function measureCaptionText(str){
   let sum=0;
   for(const ch of Array.from(str))sum+=captionCharWidth(ch);
   return sum;
 }
-function truncateCaptionText(str,maxPx){
-  const ellipsisW=14;
-  const fullW=Math.ceil(measureCaptionText(str));
-  if(fullW<=maxPx)return {text:str,width:fullW,truncated:false};
-  if(maxPx<ellipsisW)return null;
-  let acc=0,out='';
-  for(const ch of Array.from(str)){
+function captionContentCharCount(str){
+  let count=0;
+  for(const ch of Array.from(str))if(!CAPTION_PUNCT_RE.test(ch))count++;
+  return count;
+}
+function sliceCaptionPrefix(str,maxPx,minContentChars=1){
+  const chars=Array.from(str);
+  if(!chars.length)return null;
+  const fullW=Math.ceil(measureCaptionText(str))+4;
+  const totalContent=captionContentCharCount(str);
+  if(fullW<=maxPx)return {text:str,width:fullW,contentChars:totalContent||chars.length,truncated:false};
+  const floor=Math.max(1,minContentChars);
+  const useRaw=totalContent===0;
+  let acc=0,out='',content=0,count=0;
+  for(const ch of chars){
     const cw=captionCharWidth(ch);
-    if(acc+cw+ellipsisW>maxPx)break;
-    acc+=cw;out+=ch;
+    const metFloor=useRaw?count>=floor:content>=floor;
+    if(metFloor&&Math.ceil(acc+cw)+4>maxPx)break;
+    acc+=cw;out+=ch;count++;
+    if(!CAPTION_PUNCT_RE.test(ch))content++;
   }
-  return out?{text:out+'…',width:Math.ceil(acc+ellipsisW),truncated:true}:{text:'…',width:ellipsisW,truncated:true};
+  return {text:out,width:Math.ceil(acc)+4,contentChars:useRaw?count:content,truncated:count<chars.length};
+}
+function nextNonEmptyWordIndex(list,from){
+  for(let k=from;k<list.length;k++)if(list[k].text.trim())return k;
+  return -1;
 }
 function captionLane(clip,scroll,viewport){
   if(trackOf(clip.track)?.role!=='speaker')return '';
@@ -702,73 +725,133 @@ function captionLane(clip,scroll,viewport){
   const visStart=Math.max(clip.start,scroll/scale-.5),visEnd=Math.min(clip.start+clip.duration,(scroll+viewport)/scale+.5);
   const visWords=[...C.wordsIn(index,visStart-shift,visEnd-shift)];
   const clipEndPx=clip.duration*scale;
-  const ELLIPSIS_W=14;
-  const CHUNK_MAX_PX=128;
   const buttons=[];
-  let cursorRight=-Infinity;
+  let cursorRight=-Infinity,hasCaptionText=false,prevNonEmpty=null;
   const isPriority=w=>Boolean(w.locked)||selected.has(w.key)||bulkCandidateKeys.has(w.key)||keptMatchKeys.has(w.key)||(playing&&!previewPlayback&&time>=w.start&&time<w.end);
   for(let i=0;i<visWords.length;i++){
     const w=visWords[i];
     const left=(w.start-index.origin)*scale,rawWidth=Math.max(1,(w.end-w.start)*scale);
     const text=w.text.trim();
     if(!text)continue;
+    const prevWord=prevNonEmpty;
+    prevNonEmpty=w;
     if(left<cursorRight){
       if(isPriority(w))buttons.push(captionButton(w,left,rawWidth,''));
       continue;
     }
     const wordW=Math.ceil(measureCaptionText(text))+4;
-    const nextW=visWords[i+1];
+    const nextIdx=nextNonEmptyWordIndex(visWords,i+1);
+    const nextW=nextIdx>=0?visWords[nextIdx]:null;
     const nextLeft=nextW?(nextW.start-index.origin)*scale:Infinity;
     const collidesNext=nextLeft<left+wordW;
     const overflowsClip=left+wordW>clipEndPx;
     if(!collidesNext&&!overflowsClip){
       buttons.push(captionButton(w,left,Math.max(rawWidth,wordW),text));
       cursorRight=left+wordW;
+      hasCaptionText=true;
       continue;
     }
-    // Zoomed out / dense run: pack the first few consecutive words cleanly then append "…"
-    let nextPauseLeft=clipEndPx;
-    for(let k=i+1;k<visWords.length&&(visWords[k].start-w.start)*scale<=CHUNK_MAX_PX+4;k++){
-      if(visWords[k].start-visWords[k-1].end>0.45){
-        nextPauseLeft=(visWords[k].start-index.origin)*scale-4;
-        break;
-      }
-    }
-    const chunkRight=Math.min(clipEndPx,nextPauseLeft,left+CHUNK_MAX_PX);
-    const budget=chunkRight-left;
-    if(budget<ELLIPSIS_W){
+    // Avoid starting a clipped sliver right at the clip's right edge once text is already shown.
+    if(hasCaptionText&&clipEndPx-left<19){
       if(isPriority(w))buttons.push(captionButton(w,left,rawWidth,''));
       continue;
     }
-    let xPos=left,packed=0,endedWithEllipsis=false;
+    // If cursorRight landed mid-chunk and a fresh audio chunk starts within half a character
+    // (or only a <2-char orphan tail remains before a colliding next chunk), advance to that
+    // next chunk so zoomed-out labels open cleanly on chunk beginnings with >=2 characters.
+    if(prevWord&&w.start-prevWord.end<=CAPTION_PAUSE_SEC){
+      if(nextW&&nextW.start-w.end>CAPTION_PAUSE_SEC&&captionContentCharCount(text)<CAPTION_MIN_CHARS&&nextLeft<left+wordW+CAPTION_ELLIPSIS_W){
+        if(isPriority(w))buttons.push(captionButton(w,left,rawWidth,''));
+        continue;
+      }
+      let snapToNextChunk=false,scanPrev=w;
+      for(let k=i+1;k<visWords.length;k++){
+        const kw=visWords[k];
+        if(!kw.text.trim())continue;
+        const kwLeft=(kw.start-index.origin)*scale;
+        if(kwLeft>left+12||kwLeft>clipEndPx-19)break;
+        if(kw.start-scanPrev.end>CAPTION_PAUSE_SEC){snapToNextChunk=true;break;}
+        scanPrev=kw;
+      }
+      if(snapToNextChunk){
+        if(isPriority(w))buttons.push(captionButton(w,left,rawWidth,''));
+        continue;
+      }
+    }
+    // Zoomed out / dense run: always show at least 2 content chars (CJK) or 1 word (>=2 chars
+    // when available) even if it exceeds the zoomed-out audio chunk width, followed by "...".
+    let nextPauseLeft=clipEndPx;
+    let prevScan=w;
+    for(let k=i+1;k<visWords.length&&(visWords[k].start-w.start)*scale<=CAPTION_CHUNK_MAX_PX+4;k++){
+      const kw=visWords[k];
+      if(!kw.text.trim())continue;
+      if(kw.start-prevScan.end>CAPTION_PAUSE_SEC){
+        nextPauseLeft=(kw.start-index.origin)*scale-4;
+        break;
+      }
+      prevScan=kw;
+    }
+    const chunkRight=Math.min(clipEndPx,nextPauseLeft,left+CAPTION_CHUNK_MAX_PX);
+    const textLimit=chunkRight-CAPTION_ELLIPSIS_W;
+    const maxPackRight=left+CAPTION_CHUNK_MAX_PX-CAPTION_ELLIPSIS_W;
+    let xPos=left,packed=0,packedContent=0,truncated=false,lastPackedIdx=i,prevPacked=null;
     for(let j=i;j<visWords.length;j++){
       const cw=visWords[j];
       const ct=cw.text.trim();
       if(!ct)continue;
-      if(j>i&&cw.start-visWords[j-1].end>0.45)break;
-      const cwPx=Math.ceil(measureCaptionText(ct))+2;
-      if(packed===0&&xPos+cwPx+ELLIPSIS_W>chunkRight){
-        const trunc=truncateCaptionText(ct,chunkRight-xPos);
-        if(trunc){
-          buttons.push(captionButton(cw,xPos,Math.max(1,trunc.width),trunc.text));
-          xPos+=trunc.width;
-          endedWithEllipsis=trunc.truncated;
-          packed=1;
+      if(prevPacked&&cw.start-prevPacked.end>CAPTION_PAUSE_SEC)break;
+      const cwPx=Math.ceil(measureCaptionText(ct))+4;
+      const cwContent=captionContentCharCount(ct)||Array.from(ct).length;
+      const needFloor=packed===0||packedContent<CAPTION_MIN_CHARS;
+      const afterCurIdx=nextNonEmptyWordIndex(visWords,j+1);
+      const afterCurW=afterCurIdx>=0?visWords[afterCurIdx]:null;
+      const afterCurLeft=afterCurW?(afterCurW.start-index.origin)*scale:Infinity;
+      const fitsCleanChunkEnd=!afterCurW||(afterCurW.start-cw.end>CAPTION_PAUSE_SEC&&afterCurLeft>=xPos+cwPx+CAPTION_CHUNK_GAP_PX);
+      const wordLimit=fitsCleanChunkEnd?chunkRight:textLimit;
+      if(!needFloor&&xPos+cwPx>wordLimit)break;
+      let displayText=ct,displayW=cwPx,displayContent=cwContent;
+      if(xPos+cwPx>wordLimit){
+        const isCjkWord=CAPTION_CJK_LETTER_RE.test(ct);
+        if(isCjkWord){
+          const need=Math.max(1,CAPTION_MIN_CHARS-packedContent);
+          const avail=Math.max(0,textLimit-xPos);
+          const sliced=sliceCaptionPrefix(ct,avail,need);
+          if(!sliced)break;
+          displayText=sliced.text;displayW=sliced.width;displayContent=sliced.contentChars;
+          truncated=sliced.truncated;
+        }else{
+          const hardAvail=Math.max(0,maxPackRight-xPos);
+          if(cwPx>hardAvail){
+            const need=packed===0?CAPTION_MIN_CHARS:Math.max(1,CAPTION_MIN_CHARS-packedContent);
+            const sliced=sliceCaptionPrefix(ct,hardAvail,need);
+            if(!sliced)break;
+            displayText=sliced.text;displayW=sliced.width;displayContent=sliced.contentChars;
+            truncated=sliced.truncated;
+          }
         }
-        break;
       }
-      if(xPos+cwPx+ELLIPSIS_W>chunkRight)break;
-      const cwRaw=Math.max(1,(cw.end-cw.start)*scale);
-      buttons.push(captionButton(cw,xPos,Math.max(cwRaw,cwPx),ct));
-      xPos+=cwPx;
+      buttons.push(captionButton(cw,xPos,Math.max(1,displayW),displayText));
+      xPos+=displayW;
       packed++;
-      i=j;
+      packedContent+=displayContent;
+      lastPackedIdx=j;
+      prevPacked=cw;
+      if(truncated)break;
     }
-    if(!endedWithEllipsis&&xPos+ELLIPSIS_W<=clipEndPx){
-      buttons.push(`<span class="caption-ellipsis" style="left:${xPos.toFixed(2)}px" aria-hidden="true">…</span>`);
-      xPos+=ELLIPSIS_W;
+    if(packed>0){
+      const afterIdx=nextNonEmptyWordIndex(visWords,lastPackedIdx+1);
+      const afterW=afterIdx>=0?visWords[afterIdx]:null;
+      const afterLeft=afterW?(afterW.start-index.origin)*scale:Infinity;
+      const omitted=truncated||(afterW&&(afterW.start-prevPacked.end<=CAPTION_PAUSE_SEC||afterLeft<xPos+CAPTION_CHUNK_GAP_PX));
+      if(omitted&&xPos+CAPTION_ELLIPSIS_W<=clipEndPx){
+        buttons.push(`<span class="caption-ellipsis" style="left:${xPos.toFixed(2)}px" aria-hidden="true">${CAPTION_ELLIPSIS}</span>`);
+        xPos+=CAPTION_ELLIPSIS_W;
+      }
+      cursorRight=xPos+CAPTION_CHUNK_GAP_PX;
+      hasCaptionText=true;
+      prevNonEmpty=prevPacked;
+      i=lastPackedIdx;
     }
-    cursorRight=xPos+8;
   }
   return '<div class="clip-caption">'+buttons.join('')+'</div>';
 }
