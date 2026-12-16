@@ -13,6 +13,8 @@
 ### Homebrew（推荐）
 
 ```bash
+brew tap chenruidong/tap
+brew trust chenruidong/tap
 brew install --cask chenruidong/tap/two-of-coins-studio
 ```
 

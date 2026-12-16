@@ -13,6 +13,8 @@ Requires Apple silicon and macOS 14+.
 ### Homebrew (recommended)
 
 ```bash
+brew tap chenruidong/tap
+brew trust chenruidong/tap
 brew install --cask chenruidong/tap/two-of-coins-studio
 ```
 
