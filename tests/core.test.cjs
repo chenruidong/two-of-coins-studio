@@ -129,7 +129,7 @@ test('fades normalize safely and linear gain matches both edges',()=>{
   assert.equal(C.clipGain(faded,-1),0);assert.equal(C.clipGain(faded,11),0);
   const normalized=C.normalizeClip({...faded,fadeIn:8,fadeOut:8});
   assert.deepEqual([normalized.fadeIn,normalized.fadeOut],[5,5]);
-  assert.deepEqual([C.normalizeClip({...faded,gain:2}).gain,C.normalizeClip({...faded,gain:-1}).gain],[1,0]);
+  assert.deepEqual([C.normalizeClip({...faded,gain:2}).gain,C.normalizeClip({...faded,gain:5}).gain,C.normalizeClip({...faded,gain:-1}).gain],[2,4,0]);
 });
 test('split keeps each original outer fade once and clamps it to the retained piece',()=>{
   const faded={...row('a',0,10),fadeIn:4,fadeOut:4,gain:.5};
@@ -150,8 +150,8 @@ test('delete and trim do not duplicate fades at new edit boundaries',()=>{
 });
 test('project validation rejects malformed fades, gain, and duplicate clip identities',()=>{
   const project=c=>({version:1,sources:[{id:'s',path:'/audio.wav',duration:20}],clips:[c]});
-  for(const patch of [{gain:NaN},{gain:1.1},{fadeIn:-1},{fadeOut:Infinity},{fadeIn:3},{fadeIn:1.5,fadeOut:1.5}])assert.throws(()=>C.validate(project({...row('a',0),...patch})));
-  assert.doesNotThrow(()=>C.validate(project({...row('a',0),fadeIn:1,fadeOut:1,gain:0})));
+  for(const patch of [{gain:NaN},{gain:4.1},{fadeIn:-1},{fadeOut:Infinity},{fadeIn:3},{fadeIn:1.5,fadeOut:1.5}])assert.throws(()=>C.validate(project({...row('a',0),...patch})));
+  assert.doesNotThrow(()=>C.validate(project({...row('a',0),fadeIn:1,fadeOut:1,gain:2.5})));
   const duplicated=project(row('a',0));duplicated.clips.push(row('a',2));assert.throws(()=>C.validate(duplicated));
 });
 test('many insertion moves preserve duration, source offsets, and non-overlapping order',()=>{

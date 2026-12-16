@@ -55,7 +55,7 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var pendingProject: URL?
     private var pendingOperations = 0
     private var documentTitle: String?
-    private var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.2.1" }
+    private var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.4.0" }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         makeMenu()
@@ -486,9 +486,13 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             }
             return
         }
-        let panel = NSSavePanel(); panel.title = StudioLanguage.text("Save project")
+        let panel = NSSavePanel(); panel.title = StudioLanguage.text(saveAs ? "Save project as" : "Save project")
         panel.prompt = StudioLanguage.text("Save")
-        let defaultName = ProjectStore.slugify(project["name"] as? String ?? "new_project")
+        let rawName = (project["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+        let untitledNames: Set<String> = ["", "Untitled episode", "未命名节目", "Untitled podcast"]
+        let defaultName = untitledNames.contains(rawName) ? ProjectStore.slugify(rawName) : rawName
         panel.nameFieldStringValue = defaultName
         try? FileManager.default.createDirectory(at: ProjectStore.baseDirectory, withIntermediateDirectories: true)
         panel.directoryURL = projectDirectoryURL?.deletingLastPathComponent() ?? ProjectStore.baseDirectory
@@ -498,8 +502,55 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             guard response == .OK, let url = panel.url else { self.resolve(id: id, result: ["cancelled": true]); return }
             do {
                 let targetDir = url.pathExtension.lowercased() == "podcaststudio" ? url.deletingPathExtension() : url
-                let result = try ProjectStore.save(
-                    project: project,
+                let chosenName = targetDir.lastPathComponent
+                var updatedProject = project
+                if !chosenName.isEmpty {
+                    updatedProject["name"] = chosenName
+                }
+                try ProjectStore.ensureSubdirectories(in: targetDir)
+                if let oldDir = self.projectDirectoryURL,
+                   oldDir.resolvingSymlinksInPath().standardizedFileURL != targetDir.resolvingSymlinksInPath().standardizedFileURL {
+                    let fm = FileManager.default
+                    let oldProcessedDir = oldDir.appendingPathComponent("cache/processed", isDirectory: true)
+                    let newProcessedDir = targetDir.appendingPathComponent("cache/processed", isDirectory: true)
+                    if let processedFiles = try? fm.contentsOfDirectory(at: oldProcessedDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                        for srcFile in processedFiles {
+                            let dstFile = newProcessedDir.appendingPathComponent(srcFile.lastPathComponent)
+                            if !fm.fileExists(atPath: dstFile.path) {
+                                try fm.copyItem(at: srcFile, to: dstFile)
+                            }
+                        }
+                    }
+                    let oldPrefix = oldProcessedDir.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+                    func remapProcessed(_ raw: String) -> String {
+                        let std = URL(fileURLWithPath: raw).resolvingSymlinksInPath().standardizedFileURL.path
+                        if std.hasPrefix(oldPrefix) {
+                            return newProcessedDir.appendingPathComponent(URL(fileURLWithPath: raw).lastPathComponent).path
+                        }
+                        return raw
+                    }
+                    if var srcs = updatedProject["sources"] as? [[String: Any]] {
+                        for i in srcs.indices {
+                            if let p = srcs[i]["processedPath"] as? String, !p.isEmpty {
+                                srcs[i]["processedPath"] = remapProcessed(p)
+                            }
+                        }
+                        updatedProject["sources"] = srcs
+                    }
+                    if var ap = updatedProject["audioProcessing"] as? [String: Any],
+                       var perSource = ap["perSource"] as? [String: [String: Any]] {
+                        for (sid, var info) in perSource {
+                            if let p = info["processedPath"] as? String, !p.isEmpty {
+                                info["processedPath"] = remapProcessed(p)
+                            }
+                            perSource[sid] = info
+                        }
+                        ap["perSource"] = perSource
+                        updatedProject["audioProcessing"] = ap
+                    }
+                }
+                var result = try ProjectStore.save(
+                    project: updatedProject,
                     to: targetDir,
                     historyEntry: payload["historyEntry"] as? [String: Any],
                     syncDetails: payload["syncDetails"] as? [String: Any],
@@ -509,6 +560,11 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 self.projectDirectoryURL = targetDir
                 self.projectURL = targetDir.appendingPathComponent("project.podcaststudio")
                 self.dirty = false; self.window.isDocumentEdited = false
+                if !chosenName.isEmpty {
+                    self.documentTitle = chosenName
+                    self.window.title = "\(chosenName) — \(StudioLanguage.appName)"
+                    result["name"] = chosenName
+                }
                 self.window.representedURL = targetDir
                 self.resolve(id: id, result: result)
             } catch { self.resolve(id: id, error: error) }

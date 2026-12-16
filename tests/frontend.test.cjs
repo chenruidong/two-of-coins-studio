@@ -247,12 +247,14 @@ test('numeric fade and gain controls clamp combined duration and reject invalid 
   ui.element('fadeIn').value = '8'; ui.element('fadeOut').value = '8'; ui.element('clipGain').value = '45'; ui.click('applyEffects');
   near(clip(ui, 'a').fadeIn, 5); near(clip(ui, 'a').fadeOut, 5); near(clip(ui, 'a').gain, .45);
   const edited = ui.project();
-  for(const [field, value] of [['fadeIn', '-1'], ['fadeOut', 'NaN'], ['clipGain', '101'], ['clipGain', '-1']]) {
+  for(const [field, value] of [['fadeIn', '-1'], ['fadeOut', 'NaN'], ['clipGain', '401'], ['clipGain', '-1']]) {
     ui.select('a'); ui.element(field).value = value; ui.click('applyEffects');
     assert.deepEqual(ui.project(), edited); assert.equal(ui.read('undoStack.length'), 1);
-    assert.match(ui.element('toast').textContent, /nonnegative.*100%/);
+    assert.match(ui.element('toast').textContent, /nonnegative.*400%/);
   }
-  ui.click('undo'); assert.deepEqual(ui.project(), fixture());
+  ui.select('a'); ui.element('clipGain').value = '200'; ui.click('applyEffects');
+  near(clip(ui, 'a').gain, 2.0);
+  ui.click('undo'); ui.click('undo'); assert.deepEqual(ui.project(), fixture());
 });
 
 test('clipboard paste creates a distinct source occurrence; silence and both edits undo independently', async () => {
@@ -885,7 +887,7 @@ test('review keyboard, original waveform labels, nudges, auto-advance and finish
   ui.click('reviewApproveAll');
   const approved=ui.project();assert.deepEqual(approved.review.cuts.map(c=>c.status),['restored','approved']);
   ui.click('reviewCommit');assert.equal(ui.project().review,undefined);
-  assert.equal(ui.element('import').disabled,false);assert.equal(ui.key('a'),false);
+  assert.equal(ui.element('import').disabled,false);assert.equal(ui.key('q'),false);
   near(core.duration(ui.project()),11.51);
   ui.click('undo');assert.deepEqual(ui.project(),approved);assert.equal(ui.read('sidebarMode'),'review');
   ui.click('redo');assert.equal(ui.element('moveTool').disabled,false);

@@ -229,17 +229,7 @@ function createGuiHarness(initialProject) {
     el, nativeCalls, canvasDrawCalls, read, context, updateDynamicLanes,
     project: () => read('project'),
     click: id => el(id).onclick(),
-    dragCombined: (startSec, endSec) => {
-      const lane = updateDynamicLanes().find(l => l.dataset.combined === 'true');
-      assert.ok(lane, 'Combined lane must exist');
-      const sc = read('scale');
-      const x = t => 100 + t * sc - el('timelineScroll').scrollLeft;
-      const y = (lane.getBoundingClientRect().top + lane.getBoundingClientRect().bottom) / 2;
-      el('timeline').onpointerdown({ button: 0, pointerId: 7, clientX: x(startSec), clientY: y, target: { closest: s => s === '.lane' ? lane : null } });
-      el('timeline').onpointermove({ clientX: x(endSec), clientY: y });
-      el('timeline').onpointerup({ pointerId: 7 });
-    },
-    toggleMonitorMute: trackId => el('trackLabels').onclick({ target: { closest: s => s === '[data-monitor-mute]' ? { dataset: { monitorMute: String(trackId) } } : null } }),
+    toggleMonitorSolo: trackId => el('trackLabels').onclick({ target: { closest: s => s === '[data-monitor-solo]' ? { dataset: { monitorSolo: String(trackId) } } : null } }),
     toggleCollapse: trackId => el('trackLabels').onclick({ target: { closest: s => s === '[data-collapse-track]' ? { dataset: { collapseTrack: String(trackId) } } : null } }),
     setMixGain: (trackId, pct) => {
       const target = { dataset: { trackGain: String(trackId) }, value: String(pct), parentElement: { querySelector: () => null } };
@@ -327,62 +317,32 @@ test('GUI Collapse dead air button collapses edit gaps in one click, respects tr
   near(core.duration(ui.project()), beforeDur);
 });
 
-test('GUI Combined visualization track renders below all 3 speakers, draws combined waveform, and dragging + Delete ripple-collapses all speakers', async () => {
+test('Combined visualization track is removed and only actual speaker + music tracks render', async () => {
   const fixture = make3SpeakerFixture({ withMusic: true });
   const ui = createGuiHarness(fixture);
 
   const lanes = ui.updateDynamicLanes();
   const trackOrder = lanes.map(l => l.dataset.track);
-  // Placed directly at the bottom of the 3 speaker tracks, before Music
-  assert.deepEqual(trackOrder, ['0', '1', '2', 'combined', '3']);
-
-  // Combined canvas actually rendered speaker waveform bars without creating any combined audio source
-  const combinedLane = lanes.find(l => l.dataset.combined === 'true');
-  const combinedCanvas = combinedLane.children.find(c => c.tagName === 'CANVAS');
-  assert.ok(combinedCanvas, 'Combined lane has a waveform canvas');
-  const combinedStrokes = ui.canvasDrawCalls.filter(c => c.owner === combinedCanvas && c.op === 'lineTo');
-  assert.ok(combinedStrokes.length > 5, 'Combined canvas draws waveform strokes from speaker peaks');
-  assert.equal(ui.project().sources.length, 4, 'No combined audio source is generated');
-
-  // Drag-select [10.0, 12.5] on the combined track
-  ui.dragCombined(10.0, 12.5);
-  assert.equal(ui.el('rangeOverlay').hidden, false);
-  assert.equal(ui.el('rangeOverlay').classList.contains('all-speakers'), true);
-  assert.equal(ui.el('reviewSelection').disabled, true);
-  assert.match(ui.el('selectionInfo').textContent, /All speakers/);
-
-  // Delete collapses [10.0, 12.5] across ALL 3 speakers together while keeping sync lock valid
-  const beforeDur = core.duration(ui.project());
-  await ui.click('delete');
-  const after = ui.project();
-  assert.doesNotThrow(() => core.validate(after));
-  near(core.duration(after), beforeDur - 2.5);
-  for (const tid of [0, 1, 2]) {
-    const pieces = after.clips.filter(c => c.track === tid).sort((a, b) => a.start - b.start);
-    assert.equal(pieces.length, 2, `Speaker ${tid} split and collapsed cleanly`);
-    near(pieces[0].duration, 10.0);
-    near(pieces[1].start, 10.0);
-    near(pieces[1].sourceStart, 12.5);
-  }
-  assert.match(ui.el('toast').textContent, /Deleted and collapsed 2\.50s across all speakers/);
-
-  // Undo restores all 3 speakers completely
-  ui.click('undo');
-  near(core.duration(ui.project()), beforeDur);
+  assert.deepEqual(trackOrder, ['0', '1', '2', '3']);
+  assert.equal(lanes.some(l => l.dataset.combined === 'true'), false, 'Combined lane must not exist');
+  assert.doesNotMatch(ui.el('trackLabels').innerHTML, /data-combined-label/);
+  assert.equal(ui.project().sources.length, 4);
 });
 
-test('Playback-only Monitor Mute sits next to M without Solo or playback volume slider, and affects playback only', async () => {
+test('Playback-only Monitor Solo headphone button plays only this channel, affects playback only, and ignores export/editing', async () => {
   const fixture = make3SpeakerFixture();
   const aliceClip = fixture.clips.find(c => c.track === 0);
   // Delete Alice's "erm" [18, 19] where Carol is actively speaking [18.1, 18.9]
   fixture.clips = core.deleteProjectRanges(fixture, [{ start: 18.0, end: 19.0, track: 0, clipId: aliceClip.id }]);
 
   const ui = createGuiHarness(fixture);
-  // Verify track controls markup: has data-mute and data-monitor-mute, no data-solo and no data-monitor-gain
+  // Verify track controls markup: has data-mute, data-monitor-solo, and data-track-gain-input
   const labelsHtml = ui.el('trackLabels').innerHTML;
   assert.match(labelsHtml, /data-mute="0"/);
-  assert.match(labelsHtml, /data-monitor-mute="0"/);
-  assert.doesNotMatch(labelsHtml, /data-solo=/, 'Solo button must be removed');
+  assert.match(labelsHtml, /data-monitor-solo="0"/);
+  assert.match(labelsHtml, /data-track-gain-input="0"/);
+  assert.doesNotMatch(labelsHtml, /data-monitor-mute=/);
+  assert.doesNotMatch(labelsHtml, /data-solo=/, 'Mix Solo button must be removed');
   assert.doesNotMatch(labelsHtml, /data-monitor-gain=/, 'Playback monitor volume slider must be removed');
 
   // Set Mix volume on Alice (track 0) to 120% (persisted mix setting)
@@ -391,45 +351,57 @@ test('Playback-only Monitor Mute sits next to M without Solo or playback volume 
   const undoCountBeforeMonitor = ui.read('undoStack.length');
   vm.runInContext('dirty = false', ui.context);
 
-  // 1. Playback-only Monitor Mute on Carol (track 2)
-  ui.toggleMonitorMute(2);
+  // 1. Playback-only Monitor Solo on Carol (track 2) -> ONLY Carol plays
+  ui.toggleMonitorSolo(2);
 
   // Must NOT mutate project.tracks, must NOT mark dirty, must NOT add undo entries
-  assert.equal(ui.project().tracks[2].muted, false, 'Monitor mute must not mutate project track.muted');
-  assert.equal(ui.read('dirty'), false, 'Monitor mute must not mark project dirty');
-  assert.equal(ui.read('undoStack.length'), undoCountBeforeMonitor, 'Monitor mute must not push undo entries');
+  assert.equal(ui.project().tracks[2].solo, false, 'Monitor solo must not mutate project track.solo');
+  assert.equal(ui.project().tracks[0].muted, false, 'Monitor solo must not mutate other tracks muted state');
+  assert.equal(ui.read('dirty'), false, 'Monitor solo must not mark project dirty');
+  assert.equal(ui.read('undoStack.length'), undoCountBeforeMonitor, 'Monitor solo must not push undo entries');
 
-  // 2. Playback honors monitor mute (Carol excluded) and uses Alice Mix gain 1.2
+  // 2. Playback honors monitor solo (ONLY Carol included)
   await ui.click('play');
   await new Promise(r => setImmediate(r));
   const playCall = ui.nativeCalls.filter(c => c.action === 'play').at(-1);
   assert.ok(playCall, 'Play was invoked');
-  assert.equal(playCall.payload.clips.some(c => c.track === 2), false, 'Monitor-muted Carol excluded from playback');
-  assert.equal(playCall.payload.clips.some(c => c.track === 0), true, 'Alice included in playback');
-  assert.equal(playCall.payload.clips.some(c => c.track === 1), true, 'Bob included in playback');
-  near(playCall.payload.tracks.find(t => t.id === 0).gain, 1.2);
+  assert.equal(playCall.payload.clips.some(c => c.track === 2), true, 'Soloed Carol included in playback');
+  assert.equal(playCall.payload.clips.some(c => c.track === 0), false, 'Alice excluded while Carol is soloed');
+  assert.equal(playCall.payload.clips.some(c => c.track === 1), false, 'Bob excluded while Carol is soloed');
 
-  // 3. Toggling Monitor Mute LIVE while playing restarts playback immediately with updated tracks
-  ui.toggleMonitorMute(2); // unmute Carol for playback
+  // 3. Clicking Alice's headphone LIVE while playing switches exclusive solo to Alice immediately
+  ui.toggleMonitorSolo(0);
   await new Promise(r => setImmediate(r));
   const livePlayCall = ui.nativeCalls.filter(c => c.action === 'play').at(-1);
   assert.notEqual(livePlayCall, playCall);
-  assert.equal(livePlayCall.payload.clips.some(c => c.track === 2), true, 'Unmuting monitor immediately restores Carol in live playback');
+  assert.equal(livePlayCall.payload.clips.some(c => c.track === 0), true, 'Switching solo immediately plays only Alice');
+  assert.equal(livePlayCall.payload.clips.some(c => c.track === 2), false, 'Carol is no longer soloed');
+  near(livePlayCall.payload.tracks.find(t => t.id === 0).gain, 1.2);
 
-  // Re-mute Carol for playback to verify editing & export still ignore it
-  ui.toggleMonitorMute(2);
+  // 4. Toggling Alice's headphone again restores all unmuted tracks
+  ui.toggleMonitorSolo(0);
+  await new Promise(r => setImmediate(r));
+  const restoredPlayCall = ui.nativeCalls.filter(c => c.action === 'play').at(-1);
+  assert.equal(restoredPlayCall.payload.clips.some(c => c.track === 0), true);
+  assert.equal(restoredPlayCall.payload.clips.some(c => c.track === 1), true);
+  assert.equal(restoredPlayCall.payload.clips.some(c => c.track === 2), true);
+
+  // Re-solo Alice to verify editing & export still ignore monitor solo
+  ui.toggleMonitorSolo(0);
   await new Promise(r => setImmediate(r));
 
-  // 4. Editing / dead-air detection STILL protects monitor-muted Carol's active speech at [18.1, 18.9]!
+  // 5. Editing / dead-air detection STILL protects Carol's active speech at [18.1, 18.9]!
   const spans = core.findCollapsibleEditGaps(ui.project());
-  assert.equal(spans.some(s => s.end > 18.07 && s.start < 18.93), false, 'Monitor-muted Carol speech must still protect dead-air collapse');
+  assert.equal(spans.some(s => s.end > 18.07 && s.start < 18.93), false, 'Non-soloed Carol speech must still protect dead-air collapse');
 
-  // 5. Export COMPLETELY ignores monitor mute (Carol included) and uses Mix gain 1.2
+  // 6. Export COMPLETELY ignores monitor solo (all tracks included) and uses Alice Mix gain 1.2
   await ui.click('exportConfirm');
   await new Promise(r => setImmediate(r));
   const exportCall = ui.nativeCalls.filter(c => c.action === 'exportAudio').at(-1);
   assert.ok(exportCall, 'Export was invoked');
-  assert.equal(exportCall.payload.clips.some(c => c.track === 2), true, 'Export must include monitor-muted Carol');
+  assert.equal(exportCall.payload.clips.some(c => c.track === 0), true);
+  assert.equal(exportCall.payload.clips.some(c => c.track === 1), true);
+  assert.equal(exportCall.payload.clips.some(c => c.track === 2), true, 'Export must include non-soloed Carol');
   near(exportCall.payload.tracks.find(t => t.id === 0).gain, 1.2, 'Export must use Mix gain (1.2)');
 });
 
@@ -441,16 +413,16 @@ test('Zoom reference track is hidden from timeline, all tracks collapse/expand v
   assert.equal(ui.project().tracks.find(t => t.role === 'reference').id, 3);
   const lanes = ui.updateDynamicLanes();
   const trackIds = lanes.map(l => l.dataset.track);
-  // Zoom reference (track 3) MUST be hidden from rendered lanes!
-  assert.deepEqual(trackIds, ['0', '1', '2', 'combined', '4']);
+  // Zoom reference (track 3) and Combined MUST be absent from rendered lanes!
+  assert.deepEqual(trackIds, ['0', '1', '2', '4']);
   assert.doesNotMatch(ui.el('trackLabels').innerHTML, /Zoom Reference/);
 
-  // Collapse Alice (track 0) and Combined track without mutating project/dirty/undo
+  // Collapse Alice (track 0) and Music (track 4) without mutating project/dirty/undo
   vm.runInContext('dirty = false', ui.context);
   const undoBefore = ui.read('undoStack.length');
   const heightBefore = parseInt(ui.el('timeline').style.height, 10);
   ui.toggleCollapse(0);
-  ui.toggleCollapse('combined');
+  ui.toggleCollapse(4);
   const heightCollapsed = parseInt(ui.el('timeline').style.height, 10);
   assert.ok(heightCollapsed < heightBefore - 100, `Collapsed timeline should shrink (${heightCollapsed} < ${heightBefore})`);
   assert.equal(ui.read('dirty'), false);
@@ -461,7 +433,7 @@ test('Zoom reference track is hidden from timeline, all tracks collapse/expand v
 
   // Expanding restores original height
   ui.toggleCollapse(0);
-  ui.toggleCollapse('combined');
+  ui.toggleCollapse(4);
   assert.equal(parseInt(ui.el('timeline').style.height, 10), heightBefore);
 
   // Zoom towards selected time point: seek to t=25s, ensure it stays pinned at its screen X when zooming in

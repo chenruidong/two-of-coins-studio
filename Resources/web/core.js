@@ -8,7 +8,7 @@
     let fadeIn=Math.min(length,Math.max(0,Number.isFinite(clip.fadeIn)?clip.fadeIn:0));
     let fadeOut=Math.min(length,Math.max(0,Number.isFinite(clip.fadeOut)?clip.fadeOut:0));
     if(fadeIn+fadeOut>length){const ratio=length/(fadeIn+fadeOut);fadeIn*=ratio;fadeOut*=ratio;}
-    return {...clip,fadeIn,fadeOut,gain:Math.min(1,Math.max(0,Number.isFinite(clip.gain)?clip.gain:1))};
+    return {...clip,fadeIn,fadeOut,gain:Math.min(4,Math.max(0,Number.isFinite(clip.gain)?clip.gain:1))};
   }
   function clipGain(clip, relativeTime) {
     const c=normalizeClip(clip);
@@ -742,10 +742,25 @@
     if (monitor instanceof Map) return monitor.get(trackId) || monitor.get(String(trackId)) || null;
     return monitor[trackId] ?? monitor[String(trackId)] ?? null;
   }
+  function monitorSoloTrackIds(monitor) {
+    const soloIds = new Set();
+    if (!monitor) return soloIds;
+    if (monitor instanceof Map) {
+      for (const [id, entry] of monitor.entries()) {
+        if (entry?.solo) soloIds.add(Number(id));
+      }
+      return soloIds;
+    }
+    for (const [id, entry] of Object.entries(monitor)) {
+      if (entry?.solo) soloIds.add(Number(id));
+    }
+    return soloIds;
+  }
   function renderableClips(project, { forExport = false, monitor = null } = {}) {
     const tracks = projectTracks(project);
     const trackMap = new Map(tracks.map(t => [t.id, t]));
     const hasSolo = !forExport && tracks.some(t => t.solo);
+    const monitorSoloIds = forExport ? new Set() : monitorSoloTrackIds(monitor);
     return project.clips.filter(c => {
       const t = trackMap.get(c.track);
       if (!t) return true;
@@ -755,6 +770,7 @@
         if (t.muted) return false;
         return true;
       }
+      if (monitorSoloIds.size > 0) return monitorSoloIds.has(t.id);
       const mon = monitorEntryFor(monitor, t.id);
       if (mon?.muted) return false;
       if (hasSolo) return Boolean(t.solo);
@@ -764,6 +780,7 @@
   function renderableTracks(project, { forExport = false, timeOffset = 0, monitor = null } = {}) {
     const tracks = projectTracks(project);
     const hasSolo = !forExport && tracks.some(t => t.solo);
+    const monitorSoloIds = forExport ? new Set() : monitorSoloTrackIds(monitor);
     return tracks.filter(t => {
       if (forExport) {
         if (t.includeInExport === false) return false;
@@ -771,6 +788,7 @@
         if (t.muted) return false;
         return true;
       }
+      if (monitorSoloIds.size > 0) return monitorSoloIds.has(t.id);
       const mon = monitorEntryFor(monitor, t.id);
       if (mon?.muted) return false;
       if (hasSolo) return Boolean(t.solo);
@@ -1197,7 +1215,7 @@
       clipIds.add(c.id);
       if(c.kind==='silence'){if(c.sourceStart!==0)throw Error('Invalid silence segment.');}
       else if(!sources.has(c.sourceId)||c.sourceStart+c.duration>sources.get(c.sourceId).duration+.05)throw Error('Invalid timeline segment.');
-      if(c.gain!==undefined&&(!Number.isFinite(c.gain)||c.gain<0||c.gain>1))throw Error('Invalid segment volume.');
+      if(c.gain!==undefined&&(!Number.isFinite(c.gain)||c.gain<0||c.gain>4))throw Error('Invalid segment volume.');
       if(['fadeIn','fadeOut'].some(key=>c[key]!==undefined&&(!Number.isFinite(c[key])||c[key]<0||c[key]>c.duration+EPS)))throw Error('Invalid segment fade.');
       if((c.fadeIn||0)+(c.fadeOut||0)>c.duration+EPS)throw Error('Segment fades exceed its duration.');
     }

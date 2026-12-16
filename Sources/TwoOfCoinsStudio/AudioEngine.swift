@@ -110,22 +110,37 @@ struct StudioTrackVolume {
 }
 
 private final class TrackVolumeTapContext {
+    struct ClipBoost {
+        let start: Double
+        let end: Double
+        let boost: Double
+    }
+
     let volume: StudioTrackVolume
+    let clipBoosts: [ClipBoost]
     var sampleRate: Double = 48_000.0
     var channels: Int = 2
     var isFloat: Bool = true
     var isNonInterleaved: Bool = true
     var bytesPerSample: Int = 4
 
-    init(_ volume: StudioTrackVolume) {
+    init(_ volume: StudioTrackVolume, clipBoosts: [ClipBoost] = []) {
         self.volume = volume
+        self.clipBoosts = clipBoosts
+    }
+
+    private func clipBoostAt(compositionTime t: Double) -> Float {
+        for b in clipBoosts {
+            if t >= b.start && t <= b.end { return Float(b.boost) }
+        }
+        return 1.0
     }
 
     func apply(to bufferList: UnsafeMutablePointer<AudioBufferList>, frames: Int, startTime: Double) {
         guard frames > 0, isFloat, bytesPerSample == 4 else { return }
         let sr = max(1.0, sampleRate)
         let list = UnsafeMutableAudioBufferListPointer(bufferList)
-        let hasBoost = volume.gain > 1.0 || volume.regions.contains { $0.gain > 1.0 }
+        let hasBoost = volume.gain > 1.0 || volume.regions.contains { $0.gain > 1.0 } || !clipBoosts.isEmpty
 
         @inline(__always)
         func shapeSample(_ value: Float, gain: Float) -> Float {
@@ -144,7 +159,8 @@ private final class TrackVolumeTapContext {
                 let ptr = mData.assumingMemoryBound(to: Float.self)
                 for f in 0..<count {
                     let t = startTime + Double(f) / sr
-                    let g = volume.gainAt(time: t)
+                    let compTime = t - volume.timeOffset
+                    let g = volume.gainAt(time: t) * clipBoostAt(compositionTime: compTime)
                     ptr[f] = shapeSample(ptr[f], gain: g)
                 }
             }
@@ -154,7 +170,8 @@ private final class TrackVolumeTapContext {
             let ptr = mData.assumingMemoryBound(to: Float.self)
             for f in 0..<count {
                 let t = startTime + Double(f) / sr
-                let g = volume.gainAt(time: t)
+                let compTime = t - volume.timeOffset
+                let g = volume.gainAt(time: t) * clipBoostAt(compositionTime: compTime)
                 let base = f * ch
                 for c in 0..<ch {
                     ptr[base + c] = shapeSample(ptr[base + c], gain: g)
@@ -235,7 +252,7 @@ struct StudioClip {
         let incoming = (data["fadeIn"] as? NSNumber)?.doubleValue ?? 0
         let outgoing = (data["fadeOut"] as? NSNumber)?.doubleValue ?? 0
         gain = (data["gain"] as? NSNumber)?.doubleValue ?? 1
-        guard [incoming, outgoing, gain].allSatisfy({ $0.isFinite }), incoming >= 0, outgoing >= 0, (0...1).contains(gain) else {
+        guard [incoming, outgoing, gain].allSatisfy({ $0.isFinite }), incoming >= 0, outgoing >= 0, (0...4).contains(gain) else {
             throw StudioError.message("A clip has invalid fade or volume settings.")
         }
         let boundedIn = min(duration, incoming), boundedOut = min(duration, outgoing)
@@ -439,6 +456,7 @@ final class AudioEngine {
     private static func mixStarting(at position: Double, envelopes: [StudioRender.Envelope], trackVolumes: [Int: StudioTrackVolume]) throws -> AVMutableAudioMix {
         var parameters = [CMPersistentTrackID: AVMutableAudioMixInputParameters]()
         var laneLogicalTrack = [CMPersistentTrackID: Int]()
+        var laneBoosts = [CMPersistentTrackID: [TrackVolumeTapContext.ClipBoost]]()
         for envelope in envelopes where envelope.clip.start + envelope.duration > position {
             let id = envelope.track.trackID
             let initialize = parameters[id] == nil
@@ -446,13 +464,22 @@ final class AudioEngine {
                 parameters[id] = AVMutableAudioMixInputParameters(track: envelope.track)
                 laneLogicalTrack[id] = envelope.clip.track
             }
+            if envelope.clip.gain > 1.0 {
+                laneBoosts[id, default: []].append(TrackVolumeTapContext.ClipBoost(
+                    start: envelope.clip.start,
+                    end: envelope.clip.start + envelope.duration,
+                    boost: envelope.clip.gain
+                ))
+            }
             applyEnvelope(clip: envelope.clip, duration: envelope.duration, parameters: parameters[id]!, startingAt: position, initialize: initialize)
         }
         for (compTrackID, params) in parameters {
-            if let logicalTrack = laneLogicalTrack[compTrackID],
-               let tv = trackVolumes[logicalTrack],
-               tv.needsTap {
-                params.audioTapProcessor = try makeTrackVolumeTap(context: TrackVolumeTapContext(tv))
+            let logicalTrack = laneLogicalTrack[compTrackID]
+            let tv = logicalTrack.flatMap { trackVolumes[$0] }
+            let boosts = laneBoosts[compTrackID] ?? []
+            if tv?.needsTap == true || !boosts.isEmpty {
+                let effectiveTV = try tv ?? StudioTrackVolume(["id": logicalTrack ?? 0, "gain": 1.0])
+                params.audioTapProcessor = try makeTrackVolumeTap(context: TrackVolumeTapContext(effectiveTV, clipBoosts: boosts))
             }
         }
         let mix = AVMutableAudioMix()
@@ -464,7 +491,7 @@ final class AudioEngine {
         let scale = min(1, duration / max(duration, clip.fadeIn + clip.fadeOut))
         let fadeIn = clip.fadeIn * scale, fadeOut = clip.fadeOut * scale
         func time(_ offset: Double) -> CMTime { CMTime(seconds: clip.start + offset, preferredTimescale: 48_000) }
-        let gain = Float(clip.gain)
+        let gain = Float(min(1.0, clip.gain))
         let offset = max(0, position - clip.start)
         func volume(_ localTime: Double) -> Float {
             let incoming = fadeIn > 0 ? min(1, localTime / fadeIn) : 1
@@ -951,7 +978,7 @@ final class AudioEngine {
             throw StudioError.message("Self-test: a replaced preview emitted stale or untagged playback state.")
         }
         print("Testing invalid volume and fade inputs…")
-        for settings: [String: Any] in [["gain": Double.nan], ["gain": 2], ["fadeIn": -1], ["fadeOut": Double.infinity], ["start": Double.greatestFiniteMagnitude]] {
+        for settings: [String: Any] in [["gain": Double.nan], ["gain": 4.5], ["fadeIn": -1], ["fadeOut": Double.infinity], ["start": Double.greatestFiniteMagnitude]] {
             var clip: [String: Any] = ["sourceId": id, "duration": 2, "start": 0]
             clip.merge(settings) { _, new in new }
             var refused = false
@@ -1071,6 +1098,18 @@ final class AudioEngine {
         let loudPeak = (try inspect(url: loudWav)["peaks"] as? [Double])?.max() ?? 0
         guard loudPeak > 0.7 && loudPeak <= 0.995 else {
             throw StudioError.message("Self-test: soft-knee limiter did not bound 4x boosted track (\(loudPeak)).")
+        }
+        let clipBoostPayload: [String: Any] = [
+            "sources": [source],
+            "clips": [["id": "cboost", "sourceId": id, "sourceStart": 0.0, "duration": 0.5, "start": 0.0, "track": 0, "gain": 2.0]]
+        ]
+        let clipBoostRendered = try render(payload: clipBoostPayload)
+        let clipBoostWav = directory.appendingPathComponent("clip-boost.wav")
+        try exportWAV(composition: clipBoostRendered.composition, audioMix: clipBoostRendered.audioMix, to: clipBoostWav, progress: { _ in })
+        let clipBoostBytes = try Data(contentsOf: clipBoostWav)
+        let clipBoostRatio = rms(0.1, 0.4, in: clipBoostBytes) / fullVolume
+        guard abs(clipBoostRatio - 2.0) < 0.08 else {
+            throw StudioError.message("Self-test: segment gain 200% did not boost clip level (\(clipBoostRatio)).")
         }
         print("Testing playback speed clock sync (0.5x, 1.2x, 2.0x) and live setRate…")
         let speedEngine = AudioEngine()

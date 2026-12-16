@@ -710,5 +710,16 @@
   "Playback-only monitor volume": "仅播放监听音量",
   "Mute track (affects playback & export)": "静音轨道（同时作用于播放与导出）",
   "Collapse track": "折叠轨道",
-  "Expand track": "展开轨道"
+  "Expand track": "展开轨道",
+  "Split selected track at playhead · X": "在播放头位置拆分选中轨道 · X",
+  "Save as…": "另存为…",
+  "Save project as": "项目另存为",
+  "Save project to a new location and name · ⇧⌘S": "将项目另存到新位置并重命名 · ⇧⌘S",
+  "Timeline horizontal scroll": "时间线横向滚动条",
+  "Segment volume slider": "片段音量滑块",
+  "Track volume percent": "轨道音量百分比",
+  "Type track volume percent (0–400%)": "输入轨道音量百分比（0–400%）",
+  "Playback only: solo this channel (does not affect export)": "仅用于播放监听：独奏此声道（不影响导出）",
+  "Segment deleted. ⌘Z to undo.": "已删除选中片段。按 ⌘Z 撤销。",
+  "Use nonnegative fade durations and a volume from 0 to 400%.": "淡入淡出时长须为非负数，音量须在 0 到 400% 之间。"
 }
