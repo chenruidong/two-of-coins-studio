@@ -2,6 +2,10 @@
 (function (root) {
   const uid = () => (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2));
   const EPS = 0.000001;
+  const MIN_CLIP_DURATION = 1 / 48000;
+  function isPeakArray(value) {
+    return (Array.isArray(value) || ArrayBuffer.isView(value)) && value.length > 0;
+  }
   // Defaults remain optional in stored projects so old projects round-trip.
   function normalizeClip(clip) {
     const length=Math.max(0,Number.isFinite(clip.duration)?clip.duration:0);
@@ -31,7 +35,7 @@
     return clips.map(c=>{
       if(c.id!==id)return {...c};
       const a=Math.max(c.start,start),b=Math.min(c.start+c.duration,end);
-      return b>a+EPS?sliceClip(c,a,b):{...c};
+      return b>=a+MIN_CLIP_DURATION?sliceClip(c,a,b):{...c};
     });
   }
   // Close only the removed clip's occupied time. Existing gaps, and audio
@@ -952,7 +956,7 @@
       if (!targetTrackIds.has(c.track)) return [{ ...c }];
       const end = c.start + c.duration;
       const canFade = fadeTrackIds.has(c.track) && c.kind !== 'silence';
-      if (c.start < time - EPS && end > time + EPS) {
+      if (c.start <= time - MIN_CLIP_DURATION && end >= time + MIN_CLIP_DURATION) {
         let left = sliceClip(c, c.start, time);
         let right = sliceClip(c, time, end, { id: uid(), start: time + gapDuration });
         if (canFade) {
@@ -1019,14 +1023,14 @@
     const useProcessedPeaks = Boolean(project.audioProcessing?.enabled);
     const sourceThresholds = new Map();
     for (const s of project.sources || []) {
-      const peaks = (useProcessedPeaks && Array.isArray(s.processedPeaks) && s.processedPeaks.length) ? s.processedPeaks : s.peaks;
-      if (!Array.isArray(peaks) || !peaks.length) continue;
-      const sorted = [...peaks].sort((a, b) => a - b);
+      const peaks = (useProcessedPeaks && isPeakArray(s.processedPeaks)) ? s.processedPeaks : s.peaks;
+      if (!isPeakArray(peaks)) continue;
+      const sorted = Float32Array.from(peaks).sort();
       const p95 = sorted[Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * 0.95))] || 0;
       sourceThresholds.set(s.id, { peaks, pps: peaks.length / s.duration, threshold: Math.max(0.02, p95 * 0.14) });
     }
     for (const c of project.clips || []) {
-      if (!activeSpeakerIds.has(c.track) || c.kind === 'silence') continue;
+      if (!activeSpeakerIds.has(c.track) || c.kind === 'silence' || c.muted) continue;
       const info = sourceThresholds.get(c.sourceId);
       if (!info) continue;
       const { peaks, pps, threshold } = info;
@@ -1257,7 +1261,7 @@
     const hasSolo = !forExport && tracks.some(t => t.solo);
     const monitorSoloIds = forExport ? new Set() : monitorSoloTrackIds(monitor);
     return project.clips.filter(c => {
-      if (!forExport && c.muted) return false;
+      if (c.muted) return false;
       const t = trackMap.get(c.track);
       if (!t) return true;
       if (forExport) {
@@ -1301,6 +1305,67 @@
         volumeRegions: Array.isArray(t.volumeRegions) ? t.volumeRegions.map(r => ({ ...r })) : []
       };
     });
+  }
+  function muteProjectRanges(project, ranges) {
+    if (project?.review) throw Error('Finish review to edit segments.');
+    const tracks = new Map();
+    for (const r of ranges || []) {
+      if (!r || !Number.isFinite(r.start) || !Number.isFinite(r.end) || r.end <= r.start + EPS || !Number.isInteger(r.track)) continue;
+      if (!tracks.has(r.track)) tracks.set(r.track, { broad: [], byClip: new Map() });
+      const track = tracks.get(r.track);
+      if (r.clipId == null) track.broad.push({ start: r.start, end: r.end });
+      else {
+        if (!track.byClip.has(r.clipId)) track.byClip.set(r.clipId, []);
+        track.byClip.get(r.clipId).push({ start: r.start, end: r.end });
+      }
+    }
+    for (const track of tracks.values()) {
+      track.broad = mergeRanges(track.broad);
+      for (const [id, rr] of track.byClip) track.byClip.set(id, mergeRanges([...track.broad, ...rr]));
+    }
+    const next = copyArrangement(project);
+    const mutedClipIds = [];
+    let firstPieceUsedOriginalId = false;
+    next.clips = next.clips.flatMap(c => {
+      const track = tracks.get(c.track);
+      if (!track || c.muted) return [c];
+      const rr = track.byClip.get(c.id) || track.broad;
+      if (!rr.length) return [c];
+      const cStart = c.start, cEnd = c.start + c.duration;
+      // Intersect ranges with clip and snap sub-sample edge slivers so every resulting segment is >= MIN_CLIP_DURATION.
+      const clamped = [];
+      let lo = 0, hi = rr.length;
+      while (lo < hi) { const mid = (lo + hi) >> 1; if (rr[mid].end <= cStart + EPS) lo = mid + 1; else hi = mid; }
+      for (let i = lo; i < rr.length && rr[i].start < cEnd - EPS; i++) {
+        let a = Math.max(cStart, rr[i].start);
+        let b = Math.min(cEnd, rr[i].end);
+        if (b - a < MIN_CLIP_DURATION) continue;
+        if (a - cStart < MIN_CLIP_DURATION) a = cStart;
+        if (cEnd - b < MIN_CLIP_DURATION) b = cEnd;
+        const prev = clamped[clamped.length - 1];
+        if (prev && a - prev.end < MIN_CLIP_DURATION) prev.end = Math.max(prev.end, b);
+        else clamped.push({ start: a, end: b });
+      }
+      if (!clamped.length) return [c];
+      const pieces = [];
+      let cursor = cStart;
+      for (const r of clamped) {
+        if (r.start >= cursor + MIN_CLIP_DURATION) pieces.push({ start: cursor, end: r.start, mute: false });
+        pieces.push({ start: r.start, end: r.end, mute: true });
+        cursor = r.end;
+      }
+      if (cEnd - cursor >= MIN_CLIP_DURATION) pieces.push({ start: cursor, end: cEnd, mute: false });
+      firstPieceUsedOriginalId = false;
+      return pieces.map(p => {
+        const pieceId = !firstPieceUsedOriginalId ? (firstPieceUsedOriginalId = true, c.id) : uid();
+        const patch = p.mute ? { id: pieceId, muted: true } : { id: pieceId };
+        const sliced = sliceClip(c, p.start, p.end, patch);
+        if (!p.mute) delete sliced.muted;
+        else mutedClipIds.push(sliced.id);
+        return sliced;
+      });
+    });
+    return { project: validate(next), mutedClipIds };
   }
   function deleteProjectRanges(project, ranges) {
     if (!isSyncLocked(project)) {
@@ -1574,10 +1639,10 @@
     for (const c of trackClips) {
       if (c.kind === 'silence') continue;
       const source = sources.get(c.sourceId);
-      const peaks = (useProcessed && Array.isArray(source?.processedPeaks) && source.processedPeaks.length)
+      const peaks = (useProcessed && isPeakArray(source?.processedPeaks))
         ? source.processedPeaks
         : source?.peaks;
-      if (!Array.isArray(peaks) || !peaks.length) {
+      if (!isPeakArray(peaks)) {
         throw Error('Waveform data is unavailable for silence detection.');
       }
       const pps = peaks.length / source.duration;
@@ -1739,17 +1804,17 @@
       }
       for(let i=lo;i<rr.length&&rr[i].start<end-EPS;i++){
         const r=rr[i];
-        if(r.start>cursor+EPS)pieces.push({start:cursor,end:Math.min(end,r.start)});
+        if(r.start>=cursor+MIN_CLIP_DURATION)pieces.push({start:cursor,end:Math.min(end,r.start)});
         cursor=Math.max(cursor,Math.min(end,r.end));
-        if(cursor>=end-EPS)break;
+        if(cursor>=end-MIN_CLIP_DURATION)break;
       }
-      if(cursor<end-EPS)pieces.push({start:cursor,end});
+      if(cursor<=end-MIN_CLIP_DURATION)pieces.push({start:cursor,end});
       return pieces.map((p,i)=>sliceClip(c,p.start,p.end,{id:i===0?c.id:uid(),
         start:p.start-(ripple?removedBefore(track,p.start):0)}));
-    }).filter(c=>c.duration>EPS);
+    }).filter(c=>c.duration>=MIN_CLIP_DURATION);
   }
   function split(clips, id, time) {
-    return clips.flatMap(c=>c.id!==id||time<=c.start+EPS||time>=c.start+c.duration-EPS?[c]:[
+    return clips.flatMap(c=>c.id!==id||time<c.start+MIN_CLIP_DURATION||time>c.start+c.duration-MIN_CLIP_DURATION?[c]:[
       sliceClip(c,c.start,time), sliceClip(c,time,c.start+c.duration,{id:uid()})
     ]);
   }
@@ -1797,10 +1862,11 @@
     }
     return out;
   }
-  function projectWords(p) {
+  function projectWords(p, { includeMuted = false } = {}) {
     const sources=new Map(p.sources.map(s=>[s.id,sourceIndex(s.words||[])]));
     const out=[];
     for(const c of p.clips){
+      if(!includeMuted&&c.muted)continue;
       const source=sources.get(c.sourceId);
       if(source)for(const w of projectClipWords(c,source))out.push(w);
     }
@@ -1945,6 +2011,7 @@
   function* subtitleWords(words){
     let last;
     for(const w of words){
+      if(w.mutedClip)continue;
       if(last&&last.sourceId===w.sourceId&&last.track===w.track&&last._index===w._index&&
          Math.abs(last.end-w.start)<EPS&&Math.abs(last.sourceWordEnd-w.sourceWordStart)<EPS){
         last={...last,end:w.end,sourceWordEnd:w.sourceWordEnd};
@@ -2123,6 +2190,6 @@
     }
     return p;
   }
-  const api={uid,DEFAULT_COLORS,DEFAULT_VOLUME_RAMP,magicFillerLabels,collapsedBefore,insertedBefore,masterToTimeline,syncedOpeningRanges,timelineToMasterPoint,regionMultiplierAt,trackGainAt,projectTracks,ensureProjectTracks,remapVolumeRegionsForRemovals,remapVolumeRegionsForGap,isFreeTrack,nextTrackId,ensureMusicTrack,buildSyncedTrackClips,deleteTrack,isSourceInUse,deleteSource,addMusicTrack,addSyncedVoiceTrack,setTrackGain,upsertTrackVolumeRegion,removeTrackVolumeRegion,isMultiSpeaker,isSyncLocked,isSyncedTrack,validTrackIds,assertSyncEditAllowed,trimSyncedPreRoll,collapseSyncedRanges,splitSpeakersAndOpenGap,findFillerOnlySilences,findCollapsibleEditGaps,createMultiSpeakerProject,renderableClips,renderableTracks,deleteProjectRanges,normalizeClip,clipGain,normalizedClipGain,trimClip,placeOnFreeTrack,insertionPoint,moveClip,collectSegmentBoundaries,snapTimeToBoundaries,snapSegmentStart,setClipMuted,setClipStarred,slideClip,isSingleTrackProject,inPlaceSilenceTrackIds,canRemoveSilenceInPlace,findSingleTrackSilences,removeSingleTrackSilences,findInPlaceSilences,removeSilencesInPlace,pasteClip,insertSilence,duration,mergeRanges,deleteRanges,split,prepareTranscript,projectTranscriptClip,projectWords,wordIndex,wordsIn,sentences,labels,searchIndex,findIndexedMatches,findMatches,isMatchLocked,filterUnlockedMatches,setWordsLocked,mergeMatchProposals,exportSubtitles,searchable,validate};
+  const api={uid,MIN_CLIP_DURATION,DEFAULT_COLORS,DEFAULT_VOLUME_RAMP,magicFillerLabels,collapsedBefore,insertedBefore,masterToTimeline,syncedOpeningRanges,timelineToMasterPoint,regionMultiplierAt,trackGainAt,projectTracks,ensureProjectTracks,remapVolumeRegionsForRemovals,remapVolumeRegionsForGap,isFreeTrack,nextTrackId,ensureMusicTrack,buildSyncedTrackClips,deleteTrack,isSourceInUse,deleteSource,addMusicTrack,addSyncedVoiceTrack,setTrackGain,upsertTrackVolumeRegion,removeTrackVolumeRegion,isMultiSpeaker,isSyncLocked,isSyncedTrack,validTrackIds,assertSyncEditAllowed,trimSyncedPreRoll,collapseSyncedRanges,splitSpeakersAndOpenGap,findFillerOnlySilences,findCollapsibleEditGaps,createMultiSpeakerProject,renderableClips,renderableTracks,muteProjectRanges,deleteProjectRanges,normalizeClip,clipGain,normalizedClipGain,trimClip,placeOnFreeTrack,insertionPoint,moveClip,collectSegmentBoundaries,snapTimeToBoundaries,snapSegmentStart,setClipMuted,setClipStarred,slideClip,isSingleTrackProject,inPlaceSilenceTrackIds,canRemoveSilenceInPlace,findSingleTrackSilences,removeSingleTrackSilences,findInPlaceSilences,removeSilencesInPlace,pasteClip,insertSilence,duration,mergeRanges,deleteRanges,split,prepareTranscript,projectTranscriptClip,projectWords,wordIndex,wordsIn,sentences,labels,searchIndex,findIndexedMatches,findMatches,isMatchLocked,filterUnlockedMatches,setWordsLocked,mergeMatchProposals,exportSubtitles,searchable,validate};
   if(typeof module!=='undefined')module.exports=api;else root.StudioCore=api;
 })(typeof window!=='undefined'?window:this);

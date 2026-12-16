@@ -363,7 +363,7 @@ test('Req 3: Segment right-click context menu supports Mute/Unmute (playback-onl
   assert.match(ui.el('segmentContextMenu').innerHTML, /data-segment-action="paste" disabled/);
   assert.match(ui.el('segmentContextMenu').innerHTML, /data-segment-action="star"/);
 
-  // a) Mute segment: dims clip, excludes from playback renderableClips, preserves in export renderableClips
+  // a) Mute segment: dims clip, excludes from both playback and export renderableClips
   ui.clickSegmentAction('mute');
   assert.equal(ui.el('segmentContextMenu').hidden, true);
   assert.equal(ui.project().clips.find(c => c.id === 'a2').muted, true);
@@ -371,7 +371,7 @@ test('Req 3: Segment right-click context menu supports Mute/Unmute (playback-onl
   assert.equal(a2NodeMuted.classList.contains('muted'), true);
   assert.match(a2NodeMuted.innerHTML, /clip-badge muted/);
   assert.equal(core.renderableClips(ui.project(), { forExport: false }).some(c => c.id === 'a2'), false);
-  assert.equal(core.renderableClips(ui.project(), { forExport: true }).some(c => c.id === 'a2'), true);
+  assert.equal(core.renderableClips(ui.project(), { forExport: true }).some(c => c.id === 'a2'), false);
 
   // Play sends only unmuted clips to native audio engine
   await ui.el('play').onclick();

@@ -3,6 +3,7 @@
   'use strict';
   const C = typeof module !== 'undefined' ? require('./core.js') : root.StudioCore;
   const EPS = 0.000001;
+  const MIN_CLIP_DURATION = C.MIN_CLIP_DURATION || (1 / 48000);
   // Review only changes clip arrangements and the review record.
   function copy(project) {
     const result = {...project,clips:project.clips.map(c=>({...c}))};
@@ -103,10 +104,10 @@
     for(const clip of project.review.baselineClips) {
       const spans=[];let cursor=begin(clip);
       for(const r of byClip.get(clip.id)||[]) {
-        if(r.start>cursor+EPS)spans.push([cursor,r.start]);
+        if(r.start>=cursor+MIN_CLIP_DURATION)spans.push([cursor,r.start]);
         cursor=Math.max(cursor,r.end);
       }
-      if(cursor<finish(clip)-EPS)spans.push([cursor,finish(clip)]);
+      if(cursor<=finish(clip)-MIN_CLIP_DURATION)spans.push([cursor,finish(clip)]);
       const trackMeta=tracksMap.get(clip.track);
       for(const [a,b] of spans) {
         let start;
@@ -240,8 +241,8 @@
     if(!clip)fail('The original review segment is missing.');
     return clip.start+range.sourceStart-begin(clip);
   }
-  function cutInfo(project,id) {
-    validate(project);
+  function cutInfo(project,id,{skipValidate=false}={}) {
+    if(!skipValidate)validate(project);
     const cut=getCut(project,id),bases=baseMap(project),sources=new Map(project.sources.map(s=>[s.id,s]));
     const ranges=cut.ranges.map(r=> {
       const clip=bases.get(r.clipId);
@@ -281,7 +282,7 @@
     if(end<=start+EPS)return {clips:[],duration:0};
     const clips=rendered.clips.flatMap(clip=> {
       const a=Math.max(start,clip.start),b=Math.min(end,clip.start+clip.duration);
-      if(b<=a+EPS)return [];
+      if(b<a+MIN_CLIP_DURATION)return [];
       const offset=a-clip.start;
       const result=slice(clip,begin(clip)+offset,begin(clip)+b-clip.start,a-start,clip.id+':preview');
       if('reviewSourceStart' in result)result.reviewSourceStart=clip.reviewSourceStart+offset;

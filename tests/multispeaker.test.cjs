@@ -360,7 +360,7 @@ test('GUI enforces sync lock, performs non-ripple filler deletion, speaker filte
   assert.deepEqual(ui.project().clips, before.clips);
   assert.equal(ui.el('clipPosition').hidden, true);
 
-  // Bulk filler removal on "然后" (track 1) removes it in place without shifting later audio
+  // Bulk filler removal on "然后" (track 1) segments and marks it muted in place without shifting later audio
   ui.el('search').value = '然后';
   ui.el('search').oninput();
   await ui.click('bulkRemoveNow');
@@ -368,8 +368,11 @@ test('GUI enforces sync lock, performs non-ripple filler deletion, speaker filte
   const afterBulk = ui.project();
   assert.doesNotThrow(() => core.validate(afterBulk));
   const sp1After = afterBulk.clips.filter(c => c.track === 1).sort((a, b) => a.start - b.start);
-  assert.equal(sp1After.length, 2);
-  assert.ok(sp1After[1].start > sp1After[0].start + sp1After[0].duration + 0.3);
+  assert.equal(sp1After.length, 3);
+  assert.equal(sp1After[1].muted, true);
+  const sp1Export = core.renderableClips(afterBulk, { forExport: true }).filter(c => c.track === 1).sort((a, b) => a.start - b.start);
+  assert.equal(sp1Export.length, 2);
+  assert.ok(sp1Export[1].start > sp1Export[0].start + sp1Export[0].duration + 0.3);
 
   // Waveform deletion on track 0 leaves gap in place
   ui.selectWaveform(10, 12, 0);

@@ -319,6 +319,43 @@ import Foundation
         let healedSrcs = (healedLoaded["project"] as! [String: Any])["sources"] as! [[String: Any]]
         assert((healedSrcs[0]["processedPath"] as? String) == staleProcDir.appendingPathComponent("cache/processed/sp0.wav").path)
 
-        print("PASS: ProjectStore directory structure, renamed manifests, relative/parent path resolution, relinking, Save As safety, cloud transcript warnings, stale processedPath self-healing, recent list, and legacy load.")
+        // 8. Sub-sample sliver sanitization on load (read-only, never modifies disk) + large history line metadata extraction
+        let sliverDir = root.appendingPathComponent("sliver-test", isDirectory: true)
+        try ProjectStore.ensureSubdirectories(in: sliverDir)
+        let sliverManifest: [String: Any] = [
+            "version": 3,
+            "name": "Sliver Repro",
+            "mode": "single",
+            "sources": [["id": "sp0", "name": "sp0.wav", "path": sp0URL.path, "duration": 2.0]],
+            "clips": [
+                ["id": "c_ok", "sourceId": "sp0", "sourceStart": 0.0, "start": 0.0, "duration": 1.0, "track": 0],
+                ["id": "c_sliver", "sourceId": "sp0", "sourceStart": 1.0, "start": 1.0, "duration": 1.9140741642331704e-05, "track": 0]
+            ]
+        ]
+        let sliverManifestURL = sliverDir.appendingPathComponent("project.podcaststudio")
+        let sliverManifestBytes = try JSONSerialization.data(withJSONObject: sliverManifest, options: [.sortedKeys])
+        try sliverManifestBytes.write(to: sliverManifestURL)
+        // Write a >10 KB history line to exercise fast top-level metadata extraction
+        let bigBlob = String(repeating: "x", count: 12000)
+        let bigHistLine = "{\"action\":\"mute_matches\",\"seq\":42,\"state\":{\"pad\":\"\(bigBlob)\"},\"summary\":\"Muted 10 matches\",\"timestamp\":\"2026-12-16T12:00:00Z\"}\n"
+        try Data(bigHistLine.utf8).write(to: sliverDir.appendingPathComponent("history.jsonl"))
+
+        let sliverLoaded = try ProjectStore.load(url: sliverDir)
+        let sliverLoadedProj = sliverLoaded["project"] as! [String: Any]
+        let sliverClips = sliverLoadedProj["clips"] as! [[String: Any]]
+        assert(sliverClips.count == 1 && (sliverClips[0]["id"] as? String) == "c_ok", "Positive sub-sample sliver must be sanitized on load")
+        let afterSliverBytes = try Data(contentsOf: sliverManifestURL)
+        assert(afterSliverBytes == sliverManifestBytes, "Load must never edit the project file on disk")
+        let sliverHist = sliverLoaded["history"] as? [[String: Any]] ?? []
+        assert(sliverHist.count == 1 && (sliverHist[0]["seq"] as? Int) == 42 && (sliverHist[0]["action"] as? String) == "mute_matches", "Large history.jsonl line metadata must parse cleanly")
+
+        // Corrupt zero-duration clip must NOT be silently dropped by sanitizer
+        var corruptProjDict: [String: Any] = [
+            "clips": [["id": "zero", "duration": 0.0]]
+        ]
+        let droppedCorrupt = ProjectStore.sanitizeSubSampleSlivers(in: &corruptProjDict)
+        assert(droppedCorrupt == 0 && (corruptProjDict["clips"] as! [[String: Any]]).count == 1, "Zero-duration clips must remain for strict validation rejection")
+
+        print("PASS: ProjectStore directory structure, renamed manifests, relative/parent path resolution, relinking, Save As safety, cloud transcript warnings, stale processedPath self-healing, sub-sample sliver sanitization, recent list, and legacy load.")
     }
 }

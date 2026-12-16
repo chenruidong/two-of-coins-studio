@@ -901,5 +901,17 @@
   "Silence removal (in place)": "原地静音消除",
   "Remove silence in place": "原地移除静音",
   "Detect quiet silences on each speaker track and cut them in place without shifting clips": "检测每条说话人轨道上的静音段并原地切除，不移动片段时间位置",
-  "Removed {count} silence{suffix} in place across {tracks} track{trackSuffix} ({sec}s). ⌘Z to undo.": "已在 {tracks} 条轨道原地移除 {count} 段静音（共 {sec} 秒）。按 ⌘Z 撤销。"
+  "Removed {count} silence{suffix} in place across {tracks} track{trackSuffix} ({sec}s). ⌘Z to undo.": "已在 {tracks} 条轨道原地移除 {count} 段静音（共 {sec} 秒）。按 ⌘Z 撤销。",
+  "Mute all matches": "静音全部匹配项",
+  "Finish review to mute matches directly.": "请先结束复核，再直接静音匹配项。",
+  "Segment and mute matches with verified timing. Undo with ⌘Z.": "将已核对时间的匹配项拆分并静音（播放和导出均不包含）。按 ⌘Z 撤销。",
+  "Muted {count} match{suffix}. Kept {kept} match{ending}. ⌘Z to undo.": "已静音 {count} 个匹配项，保留 {kept} 个。按 ⌘Z 撤销。",
+  "Muted {count} matches. ⌘Z to undo.": "已静音 {count} 个匹配项。按 ⌘Z 撤销。",
+  "Muted 1 match. ⌘Z to undo.": "已静音 1 个匹配项。按 ⌘Z 撤销。",
+  "Muted segment · press R to unmute": "已静音片段 · 按 R 取消静音",
+  "Muted (excluded from playback & export)": "已静音（播放和导出均不包含）",
+  "Restore segment in playback & export (R)": "恢复此片段的播放和导出（R）",
+  "Exclude from playback & export": "从播放和导出中排除此片段",
+  "Segment muted (excluded from playback & export).": "片段已静音（播放和导出均不包含）。",
+  "Unmute selected muted segment": "取消静音选中的静音片段"
 }

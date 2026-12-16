@@ -330,10 +330,12 @@ test('GUI Magic Edit defaults to Zoom sync, trims pre-roll, transcribes without 
   await new Promise(r => setTimeout(r, 10));
 
   const afterBulk = ui.project();
-  assert.deepEqual(ui.read('words.filter(w=>w.track===0).map(w=>w.text)'), ['Hello', 'uh', 'world.']);
-  assert.equal(afterBulk.sync.collapsedRanges.length, 1);
-  near(afterBulk.sync.collapsedRanges[0].start, 5.0);
-  near(afterBulk.sync.collapsedRanges[0].end, 6.0);
+  assert.deepEqual(ui.read('words.filter(w=>w.track===0&&!w.mutedClip).map(w=>w.text)'), ['Hello', 'uh', 'world.']);
+  const mutedUm = afterBulk.clips.find(c => c.track === 0 && c.muted);
+  assert.ok(mutedUm, 'Matched filler "um" must be segmented and marked muted');
+  near(mutedUm.start, 5.0);
+  near(mutedUm.duration, 1.0);
+  assert.equal(core.renderableClips(afterBulk, { forExport: true }).some(c => c.id === mutedUm.id), false);
   assert.doesNotThrow(() => core.validate(afterBulk));
 });
 

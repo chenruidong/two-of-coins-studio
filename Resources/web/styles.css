@@ -512,6 +512,9 @@ button.danger:hover:enabled{background:#a6443b;color:#fff}
 }
 .snap-guide{position:absolute;top:22px;bottom:0;width:2px;margin-left:-1px;background:var(--amber);pointer-events:none;z-index:8;box-shadow:0 0 8px #edc16eaa}
 .clip.muted{opacity:.42;filter:saturate(.45)}
+.lane-overview{position:absolute;inset:0;pointer-events:none;z-index:0}
+.lane-overview canvas{position:absolute;top:0;bottom:0;pointer-events:none}
+.word.muted-clip,.clip-caption .word.muted-clip{opacity:.45;text-decoration:line-through;color:#8fa3ae}
 .clip.starred,.music-lane .clip.starred{background:linear-gradient(180deg,#642428,#47191d);border-color:#eb5e5e}
 .clip.starred.selected,.music-lane .clip.starred.selected{border-color:#ff8484;box-shadow:inset 0 0 0 1.5px var(--amber),0 0 0 1px #ff7b7b66}
 .clip.starred .clip-header{background:#ff5a5a18;color:#ffd8d4;border-bottom-color:#ff7b7b33}

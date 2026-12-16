@@ -858,10 +858,11 @@ test('shared tokens and adjacent chips produce one review cut, directly removabl
   const ui=editor(original);
   for(const label of ['就是','然后','那个'])ui.label(label);
   await ui.click('bulkRemoveNow');
-  assert.equal(core.duration(ui.project()),11);assert.equal(ui.project().review,undefined);
-  assert.deepEqual(ui.read('words.map(w=>w.text)'),['保留']);
+  assert.equal(core.duration(ui.project()),12);assert.equal(ui.project().review,undefined);
+  assert.deepEqual(ui.read('words.filter(w=>!w.mutedClip).map(w=>w.text)'),['保留']);
+  assert.ok(ui.project().clips.some(c=>c.muted===true));
   assert.deepEqual(ui.nativeCalls.find(c=>c.action==='cutActivity').payload.ranges,[{start:1,end:1.5},{start:1.5,end:2}]);
-  assert.equal(ui.element('toast').textContent,'Removed 3 matches. ⌘Z to undo.');
+  assert.equal(ui.element('toast').textContent,'Muted 3 matches. ⌘Z to undo.');
   ui.click('undo');assert.deepEqual(ui.project(),original);
   await ui.click('bulkDelete');
   assert.equal(ui.project().review.cuts.length,1);assert.equal(ui.element('bulkRemoveNow').disabled,true);
@@ -874,8 +875,9 @@ test('shared tokens and adjacent chips produce one review cut, directly removabl
 test('direct removal retains unverified audio and partial speech and reports skipped matches',async()=>{
   const p=reviewFixture(),ui=editor(p,{activity:r=>({start:r.start,step:.01,rms:Array(60).fill(r.start<2?0:.1)})});
   ui.search('um');await ui.click('bulkRemoveNow');
-  assert.equal(core.duration(ui.project()),11.5);
-  assert.equal(ui.read('words[0].text'),'um');
+  assert.equal(core.duration(ui.project()),12);
+  assert.equal(ui.read('words.filter(w=>!w.mutedClip)[0].text'),'um');
+  assert.equal(ui.project().clips.filter(c=>c.muted).length,1);
   assert.match(ui.element('toast').textContent,/Kept 1/);assert.match(ui.element('cutTimingNotice').textContent,/quiet/);
   ui.click('undo');ui.search('keep');await ui.click('bulkRemoveNow');
   assert.deepEqual(ui.project(),p);assert.equal(ui.read('undoStack.length'),0);
@@ -930,7 +932,7 @@ test('adjacent fillers are verified independently, with retained audio explained
     const ui=editor(p,{activity:r=>({start:r.start,step:.01,rms:Array(35).fill(r.start===1?0:.1)})});
     ui.label('嗯');ui.label('然后');
     await ui.click(action);
-    assert.deepEqual(ui.read('words.map(w=>w.text)'),['嗯']);
+    assert.deepEqual(ui.read('words.filter(w=>!w.mutedClip).map(w=>w.text)'),['嗯']);
     assert.match(ui.element('toast').textContent,/Kept 1 match\./);
     assert.match(ui.element('cutTimingNotice').textContent,/quiet audio/);
     await ui.click('languageToggle');
@@ -971,26 +973,26 @@ test('right-click context menu locks a transcript word, changes its state, prote
   assert.equal(ui.element('matchCount').textContent,'1 match · 1 locked');
   assert.match(ui.element('toast').textContent,/Locked 1 word from bulk removal\./);
 
-  // First bulk-remove 'um' so the trailing clip gets a brand-new clip ID; verify 'uh' stays locked.
+  // First bulk-mute 'um' so the trailing clip gets a brand-new clip ID; verify 'uh' stays locked.
   ui.label('uh');ui.label('um');
   await ui.click('bulkRemoveNow');
-  assert.deepEqual(ui.read('words.map(w=>w.text)'),['wow','uh','really','uh','done.']);
-  assert.equal(ui.read('words[1].locked'),true);
+  assert.deepEqual(ui.read('words.filter(w=>!w.mutedClip).map(w=>w.text)'),['wow','uh','really','uh','done.']);
+  assert.equal(ui.read('words.filter(w=>!w.mutedClip)[1].locked'),true);
 
-  // Now bulk-remove 'uh': only the unlocked second 'uh' is removed; the locked reaction 'uh' is protected!
+  // Now bulk-mute 'uh': only the unlocked second 'uh' is segmented & muted; the locked reaction 'uh' is protected!
   ui.label('um');ui.label('uh');
   assert.equal(ui.element('matchCount').textContent,'1 match · 1 locked');
   await ui.click('bulkRemoveNow');
-  assert.deepEqual(ui.read('words.map(w=>w.text)'),['wow','uh','really','done.']);
-  assert.equal(ui.read('words[1].locked'),true);
+  assert.deepEqual(ui.read('words.filter(w=>!w.mutedClip).map(w=>w.text)'),['wow','uh','really','done.']);
+  assert.equal(ui.read('words.filter(w=>!w.mutedClip)[1].locked'),true);
   assert.equal(ui.element('matchCount').textContent,'0 matches · 1 locked');
   assert.equal(ui.element('bulkRemoveNow').disabled,true);
   assert.equal(ui.element('bulkDelete').disabled,true);
 
-  // Undo restores the removed 'uh' while keeping the lock intact; second undo restores 'um'; third undo unlocks.
+  // Undo restores the muted 'uh' while keeping the lock intact; second undo restores 'um'; third undo unlocks.
   ui.click('undo');
-  assert.deepEqual(ui.read('words.map(w=>w.text)'),['wow','uh','really','uh','done.']);
-  assert.equal(ui.read('words[1].locked'),true);
+  assert.deepEqual(ui.read('words.filter(w=>!w.mutedClip).map(w=>w.text)'),['wow','uh','really','uh','done.']);
+  assert.equal(ui.read('words.filter(w=>!w.mutedClip)[1].locked'),true);
   ui.click('undo');ui.click('undo');
   assert.equal(ui.project().sources[0].words[2].locked,undefined);
 });

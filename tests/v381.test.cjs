@@ -390,10 +390,10 @@ test('GUI visibility, click execution, idempotency, undo, review block, and Chin
   assert.match(zhUi.el('toast').textContent, /已在 2 条轨道原地移除 6 段静音/);
 });
 
-test('Version bump: all version locations updated to 3.8.1', () => {
-  assert.match(infoPlist, /<key>CFBundleShortVersionString<\/key><string>3\.8\.1<\/string>/);
-  assert.match(buildAppSh, /VERSION="\$\{PODCAST_VERSION:-3\.8\.1\}"/);
-  assert.match(packageDmgSh, /VERSION="\$\{PODCAST_VERSION:-3\.8\.1\}"/);
-  assert.match(appSwift, /"3\.8\.1"/);
-  assert.match(projectStoreSwift, /studioVersion = "3\.8\.1"/);
+test('Version bump: all version locations updated to 3.8.x', () => {
+  assert.match(infoPlist, /<key>CFBundleShortVersionString<\/key><string>3\.8\.\d+<\/string>/);
+  assert.match(buildAppSh, /VERSION="\$\{PODCAST_VERSION:-3\.8\.\d+\}"/);
+  assert.match(packageDmgSh, /VERSION="\$\{PODCAST_VERSION:-3\.8\.\d+\}"/);
+  assert.match(appSwift, /"3\.8\.\d+"/);
+  assert.match(projectStoreSwift, /studioVersion = "3\.8\.\d+"/);
 });

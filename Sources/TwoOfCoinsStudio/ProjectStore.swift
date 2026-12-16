@@ -4,7 +4,7 @@ import Foundation
 /// ~/two-of-coins-studio/projects/<project_slug>/ without copying raw audio files.
 enum ProjectStore {
     static let schemaVersion = "3.1.0"
-    static let studioVersion = "3.8.1"
+    static let studioVersion = "3.8.2"
 
     static var baseDirectory: URL {
         if let override = ProcessInfo.processInfo.environment["TWOOFCOINS_PROJECTS_DIR"], !override.isEmpty {
@@ -763,6 +763,253 @@ enum ProjectStore {
         try handle.write(contentsOf: line)
     }
 
+    private static let minSampleDuration = 1.0 / 48_000.0
+
+    /// Drops positive sub-sample sliver clips (0 < duration < 1/48000s) that older
+    /// review/edit code could save with EPS=1e-6. Zero, negative, or non-finite
+    /// durations are left untouched so validateProject still rejects corrupt files.
+    @discardableResult
+    static func sanitizeSubSampleSlivers(in project: inout [String: Any]) -> Int {
+        func isPositiveSubSampleSliver(_ clip: [String: Any]) -> Bool {
+            guard let num = clip["duration"] as? NSNumber,
+                  CFGetTypeID(num) != CFBooleanGetTypeID() else { return false }
+            let d = num.doubleValue
+            return d.isFinite && d > 0 && d < minSampleDuration
+        }
+        var dropped = 0
+        if let clips = project["clips"] as? [[String: Any]] {
+            let filtered = clips.filter { !isPositiveSubSampleSliver($0) }
+            if filtered.count != clips.count {
+                dropped += clips.count - filtered.count
+                project["clips"] = filtered
+            }
+        }
+        if var review = project["review"] as? [String: Any],
+           let baseline = review["baselineClips"] as? [[String: Any]] {
+            let filtered = baseline.filter { !isPositiveSubSampleSliver($0) }
+            if filtered.count != baseline.count {
+                dropped += baseline.count - filtered.count
+                review["baselineClips"] = filtered
+                project["review"] = review
+            }
+        }
+        return dropped
+    }
+
+    /// Fast scanner for `"peaks": [ ... ]` JSON files, avoiding millions of boxed NSNumbers.
+    private static func readPeaksArray(at url: URL) -> [Float]? {
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
+        let fast: [Float]? = data.withUnsafeBytes { rawBuf -> [Float]? in
+            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return nil }
+            let count = rawBuf.count
+            // Locate `"peaks"`
+            let needle: [UInt8] = Array("\"peaks\"".utf8)
+            var pos = -1
+            if count >= needle.count {
+                for i in 0...(count - needle.count) {
+                    if base[i] == needle[0] && memcmp(base + i, needle, needle.count) == 0 {
+                        pos = i + needle.count
+                        break
+                    }
+                }
+            }
+            guard pos >= 0 else { return nil }
+            while pos < count && base[pos] != UInt8(ascii: "[") { pos += 1 }
+            guard pos < count else { return nil }
+            pos += 1 // skip '['
+
+            var out = [Float]()
+            out.reserveCapacity(min(512_000, max(64, (count - pos) / 10)))
+            var buf = [CChar](repeating: 0, count: 64)
+            while pos < count {
+                // Skip whitespace and commas
+                while pos < count {
+                    let b = base[pos]
+                    if b == UInt8(ascii: " ") || b == UInt8(ascii: "\n") || b == UInt8(ascii: "\r") || b == UInt8(ascii: "\t") || b == UInt8(ascii: ",") {
+                        pos += 1
+                    } else {
+                        break
+                    }
+                }
+                if pos >= count { return nil }
+                if base[pos] == UInt8(ascii: "]") {
+                    return out.isEmpty ? nil : out
+                }
+                let start = pos
+                while pos < count {
+                    let b = base[pos]
+                    if b == UInt8(ascii: ",") || b == UInt8(ascii: "]") || b == UInt8(ascii: " ") || b == UInt8(ascii: "\n") || b == UInt8(ascii: "\r") || b == UInt8(ascii: "\t") {
+                        break
+                    }
+                    pos += 1
+                }
+                let len = pos - start
+                guard len > 0 && len < 63 else { return nil }
+                for k in 0..<len { buf[k] = CChar(bitPattern: base[start + k]) }
+                buf[len] = 0
+                var endPtr: UnsafeMutablePointer<CChar>? = nil
+                let val = strtof(&buf, &endPtr)
+                guard let ep = endPtr, ep != &buf, val.isFinite else { return nil }
+                out.append(val)
+            }
+            return nil
+        }
+        if let fast { return fast }
+        if let doc = readJSON(at: url), let raw = doc["peaks"] as? [NSNumber], !raw.isEmpty {
+            return raw.map { $0.floatValue }
+        }
+        return nil
+    }
+
+    /// Reads recent history metadata from history.jsonl without JSON-parsing multi-MB `state` snapshots.
+    private static func loadRecentHistory(at url: URL, limit: Int = 60) -> (entries: [[String: Any]], count: Int) {
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return ([], 0) }
+        var lineRanges = [Range<Int>]()
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+            let n = rawBuf.count
+            var start = 0
+            for i in 0..<n {
+                if base[i] == 0x0A {
+                    if i > start { lineRanges.append(start..<i) }
+                    start = i + 1
+                }
+            }
+            if start < n { lineRanges.append(start..<n) }
+        }
+        let total = lineRanges.count
+        var entries = [[String: Any]]()
+        let tail = lineRanges.suffix(limit)
+        entries.reserveCapacity(tail.count)
+        for range in tail {
+            let slice = data.subdata(in: range)
+            if slice.count <= 8192 {
+                if let obj = try? JSONSerialization.jsonObject(with: slice) as? [String: Any] {
+                    entries.append([
+                        "seq": obj["seq"] ?? 0,
+                        "timestamp": obj["timestamp"] ?? "",
+                        "action": obj["action"] ?? "edit",
+                        "summary": obj["summary"] ?? ""
+                    ])
+                }
+            } else if let meta = extractTopLevelHistoryMeta(from: slice) {
+                entries.append(meta)
+            } else if let obj = try? JSONSerialization.jsonObject(with: slice) as? [String: Any] {
+                entries.append([
+                    "seq": obj["seq"] ?? 0,
+                    "timestamp": obj["timestamp"] ?? "",
+                    "action": obj["action"] ?? "edit",
+                    "summary": obj["summary"] ?? ""
+                ])
+            }
+        }
+        return (entries, total)
+    }
+
+    private static func extractTopLevelHistoryMeta(from data: Data) -> [String: Any]? {
+        // Parse only the shallow top-level keys (skipping nested `{...}` / `[...]` like `state` and `details`).
+        var result = [String: Any]()
+        let ok: Bool = data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return false }
+            let n = rawBuf.count
+            var i = 0
+            func skipWS() {
+                while i < n && (base[i] == 0x20 || base[i] == 0x09 || base[i] == 0x0D || base[i] == 0x0A) { i += 1 }
+            }
+            func parseJSONString() -> String? {
+                guard i < n, base[i] == 0x22 else { return nil }
+                let start = i
+                i += 1
+                while i < n {
+                    let b = base[i]
+                    if b == 0x5C { i += 2; continue }
+                    if b == 0x22 {
+                        i += 1
+                        let sub = Data(bytes: base + start, count: i - start)
+                        return (try? JSONSerialization.jsonObject(with: sub, options: [.fragmentsAllowed])) as? String
+                    }
+                    i += 1
+                }
+                return nil
+            }
+            func skipValue() -> Bool {
+                skipWS()
+                guard i < n else { return false }
+                let b = base[i]
+                if b == 0x22 {
+                    i += 1
+                    while i < n {
+                        if base[i] == 0x5C { i += 2; continue }
+                        if base[i] == 0x22 { i += 1; return true }
+                        i += 1
+                    }
+                    return false
+                } else if b == 0x7B || b == 0x5B { // '{' or '['
+                    var depth = 0
+                    var inStr = false
+                    while i < n {
+                        let c = base[i]
+                        if inStr {
+                            if c == 0x5C { i += 2; continue }
+                            if c == 0x22 { inStr = false }
+                        } else {
+                            if c == 0x22 { inStr = true }
+                            else if c == 0x7B || c == 0x5B { depth += 1 }
+                            else if c == 0x7D || c == 0x5D {
+                                depth -= 1
+                                if depth == 0 { i += 1; return true }
+                            }
+                        }
+                        i += 1
+                    }
+                    return false
+                } else {
+                    while i < n && base[i] != 0x2C && base[i] != 0x7D && base[i] != 0x20 && base[i] != 0x09 && base[i] != 0x0D && base[i] != 0x0A {
+                        i += 1
+                    }
+                    return true
+                }
+            }
+            skipWS()
+            guard i < n, base[i] == 0x7B else { return false }
+            i += 1
+            while i < n {
+                skipWS()
+                if i < n && base[i] == 0x7D { return true }
+                guard let key = parseJSONString() else { return false }
+                skipWS()
+                guard i < n, base[i] == 0x3A else { return false }
+                i += 1
+                skipWS()
+                if key == "action" || key == "summary" || key == "timestamp" {
+                    guard let val = parseJSONString() else { return false }
+                    result[key] = val
+                } else if key == "seq" {
+                    let start = i
+                    while i < n && base[i] >= 0x30 && base[i] <= 0x39 { i += 1 }
+                    if i > start, let num = Int(String(decoding: UnsafeBufferPointer(start: base + start, count: i - start), as: UTF8.self)) {
+                        result["seq"] = num
+                    } else {
+                        return false
+                    }
+                } else {
+                    guard skipValue() else { return false }
+                }
+                if result.count == 4 { return true }
+                skipWS()
+                if i < n && base[i] == 0x2C { i += 1 }
+            }
+            return false
+        }
+        guard ok, result["action"] != nil || result["seq"] != nil else { return nil }
+        return [
+            "seq": result["seq"] ?? 0,
+            "timestamp": result["timestamp"] ?? "",
+            "action": result["action"] ?? "edit",
+            "summary": result["summary"] ?? ""
+        ]
+    }
+
     static func load(url: URL) throws -> [String: Any] {
         let fm = FileManager.default
         var isDir: ObjCBool = false
@@ -841,52 +1088,73 @@ enum ProjectStore {
             }
             if let apObj { project["audioProcessing"] = apObj }
 
-            // Hydrate sources from transcripts/, cache/peaks/, and audio-processing paths
-            for i in sources.indices {
-                var src = sources[i]
-                guard let sid = src["id"] as? String else { continue }
+            // Hydrate sources concurrently from transcripts/, cache/peaks/, and audio-processing paths
+            struct HydratedSource {
+                var source: [String: Any]
+                var missingFile: String?
+                var missingSourceId: String?
+                var relocated: [String: Any]?
+                var missingTranscript: String?
+                var warning: String?
+            }
+            let rawSourcesSnapshot = sources
+            let processedSnapshot = processedBySource
+            let hydratedBuffer = UnsafeMutablePointer<HydratedSource?>.allocate(capacity: rawSourcesSnapshot.count)
+            hydratedBuffer.initialize(repeating: nil, count: rawSourcesSnapshot.count)
+            defer {
+                hydratedBuffer.deinitialize(count: rawSourcesSnapshot.count)
+                hydratedBuffer.deallocate()
+            }
+
+            DispatchQueue.concurrentPerform(iterations: rawSourcesSnapshot.count) { i in
+                let localFM = FileManager()
+                var src = rawSourcesSnapshot[i]
+                guard let sid = src["id"] as? String else {
+                    hydratedBuffer[i] = HydratedSource(source: src)
+                    return
+                }
+                var item = HydratedSource(source: src)
                 var resolvedPath = src["path"] as? String
-                var exists = resolvedPath.map { fm.fileExists(atPath: $0) } ?? false
+                var exists = resolvedPath.map { localFM.fileExists(atPath: $0) } ?? false
                 if !exists, let autoPath = resolveSourcePath(source: src, in: dir) {
                     let oldPath = resolvedPath ?? ""
                     src["path"] = autoPath
                     if let rel = relativePath(from: dir, to: URL(fileURLWithPath: autoPath)) {
                         src["relativePath"] = rel
                     }
-                    relocatedFiles.append([
+                    item.relocated = [
                         "id": sid,
                         "name": (src["name"] as? String) ?? URL(fileURLWithPath: autoPath).lastPathComponent,
                         "from": oldPath,
                         "to": autoPath
-                    ])
+                    ]
                     resolvedPath = autoPath
                     exists = true
                 }
                 if !exists {
-                    missingFiles.append(resolvedPath ?? (src["name"] as? String) ?? "Unknown source")
-                    missingSourceIds.append(sid)
+                    item.missingFile = resolvedPath ?? (src["name"] as? String) ?? "Unknown source"
+                    item.missingSourceId = sid
                 }
 
                 // Transcript
                 let tURL = dir.appendingPathComponent("transcripts/\(sid).json")
-                if fm.fileExists(atPath: tURL.path) {
+                if localFM.fileExists(atPath: tURL.path) {
                     let tRead = readJSONDetailed(at: tURL)
                     if let tDoc = tRead.object, let words = tDoc["words"] as? [[String: Any]] {
                         src["words"] = words
                         if let model = tDoc["model"] as? String { src["transcriptionModel"] = model }
                     } else {
                         let name = (src["name"] as? String) ?? sid
-                        missingTranscripts.append(name)
-                        warnings.append("Could not read transcript for \(name): \(tRead.error?.localizedDescription ?? "invalid data")")
+                        item.missingTranscript = name
+                        item.warning = "Could not read transcript for \(name): \(tRead.error?.localizedDescription ?? "invalid data")"
                     }
                 } else if src["transcriptionModel"] != nil && (src["words"] as? [[String: Any]])?.isEmpty != false {
-                    let name = (src["name"] as? String) ?? sid
-                    missingTranscripts.append(name)
+                    item.missingTranscript = (src["name"] as? String) ?? sid
                 }
 
                 // Peaks cache or regeneration from original file
                 let pURL = dir.appendingPathComponent("cache/peaks/\(sid).json")
-                if let pDoc = readJSON(at: pURL), let peaks = pDoc["peaks"] as? [Any], !peaks.isEmpty {
+                if let peaks = readPeaksArray(at: pURL), !peaks.isEmpty {
                     src["peaks"] = peaks
                 } else if exists, let path = resolvedPath, let inspected = try? AudioEngine.inspect(url: URL(fileURLWithPath: path)),
                           let regenerated = inspected["peaks"] as? [Any] {
@@ -895,10 +1163,10 @@ enum ProjectStore {
                 }
 
                 // Processed peaks & path
-                if let pPath = processedBySource[sid] {
+                if let pPath = processedSnapshot[sid] {
                     src["processedPath"] = pPath
                     let ppURL = dir.appendingPathComponent("cache/peaks/\(sid).processed.json")
-                    if let ppDoc = readJSON(at: ppURL), let pPeaks = ppDoc["peaks"] as? [Any] {
+                    if let pPeaks = readPeaksArray(at: ppURL), !pPeaks.isEmpty {
                         src["processedPeaks"] = pPeaks
                     } else if let inspected = try? AudioEngine.inspect(url: URL(fileURLWithPath: pPath)),
                               let pPeaks = inspected["peaks"] as? [Any] {
@@ -906,27 +1174,27 @@ enum ProjectStore {
                         try? writeJSON(["sourceId": sid, "duration": src["duration"] ?? 0, "peaks": pPeaks], to: ppURL)
                     }
                 }
-                sources[i] = src
+                item.source = src
+                hydratedBuffer[i] = item
+            }
+
+            for i in sources.indices {
+                if let item = hydratedBuffer[i] {
+                    sources[i] = item.source
+                    if let mf = item.missingFile { missingFiles.append(mf) }
+                    if let msid = item.missingSourceId { missingSourceIds.append(msid) }
+                    if let rel = item.relocated { relocatedFiles.append(rel) }
+                    if let mt = item.missingTranscript { missingTranscripts.append(mt) }
+                    if let w = item.warning { warnings.append(w) }
+                }
             }
             project["sources"] = sources
 
-            // Load recent history lines (without heavy state payloads for UI display, or keeping compact metadata)
+            // Load recent history metadata without parsing full multi-MB state snapshots
             let historyURL = dir.appendingPathComponent("history.jsonl")
-            if let hData = try? Data(contentsOf: historyURL), let hStr = String(data: hData, encoding: .utf8) {
-                let lines = hStr.split(separator: "\n", omittingEmptySubsequences: true)
-                historyCount = lines.count
-                for line in lines.suffix(60) {
-                    if let lData = line.data(using: .utf8),
-                       let obj = try? JSONSerialization.jsonObject(with: lData) as? [String: Any] {
-                        history.append([
-                            "seq": obj["seq"] ?? 0,
-                            "timestamp": obj["timestamp"] ?? "",
-                            "action": obj["action"] ?? "edit",
-                            "summary": obj["summary"] ?? ""
-                        ])
-                    }
-                }
-            }
+            let loadedHistory = loadRecentHistory(at: historyURL, limit: 60)
+            history = loadedHistory.entries
+            historyCount = loadedHistory.count
             recordRecentProject(directory: dir)
         } else {
             let parentDir = manifestURL.deletingLastPathComponent()
@@ -951,6 +1219,8 @@ enum ProjectStore {
             }
             project["sources"] = sources
         }
+
+        sanitizeSubSampleSlivers(in: &project)
 
         var result: [String: Any] = [
             "project": project,

@@ -55,7 +55,7 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var pendingProject: URL?
     private var pendingOperations = 0
     private var documentTitle: String?
-    private var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.8.1" }
+    private var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.8.2" }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
@@ -683,6 +683,7 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                     throw StudioError.message("This file is not a valid Two Of Coins Studio project.")
                 }
                 try self.validateProject(project)
+                let bridgeLoaded = Self.packLoadedProjectForBridge(loaded)
                 DispatchQueue.main.async {
                     self.pendingOperations -= 1
                     self.audio.pause()
@@ -696,7 +697,7 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                         self.window.representedURL = self.projectURL
                     }
                     self.dirty = false; self.window.isDocumentEdited = false
-                    if let id = id { self.resolve(id: id, result: loaded) } else { self.emit("projectOpened", loaded) }
+                    if let id = id { self.resolve(id: id, result: bridgeLoaded) } else { self.emit("projectOpened", bridgeLoaded) }
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -903,11 +904,75 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         evaluate(function: "nativeEvent", arguments: [name, payload])
     }
 
+    private static func encodePeaksU16(_ raw: Any?) -> String? {
+        if let floats = raw as? [Float], floats.count > 1000 {
+            var bytes = Data(count: floats.count * 2)
+            bytes.withUnsafeMutableBytes { outBuf in
+                let out = outBuf.bindMemory(to: UInt16.self)
+                for i in 0..<floats.count {
+                    let v = floats[i]
+                    let clamped = v.isFinite ? min(1.0, max(0.0, abs(v))) : 0.0
+                    out[i] = UInt16(clamped * 65535.0 + 0.5).littleEndian
+                }
+            }
+            return bytes.base64EncodedString()
+        }
+        if let doubles = raw as? [Double], doubles.count > 1000 {
+            var bytes = Data(count: doubles.count * 2)
+            bytes.withUnsafeMutableBytes { outBuf in
+                let out = outBuf.bindMemory(to: UInt16.self)
+                for i in 0..<doubles.count {
+                    let v = doubles[i]
+                    let clamped = v.isFinite ? min(1.0, max(0.0, abs(v))) : 0.0
+                    out[i] = UInt16(clamped * 65535.0 + 0.5).littleEndian
+                }
+            }
+            return bytes.base64EncodedString()
+        }
+        if let nums = raw as? [NSNumber], nums.count > 1000 {
+            var bytes = Data(count: nums.count * 2)
+            bytes.withUnsafeMutableBytes { outBuf in
+                let out = outBuf.bindMemory(to: UInt16.self)
+                for i in 0..<nums.count {
+                    let v = nums[i].doubleValue
+                    let clamped = v.isFinite ? min(1.0, max(0.0, abs(v))) : 0.0
+                    out[i] = UInt16(clamped * 65535.0 + 0.5).littleEndian
+                }
+            }
+            return bytes.base64EncodedString()
+        }
+        return nil
+    }
+
+    private static func packLoadedProjectForBridge(_ loaded: [String: Any]) -> [String: Any] {
+        var out = loaded
+        out.removeValue(forKey: "history")
+        if var project = out["project"] as? [String: Any],
+           var sources = project["sources"] as? [[String: Any]] {
+            for i in sources.indices {
+                var src = sources[i]
+                if let b64 = encodePeaksU16(src["peaks"]) {
+                    src.removeValue(forKey: "peaks")
+                    src["peaksU16"] = b64
+                }
+                if let b64 = encodePeaksU16(src["processedPeaks"]) {
+                    src.removeValue(forKey: "processedPeaks")
+                    src["processedPeaksU16"] = b64
+                }
+                sources[i] = src
+            }
+            project["sources"] = sources
+            out["project"] = project
+        }
+        return out
+    }
+
     private func evaluate(function: String, arguments: [Any]) {
         guard let data = try? JSONSerialization.data(withJSONObject: arguments, options: [.fragmentsAllowed]),
-              var json = String(data: data, encoding: .utf8) else { return }
-        json = json.replacingOccurrences(of: "\u{2028}", with: "\\u2028").replacingOccurrences(of: "\u{2029}", with: "\\u2029")
-        let script = "if (typeof window.\(function) === 'function') window.\(function).apply(null, \(json));"
-        DispatchQueue.main.async { [weak self] in self?.webView?.evaluateJavaScript(script, completionHandler: nil) }
+              let json = String(data: data, encoding: .utf8) else { return }
+        let body = "if (typeof window.\(function) === 'function') window.\(function).apply(null, JSON.parse(payload));"
+        DispatchQueue.main.async { [weak self] in
+            self?.webView?.callAsyncJavaScript(body, arguments: ["payload": json], in: nil, in: .page, completionHandler: nil)
+        }
     }
 }
