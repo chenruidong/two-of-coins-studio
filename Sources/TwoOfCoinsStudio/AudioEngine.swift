@@ -1161,10 +1161,10 @@ final class AudioEngine {
             throw StudioError.message("Self-test: live setRate failed.")
         }
         let timeAtSwitch = (liveReply["time"] as? Double) ?? 0
-        RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        RunLoop.current.run(until: Date().addingTimeInterval(0.35))
         let afterSwitch = (speedEvents.filter { ($0["playing"] as? Bool) == true }.last?["time"] as? Double) ?? 0
         speedEngine.pause()
-        guard afterSwitch - timeAtSwitch >= 0.20 && afterSwitch - timeAtSwitch <= 0.65 else {
+        guard afterSwitch - timeAtSwitch >= 0.30 && afterSwitch - timeAtSwitch <= 0.75 else {
             throw StudioError.message("Self-test: live setRate did not keep timeline in sync (delta=\(afterSwitch - timeAtSwitch)).")
         }
         print("PASS: audio import, waveform peaks, reordered clip frequencies, timeline gap, overlapping tracks, audible fade/volume envelopes, seeking within fades, trailing and pure silence, WAV/M4A parity, review playback identity, invalid input rejection, original source protection (direct, symlink, hardlink), 3-speaker non-ripple merged render, track global/local volume mixing & soft limiter, and playback speed clock sync.")
