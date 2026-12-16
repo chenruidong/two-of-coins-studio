@@ -6,6 +6,7 @@ let modelStatus=null,modelChoice=null,modelError='';
 let displayLanguage='en',languageChanging=false;
 let copiedClip=null,activeTrack=0,selectedReviewId=null,sidebarMode='transcript',previewPlayback=null,activePlaybackId=null;
 let renderedTracksSignature='single',renderedLabelsSignature='',speakerFilter='all',msDraft={speakers:[],reference:null,music:[],method:'clap',clapWindow:600,results:null,trimPreRoll:false};
+let pendingDeleteTrackId=null,addTrackDraft={type:'voice',name:'',nameEdited:false,source:null,reference:null};
 const COLLAPSED_LANE_HEIGHT=40;
 let monitorState=new Map();
 let collapsedTracks=new Set();
@@ -28,6 +29,7 @@ window.nativeEvent=(name,data)=>{
     const detail=data.message||data.detail||data.name||((data.progress!=null)?Math.round(data.progress*100)+'%':'Working locally on your Mac…');
     ui($('progressDetail'),detail);
     if(name==='syncProgress'&&$('multiSpeakerDialog')?.open)ui($('msSyncStatus'),detail);
+    if(name==='syncProgress'&&$('addTrackDialog')?.open)ui($('addTrackStatus'),detail);
   }
 };
 function escape(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
@@ -121,7 +123,7 @@ function restore(snapshot){closeWordContextMenu();stop();timingIssues=[];renderT
 function history(back){const from=back?undoStack:redoStack,to=back?redoStack:undoStack;if(!from.length||busy)return;to.push(snapshot());restore(from.pop());}
 function work(title,cancellable=false){stop();clearTimeout(toastTimer);$('toast').hidden=true;busy=true;ui($('progressTitle'),title);ui($('progressDetail'),'Working locally on your Mac…');$('progressValue').removeAttribute('value');$('cancelWork').hidden=!cancellable;$('progress').hidden=false;renderControls();}
 function finished(){busy=false;$('progress').hidden=true;renderControls();}
-async function importAudio(){if(busy||arrangementBlocked())return;work('Importing audio');try{const r=await native('importAudio');const sources=Array.isArray(r)?r:r.sources||[];if(sources.length){await ensureProjectDirForSources();checkpoint('import','Imported '+sources.map(s=>s.name).join(', '),{sources:sources.map(s=>s.name)});if(C.isSyncLocked(project)){for(const s of sources)project.sources.push(s);activeSource=sources[0].id;changed(true);toast(sources.length===1?'Imported to library. Add to an unlocked Music track if needed.':sources.length+' recordings imported to library.');}else{for(const s of sources){project.sources.push(s);project.clips.push({id:C.uid(),sourceId:s.id,sourceStart:0,duration:s.duration,start:Math.max(0,...project.clips.filter(c=>c.track===0).map(c=>c.start+c.duration)),track:0});}activeSource=sources[0].id;changed(true);fit();toast(sources.length===1?'Recording imported. Ready to transcribe.':sources.length+' recordings imported.');}}}catch(e){fail(e);}finally{finished();}}
+async function importAudio(){if(busy||arrangementBlocked())return;work('Importing audio');try{const r=await native('importAudio');const sources=Array.isArray(r)?r:r.sources||[];if(sources.length){await ensureProjectDirForSources();checkpoint('import','Imported '+sources.map(s=>s.name).join(', '),{sources:sources.map(s=>s.name)});if(C.isSyncLocked(project)){for(const s of sources)project.sources.push(s);activeSource=sources[0].id;changed(true);toast(sources.length===1?'Imported to library. Add to an unlocked Music track if needed.':sources.length+' recordings imported to library.');}else{const ensured=C.ensureProjectTracks(project);let voiceTrack=ensured.tracks.find(t=>t.role==='speaker');if(!voiceTrack){const vid=C.nextTrackId(ensured.tracks);voiceTrack={id:vid,name:'Voice',role:'speaker',color:C.DEFAULT_COLORS[0],muted:false,solo:false,gain:1,includeInExport:true};ensured.tracks.unshift(voiceTrack);project=ensured;renderedTracksSignature='';renderedLabelsSignature='';}for(const s of sources){project.sources.push(s);project.clips.push({id:C.uid(),sourceId:s.id,sourceStart:0,duration:s.duration,start:Math.max(0,...project.clips.filter(c=>c.track===voiceTrack.id).map(c=>c.start+c.duration)),track:voiceTrack.id});}activeSource=sources[0].id;activeTrack=voiceTrack.id;changed(true);fit();toast(sources.length===1?'Recording imported. Ready to transcribe.':sources.length+' recordings imported.');}}}catch(e){fail(e);}finally{finished();}}
 function musicStartFor(trackId,duration,preferred=time){
   const existing=project.clips.filter(c=>c.track===trackId);
   const start=Math.max(0,Number.isFinite(preferred)?preferred:0);
@@ -162,15 +164,28 @@ function addSource(id,track){
   if(busy||arrangementBlocked())return;
   const s=project.sources.find(x=>x.id===id);if(!s)return;
   let targetTrack=track;
-  let addedMusicTrack=false;
+  let addedTrack=false;
   if(track==='music'){
     const prevCount=tracksList().length;
     const ensured=C.ensureMusicTrack(project);
     targetTrack=ensured.trackId;
-    addedMusicTrack=ensured.project.tracks.length!==prevCount;
+    addedTrack=ensured.project.tracks.length!==prevCount;
     if(C.isSyncedTrack(ensured.project,targetTrack)){toast('Sync lock is active. Synced tracks cannot receive inserted clips.');return;}
     checkpoint('add_source','Added '+s.name+' to music track');
     project=ensured.project;
+  }else if(track==='voice'){
+    const next=C.ensureProjectTracks(project);
+    let voice=next.tracks.find(t=>t.role==='speaker');
+    if(!voice){
+      const vid=C.nextTrackId(next.tracks);
+      voice={id:vid,name:'Voice',role:'speaker',color:C.DEFAULT_COLORS[0],muted:false,solo:false,gain:1,includeInExport:true};
+      next.tracks.unshift(voice);
+      addedTrack=true;
+    }
+    targetTrack=voice.id;
+    if(C.isSyncedTrack(next,targetTrack)){toast('Sync lock is active. Synced tracks cannot receive inserted clips.');return;}
+    checkpoint('add_source','Added '+s.name+' to timeline');
+    project=next;
   }else{
     if(C.isSyncedTrack(project,targetTrack)){toast('Sync lock is active. Synced tracks cannot receive inserted clips.');return;}
     checkpoint('add_source','Added '+s.name+' to timeline');
@@ -180,7 +195,7 @@ function addSource(id,track){
   const clip={id:C.uid(),sourceId:id,sourceStart:0,duration:s.duration,start,track:targetTrack};
   if(free)project.clips=C.placeOnFreeTrack(project.clips,clip,start,targetTrack);
   else project.clips.push(clip);
-  if(addedMusicTrack){renderedTracksSignature='';renderedLabelsSignature='';}
+  if(addedTrack){renderedTracksSignature='';renderedLabelsSignature='';}
   activeTrack=targetTrack;
   changed();
 }
@@ -216,11 +231,12 @@ function isTrackCollapsed(trackId){
 function visualLanes(){
   const tracks=tracksList();
   if(!C.isMultiSpeaker(project)){
-    return tracks.map(t=>{
+    return tracks.filter(t=>t.role!=='reference').map(t=>{
       const collapsed=isTrackCollapsed(t.id);
       if(collapsed)return {kind:'track',id:t.id,track:t,collapsed:true,height:COLLAPSED_LANE_HEIGHT,labelHeight:COLLAPSED_LANE_HEIGHT+14,waveHeight:18};
-      const height=t.id===0?128:78;
-      return {kind:'track',id:t.id,track:t,collapsed:false,height,labelHeight:height+14,waveHeight:t.id===0?52:34};
+      const isMusic=t.role==='music';
+      const height=isMusic?78:128;
+      return {kind:'track',id:t.id,track:t,collapsed:false,height,labelHeight:height+14,waveHeight:isMusic?34:52};
     });
   }
   const lanes=[];
@@ -266,6 +282,10 @@ function collapseButtonHtml(id,collapsed){
   const title=L(collapsed?'Expand track':'Collapse track');
   return `<button class="track-collapse-btn" data-collapse-track="${escape(String(id))}" aria-expanded="${!collapsed}" title="${escape(title)}">${collapsed?'▸':'▾'}</button>`;
 }
+function deleteTrackButtonHtml(id){
+  const title=L('Delete track');
+  return `<button class="track-ms-btn delete-track" data-delete-track="${escape(String(id))}" title="${escape(title)}" aria-label="${escape(title)}"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4h11M6 4V2.5h4V4M4.5 4l.7 9.5h5.6l.7-9.5"/></svg></button>`;
+}
 function renderTrackLabels(tracks,multi){
   const lanes=visualLanes();
   const labelSig=JSON.stringify(lanes.map(l=>({id:l.track.id,name:l.track.name,role:l.track.role,color:l.track.color,muted:!!l.track.muted,monSolo:monitorOf(l.track.id).solo,collapsed:l.collapsed,locked:C.isSyncedTrack(project,l.track.id),local:localVol?.trackId===l.track.id,active:l.track.id===activeTrack})))+':'+multi+':'+displayLanguage;
@@ -294,7 +314,7 @@ function renderTrackLabels(tracks,multi){
   if(!multi){
     labels.innerHTML='<div class="track-label-row header-spacer"></div>'+lanes.map((l,idx)=>{
       const t=l.track,g=Number.isFinite(t.gain)?t.gain:1,pct=Math.round(g*100),lvActive=localVol?.trackId===t.id,mon=monitorOf(t.id),isActive=t.id===activeTrack;
-      const controls=`<div class="track-ms-controls"><button class="track-ms-btn mute ${t.muted?'active':''}" data-mute="${t.id}" title="${escape(muteTitle)}">M</button><button class="track-ms-btn monitor-solo ${mon.solo?'active':''}" data-monitor-solo="${t.id}" aria-pressed="${mon.solo}" title="${escape(monSoloTitle)}">🎧</button>${l.collapsed?'':`<button class="track-ms-btn local-vol ${lvActive?'active':''}" data-local-vol="${t.id}" title="${escape(localVolTitle)}">◫</button>`}</div>`;
+      const controls=`<div class="track-ms-controls"><button class="track-ms-btn mute ${t.muted?'active':''}" data-mute="${t.id}" title="${escape(muteTitle)}">M</button><button class="track-ms-btn monitor-solo ${mon.solo?'active':''}" data-monitor-solo="${t.id}" aria-pressed="${mon.solo}" title="${escape(monSoloTitle)}">🎧</button>${l.collapsed?'':`<button class="track-ms-btn local-vol ${lvActive?'active':''}" data-local-vol="${t.id}" title="${escape(localVolTitle)}">◫</button>`}${deleteTrackButtonHtml(t.id)}</div>`;
       if(l.collapsed){
         return `<div class="track-label-row single-row collapsed-row ${isActive?'active-track':''}" style="height:${l.labelHeight}px" data-track-label="${t.id}"><div class="track-label-top">${collapseButtonHtml(t.id,true)}<b>${escape(L(t.name))}</b>${controls}</div></div>`;
       }
@@ -304,7 +324,7 @@ function renderTrackLabels(tracks,multi){
   }
   labels.innerHTML='<div class="track-label-row header-spacer"></div>'+lanes.map(l=>{
     const t=l.track,locked=C.isSyncedTrack(project,t.id),g=Number.isFinite(t.gain)?t.gain:1,pct=Math.round(g*100),lvActive=localVol?.trackId===t.id,mon=monitorOf(t.id),isActive=t.id===activeTrack;
-    const controls=`<div class="track-ms-controls"><button class="track-ms-btn mute ${t.muted?'active':''}" data-mute="${t.id}" title="${escape(muteTitle)}">M</button><button class="track-ms-btn monitor-solo ${mon.solo?'active':''}" data-monitor-solo="${t.id}" aria-pressed="${mon.solo}" title="${escape(monSoloTitle)}">🎧</button>${l.collapsed?'':`<button class="track-ms-btn local-vol ${lvActive?'active':''}" data-local-vol="${t.id}" title="${escape(localVolTitle)}">◫</button>`}</div>`;
+    const controls=`<div class="track-ms-controls"><button class="track-ms-btn mute ${t.muted?'active':''}" data-mute="${t.id}" title="${escape(muteTitle)}">M</button><button class="track-ms-btn monitor-solo ${mon.solo?'active':''}" data-monitor-solo="${t.id}" aria-pressed="${mon.solo}" title="${escape(monSoloTitle)}">🎧</button>${l.collapsed?'':`<button class="track-ms-btn local-vol ${lvActive?'active':''}" data-local-vol="${t.id}" title="${escape(localVolTitle)}">◫</button>`}${deleteTrackButtonHtml(t.id)}</div>`;
     if(l.collapsed){
       return `<div class="track-label-row collapsed-row ${isActive?'active-track':''}" style="height:${l.labelHeight}px" data-track-label="${t.id}"><div class="track-label-top">${collapseButtonHtml(t.id,true)}<span class="track-color-dot" style="background:${escape(t.color||'#87b9c8')}"></span><span class="track-name" title="${escape(t.name)}">${escape(t.name)}</span>${controls}</div></div>`;
     }
@@ -338,7 +358,7 @@ function renderTracksLayout(){
     const t=l.track;
     const lane=document.createElement('div');
     if(!multi){
-      lane.className='lane'+(t.id===1?' music-lane':'')+(l.collapsed?' collapsed-lane':'')+(t.muted?' muted-lane':'')+(t.id===activeTrack?' active-track':'');
+      lane.className='lane'+(t.role==='music'?' music-lane':'')+(l.collapsed?' collapsed-lane':'')+(t.muted?' muted-lane':'')+(t.id===activeTrack?' active-track':'');
     }else{
       lane.className='lane'+(t.role==='music'?' music-lane':'')+(l.collapsed?' collapsed-lane':'')+(t.muted?' muted-lane':'')+(t.id===activeTrack?' active-track':'');
     }
@@ -346,7 +366,7 @@ function renderTracksLayout(){
     if(l.collapsed)lane.style.height=l.height+'px';
     timeline.insertBefore?.(lane,$('insertionMarker'));
   }
-  timeline.style.height=(32+lanes.reduce((sum,l)=>sum+l.height+gap,0))+'px';
+  timeline.style.height=Math.max(120,32+lanes.reduce((sum,l)=>sum+l.height+gap,0))+'px';
 }
 function renderControls(){
   const reviewing=!!project.review,syncLocked=C.isSyncLocked(project),activeSynced=C.isSyncedTrack(project,activeTrack),hasSelection=selected.size||selectedClip||range;
@@ -372,7 +392,8 @@ function renderControls(){
   $('silence').disabled=busy||reviewing||activeSynced;
   $('applyPosition').disabled=busy||reviewing||selectedClipSynced;
   $('moveTool').disabled=busy||reviewing||!hasUnlockedTrack;
-  for(const id of ['applyEffects','import','importMusic','emptyImport','multiSpeakerSetup','emptyMultiSpeaker'])$(id).disabled=busy||reviewing;
+  for(const id of ['applyEffects','import','importMusic','emptyImport','multiSpeakerSetup','emptyMultiSpeaker','addTrack'])$(id).disabled=busy||reviewing;
+  for(const el of document.querySelectorAll('[data-delete-track]'))el.disabled=busy||reviewing;
   $('play').disabled=busy||(!project.clips.length&&!previewPlayback);$('export').disabled=busy||!project.clips.length;
   $('modelManage').disabled=busy;
   $('preprocessBtn').disabled=busy||reviewing||!project.sources.length;
@@ -412,8 +433,8 @@ function renderControls(){
 }
 function renderSources(){
   ui($('sourceCount'),project.sources.length);
-  const multi=C.isMultiSpeaker(project),musicTrack=tracksList().find(t=>t.role==='music');
-  $('sources').innerHTML=project.sources.map(s=>`<div class="source ${activeSource===s.id?'selected':''}" data-source="${escape(s.id)}"><div class="source-top"><span class="source-symbol">≋</span><div class="source-name"><b title="${escape(s.name)}">${escape(s.name)}</b><small>${fmt(s.duration)} · ${L(s.channels===1?'Mono':'Stereo')}</small></div></div><div class="source-controls">${multi?`<button data-add="${musicTrack?musicTrack.id:'music'}">${L('＋ Music')}</button>`:`<button data-add="0">${L('＋ Voice')}</button><button data-add="1">${L('＋ Music')}</button>`}<button data-transcribe title="${escape(L('Transcribe this recording'))}">文</button></div>${s.words?.length?'<div class="source-transcribed">'+L('✓ Transcript ready')+'</div>':''}</div>`).join('');
+  const multi=C.isMultiSpeaker(project),voiceTrack=tracksList().find(t=>t.role==='speaker'),musicTrack=tracksList().find(t=>t.role==='music');
+  $('sources').innerHTML=project.sources.map(s=>`<div class="source ${activeSource===s.id?'selected':''}" data-source="${escape(s.id)}"><div class="source-top"><span class="source-symbol">≋</span><div class="source-name"><b title="${escape(s.name)}">${escape(s.name)}</b><small>${fmt(s.duration)} · ${L(s.channels===1?'Mono':'Stereo')}</small></div></div><div class="source-controls">${multi?`<button data-add="${musicTrack?musicTrack.id:'music'}">${L('＋ Music')}</button>`:`<button data-add="${voiceTrack?voiceTrack.id:'voice'}">${L('＋ Voice')}</button><button data-add="${musicTrack?musicTrack.id:'music'}">${L('＋ Music')}</button>`}<button data-transcribe title="${escape(L('Transcribe this recording'))}">文</button></div>${s.words?.length?'<div class="source-transcribed">'+L('✓ Transcript ready')+'</div>':''}</div>`).join('');
 }
 function laneY(track){return laneMetrics(track).top;}
 function timelineWidth(){return Math.max($('timelineScroll').clientWidth,Math.ceil((C.duration({clips:drag?.preview||project.clips})+Math.max(2,30/scale))*scale));}
@@ -583,7 +604,7 @@ function drawWave(canvas,source,clip,scroll,viewport){
   const previewTrack=(localVol&&localVol.trackId===clip.track)?{...(tMeta||{id:clip.track,gain:1}),volumeRegions:[...(tMeta?.volumeRegions||[]).filter(r=>r.id!==localVol.regionId),{id:localVol.regionId||'__preview__',start:localVol.start,end:localVol.end,gain:localVol.gain,ramp:localVol.ramp}]}:tMeta;
   const offset=Math.max(0,scroll-clip.start*scale-10),width=Math.max(1,Math.min(clip.duration*scale-offset,viewport+20)),height=lm.waveHeight,dpr=window.devicePixelRatio||1;
   canvas.style.left=offset+'px';canvas.style.width=width+'px';canvas.style.height=height+'px';canvas.width=Math.ceil(width*dpr);canvas.height=Math.ceil(height*dpr);
-  const ctx=canvas.getContext('2d');ctx.scale(dpr,dpr);ctx.strokeStyle=tMeta?.color||(clip.track===0?'#87b9c8':'#9b98bc');ctx.lineWidth=1;
+  const ctx=canvas.getContext('2d');ctx.scale(dpr,dpr);ctx.strokeStyle=tMeta?.color||(tMeta?.role==='music'?'#9b98bc':'#87b9c8');ctx.lineWidth=1;
   const useProc=Boolean(project.audioProcessing?.enabled);
   const peaks=(useProc&&Array.isArray(source.processedPeaks)&&source.processedPeaks.length)?source.processedPeaks:(source.peaks||[]),pps=peaks.length/source.duration;
   ctx.beginPath();for(let x=0;x<width;x+=3){const rel=(offset+x)/scale,t=clip.sourceStart+rel,from=Math.floor(t*pps),to=Math.min(peaks.length,Math.max(from+1,Math.ceil((t+3/scale)*pps)));let v=0;for(let i=from;i<to;i++)v=Math.max(v,Math.abs(peaks[i]||0));const g=C.clipGain(clip,rel)*C.trackGainAt(previewTrack,clip.start+rel);const amp=Math.max(1,Math.min(height*.47,v*height*.48*g));ctx.moveTo(x+.5,height/2-amp);ctx.lineTo(x+.5,height/2+amp);}ctx.stroke();
@@ -1206,7 +1227,7 @@ $('import').onclick=$('emptyImport').onclick=importAudio;$('importMusic').onclic
 $('play').onclick=play;$('back').onclick=()=>seek(time-15);$('forward').onclick=()=>seek(time+30);$('rate').onchange=()=>{const rate=Number($('rate').value)||1;if(playing&&!playPending){native('setRate',{rate}).catch(()=>{if(previewPlayback)playReview(previewPlayback.mode);else{stop();play();}});}else if(playPending){if(previewPlayback)playReview(previewPlayback.mode);else{stop();play();}}};
 $('zoom').oninput=e=>zoom(e.target.value);$('zoomOut').onclick=()=>{ $('zoom').value=Math.max(0,Number($('zoom').value)-8);zoom($('zoom').value);};$('zoomIn').onclick=()=>{$('zoom').value=Math.min(100,Number($('zoom').value)+8);zoom($('zoom').value);};$('fit').onclick=fit;
 $('selectTool').onclick=()=>{tool='select';$('selectTool').classList.add('active');$('moveTool').classList.remove('active');};$('moveTool').onclick=()=>{if(arrangementBlocked())return;if(!tracksList().some(t=>!C.isSyncedTrack(project,t.id))){toast('Sync lock is active. Clips cannot be moved on synced tracks.');return;}tool='move';$('moveTool').classList.add('active');$('selectTool').classList.remove('active');};
-$('sources').onclick=e=>{const el=e.target.closest('[data-source]');if(!el)return;activeSource=el.dataset.source;if(e.target.closest('[data-add]')){const raw=e.target.closest('[data-add]').dataset.add;addSource(activeSource,raw==='music'?'music':Number(raw));}else if(e.target.closest('[data-transcribe]'))transcribe(activeSource);renderSources();};
+$('sources').onclick=e=>{const el=e.target.closest('[data-source]');if(!el)return;activeSource=el.dataset.source;if(e.target.closest('[data-add]')){const raw=e.target.closest('[data-add]').dataset.add;addSource(activeSource,raw==='music'?'music':raw==='voice'?'voice':Number(raw));}else if(e.target.closest('[data-transcribe]'))transcribe(activeSource);renderSources();};
 $('projectName').onchange=e=>{checkpoint('rename','Renamed project');project.name=e.target.value.trim()||L('Untitled episode');setDirty();renderControls();scheduleAutoSave(false);};
 $('open').onclick=async()=>{try{stop();const r=await native('openProject');if(r)loadProject(r);}catch(e){fail(e);}};
 async function saveCurrentProject(saveAs=false){
@@ -1327,6 +1348,8 @@ $('trackLabels').onclick=e=>{
     refreshLivePlaybackForMonitor();
     return;
   }
+  const deleteBtn=e.target.closest?.('[data-delete-track]');
+  if(deleteBtn){openDeleteTrackDialog(Number(deleteBtn.dataset.deleteTrack));return;}
   const muteBtn=e.target.closest('[data-mute]'),localBtn=e.target.closest('[data-local-vol]');
   if(localBtn){toggleLocalVolume(Number(localBtn.dataset.localVol));return;}
   if(muteBtn){
@@ -1746,6 +1769,254 @@ $('trimPreRoll').onclick=()=>{
     project=next;changed(true);fit();
     toast('Trimmed leading pre-roll to common start.');
   }catch(e){fail(e);}
+};
+// Delete Track (with confirmation) & Add Track (Voice synced via Zoom / Unlocked Music)
+function openDeleteTrackDialog(trackId){
+  if(busy||arrangementBlocked())return;
+  const t=trackOf(trackId);
+  if(!t)return;
+  pendingDeleteTrackId=trackId;
+  const displayName=C.isMultiSpeaker(project)?t.name:L(t.name);
+  const clipCount=project.clips.filter(c=>c.track===trackId).length;
+  ui($('deleteTrackMessage'),clipCount>0
+    ?`Delete track "${displayName}" and its ${clipCount} segment${clipCount===1?'':'s'}?`
+    :`Delete track "${displayName}" from the timeline?`);
+  I.apply(document);
+  $('deleteTrackDialog').showModal();
+}
+$('deleteTrackCancel').onclick=()=>{pendingDeleteTrackId=null;$('deleteTrackDialog').close();};
+$('deleteTrackConfirm').onclick=()=>{
+  if(busy||arrangementBlocked()||pendingDeleteTrackId==null)return;
+  const t=trackOf(pendingDeleteTrackId);
+  if(!t){pendingDeleteTrackId=null;$('deleteTrackDialog').close();return;}
+  try{
+    const next=C.deleteTrack(project,t.id);
+    checkpoint('delete_track','Deleted track '+t.name,{trackId:t.id,name:t.name,role:t.role});
+    project=next;
+    monitorState.delete(t.id);
+    collapsedTracks.delete(t.id);
+    if(localVol?.trackId===t.id)localVol=null;
+    if(speakerFilter===String(t.id))speakerFilter='all';
+    const remainingVisible=tracksList().filter(x=>x.role!=='reference');
+    activeTrack=remainingVisible[0]?.id??0;
+    pendingDeleteTrackId=null;
+    renderedTracksSignature='';renderedLabelsSignature='';
+    $('deleteTrackDialog').close();
+    changed(true);
+    toast(`Deleted track "${t.name}". ⌘Z to undo.`);
+  }catch(e){fail(e);}
+};
+function findProjectReferenceSource(){
+  const refTrack=tracksList().find(t=>t.role==='reference');
+  return refTrack?project.sources.find(s=>s.id===refTrack.sourceId)||null:null;
+}
+function renderAddTrackDialog(){
+  const isVoice=addTrackDraft.type==='voice';
+  for(const radio of document.querySelectorAll('input[name="addTrackType"]'))radio.checked=radio.value===addTrackDraft.type;
+  $('addTrackVoiceOptions').hidden=!isVoice;
+  $('addTrackMusicOptions').hidden=isVoice;
+  const sel=$('addTrackExistingSource');
+  sel.innerHTML=`<option value="">${escape(L('Or choose from imported library…'))}</option>`+project.sources.map(s=>`<option value="${escape(s.id)}">${escape(s.name)} · ${fmt(s.duration)}</option>`).join('');
+  sel.value=(addTrackDraft.source&&project.sources.some(s=>s.id===addTrackDraft.source.id))?addTrackDraft.source.id:'';
+  $('addTrackFileInfo').textContent=addTrackDraft.source
+    ?`${addTrackDraft.source.name} · ${fmt(addTrackDraft.source.duration)}`
+    :(isVoice?L('No voice recording chosen yet.'):L('Optional: choose a music file now, or leave empty to add clips later.'));
+  const existingRef=findProjectReferenceSource();
+  if(addTrackDraft.reference){
+    const sameAsProject=Boolean(existingRef&&addTrackDraft.reference.id===existingRef.id);
+    $('addTrackRefInfo').textContent=sameAsProject
+      ?`${addTrackDraft.reference.name} · ${fmt(addTrackDraft.reference.duration)} · ${L('using project reference')}`
+      :`${addTrackDraft.reference.name} · ${fmt(addTrackDraft.reference.duration)}`;
+    ui($('addTrackChooseRef'),'Change Zoom file');
+  }else{
+    $('addTrackRefInfo').textContent=L('No Zoom combined reference selected.');
+    ui($('addTrackChooseRef'),'Choose Zoom file');
+  }
+  const hasExistingSpeakers=tracksList().some(t=>t.role==='speaker'&&(C.isSyncLocked(project)||project.clips.some(c=>c.track===t.id)));
+  ui($('addTrackVoiceHint'),hasExistingSpeakers
+    ?'Other tracks and their edits will stay intact while this track syncs via Zoom.'
+    :'Add a Zoom combined file to sync with other tracks, or add directly as the first voice track.');
+  ui($('addTrackConfirm'),isVoice?'Sync & add voice track':'Add music track');
+}
+function openAddTrackDialog(){
+  if(busy||arrangementBlocked())return;
+  addTrackDraft={type:'voice',name:'',nameEdited:false,source:null,reference:findProjectReferenceSource()};
+  $('addTrackName').value='';
+  $('addTrackMusicStart').value=String(Number(Math.max(0,time).toFixed(2)));
+  $('addTrackMusicFadeIn').value='0';
+  $('addTrackMusicFadeOut').value='0';
+  ui($('addTrackStatus'),'');
+  renderAddTrackDialog();
+  I.apply(document);
+  $('addTrackDialog').showModal();
+}
+$('addTrack').onclick=openAddTrackDialog;
+$('addTrackCancel').onclick=()=>$('addTrackDialog').close();
+$('addTrackName').oninput=e=>{addTrackDraft.name=e.target.value;addTrackDraft.nameEdited=Boolean(e.target.value.trim());};
+function setAddTrackType(nextType){
+  addTrackDraft.type=nextType==='music'?'music':'voice';
+  ui($('addTrackStatus'),'');
+  renderAddTrackDialog();
+}
+for(const radio of document.querySelectorAll('input[name="addTrackType"]')){
+  radio.onchange=e=>setAddTrackType(e.target.value);
+}
+$('addTrackDialog').onchange=e=>{
+  if(e.target?.name==='addTrackType')setAddTrackType(e.target.value);
+};
+$('addTrackChooseFile').onclick=async()=>{
+  try{
+    const r=await native('importAudio');
+    const sources=Array.isArray(r)?r:r.sources||[];
+    if(sources.length){
+      addTrackDraft.source=sources[0];
+      if(!addTrackDraft.nameEdited){
+        const base=sources[0].name.replace(/\.[^.]+$/,'')||sources[0].name;
+        addTrackDraft.name=base;
+        $('addTrackName').value=base;
+      }
+      renderAddTrackDialog();
+    }
+  }catch(e){fail(e);}
+};
+$('addTrackExistingSource').onchange=e=>{
+  const sid=e.target.value;
+  const src=sid?project.sources.find(s=>s.id===sid)||null:null;
+  addTrackDraft.source=src;
+  if(src&&!addTrackDraft.nameEdited){
+    const base=src.name.replace(/\.[^.]+$/,'')||src.name;
+    addTrackDraft.name=base;
+    $('addTrackName').value=base;
+  }
+  renderAddTrackDialog();
+};
+$('addTrackChooseRef').onclick=async()=>{
+  try{
+    const r=await native('importAudio');
+    const sources=Array.isArray(r)?r:r.sources||[];
+    if(sources.length){
+      addTrackDraft.reference=sources[0];
+      renderAddTrackDialog();
+    }
+  }catch(e){fail(e);}
+};
+$('addTrackMusicPresets').onclick=e=>{
+  const btn=e.target.closest?.('[data-music-place]');
+  if(!btn)return;
+  const mode=btn.dataset.musicPlace;
+  const target=mode==='start'?0:mode==='end'?C.duration(project):time;
+  $('addTrackMusicStart').value=String(Number(Math.max(0,target).toFixed(2)));
+};
+$('addTrackConfirm').onclick=async()=>{
+  if(busy||arrangementBlocked())return;
+  const rawName=($('addTrackName').value||'').trim();
+  if(addTrackDraft.type==='music'){
+    const start=Number($('addTrackMusicStart').value);
+    const fadeIn=Number($('addTrackMusicFadeIn').value)||0;
+    const fadeOut=Number($('addTrackMusicFadeOut').value)||0;
+    if(!Number.isFinite(start)||start<0){toast('Music placement time must be nonnegative.');return;}
+    if(!Number.isFinite(fadeIn)||fadeIn<0||!Number.isFinite(fadeOut)||fadeOut<0){toast('Transition fade durations must be nonnegative.');return;}
+    try{
+      await ensureProjectDirForSources();
+      const added=C.addMusicTrack(project,{name:rawName,source:addTrackDraft.source,start,fadeIn,fadeOut});
+      const addedTrack=C.projectTracks(added.project).find(t=>t.id===added.trackId);
+      checkpoint('add_track','Added music track '+(addedTrack?.name||'Music'),{trackId:added.trackId,role:'music',name:addedTrack?.name,start});
+      project=added.project;
+      activeTrack=added.trackId;
+      if(addTrackDraft.source)activeSource=addTrackDraft.source.id;
+      renderedTracksSignature='';renderedLabelsSignature='';
+      $('addTrackDialog').close();
+      setDirty();time=Math.min(time,C.duration(project));clearSelection();selectedClip=added.clipId;render();scheduleAutoSave(true);
+      toast(added.clipId
+        ?`Added music track "${addedTrack.name}" at ${fmt(start,true)}. Drag freely to reposition.`
+        :`Added unlocked music track "${addedTrack.name}".`);
+    }catch(e){fail(e);}
+    return;
+  }
+  const newSrc=addTrackDraft.source;
+  if(!newSrc){toast('Choose a voice audio file first.');return;}
+  const trackName=rawName||newSrc.name.replace(/\.[^.]+$/,'')||newSrc.name;
+  const existingRefTrack=tracksList().find(t=>t.role==='reference');
+  const existingSpeakers=tracksList().filter(t=>t.role==='speaker');
+  const refSrc=addTrackDraft.reference;
+  const hasExistingSpeakerAudio=C.isSyncLocked(project)?existingSpeakers.length>0:project.clips.some(c=>existingSpeakers.some(t=>t.id===c.track));
+  if((hasExistingSpeakerAudio||C.isSyncLocked(project))&&!refSrc){
+    toast('Choose a Zoom combined audio file to sync this voice track.');
+    return;
+  }
+  $('addTrackConfirm').disabled=true;
+  ui($('addTrackStatus'),'Syncing voice track via Zoom…');
+  try{
+    await ensureProjectDirForSources();
+    let syncRes=null;
+    let rawOffset=0,confidence=undefined,driftPpm=undefined,existingAlignments=null;
+    if(refSrc){
+      const canFastSingleSync=Boolean(
+        C.isSyncLocked(project)&&
+        existingRefTrack&&
+        existingRefTrack.sourceId===refSrc.id&&
+        (project.sync?.method==='zoom'||existingSpeakers.length===0)
+      );
+      let syncTracks;
+      if(canFastSingleSync){
+        syncTracks=[{id:newSrc.id,name:trackName,path:newSrc.path}];
+      }else if(C.isSyncLocked(project)){
+        const spkInputs=existingSpeakers.map(t=>({t,s:project.sources.find(x=>x.id===t.sourceId)})).filter(x=>x.s);
+        syncTracks=[...spkInputs.map(x=>({id:x.s.id,name:x.t.name,path:x.s.path})),{id:newSrc.id,name:trackName,path:newSrc.path}];
+      }else{
+        const voiceClips=project.clips.filter(c=>existingSpeakers.some(t=>t.id===c.track));
+        const uniqueSrcIds=[...new Set(voiceClips.map(c=>c.sourceId).filter(Boolean))];
+        const existingInputs=uniqueSrcIds.map(sid=>project.sources.find(s=>s.id===sid)).filter(Boolean).map(s=>({id:s.id,name:s.name.replace(/\.[^.]+$/,'')||s.name,path:s.path}));
+        syncTracks=[...existingInputs,{id:newSrc.id,name:trackName,path:newSrc.path}];
+      }
+      // Deduplicate by id in case user picked an already-used source
+      const seenIds=new Set();
+      syncTracks=syncTracks.filter(item=>{if(seenIds.has(item.id))return false;seenIds.add(item.id);return true;});
+      syncRes=await native('syncAudio',{
+        method:'zoom',
+        reference:{id:refSrc.id,name:refSrc.name,path:refSrc.path},
+        tracks:syncTracks
+      });
+      const alignments=syncRes?.alignments||[];
+      const newAlign=alignments.find(a=>a.sourceId===newSrc.id)||alignments.at(-1);
+      if(!newAlign)throw Error(L('Zoom sync did not return an alignment for this voice track.'));
+      rawOffset=Number.isFinite(newAlign.rawOffset)?newAlign.rawOffset:(Number(newAlign.syncOffset||0)-Number(syncRes?.referenceOffset||0));
+      confidence=newAlign.confidence;
+      driftPpm=newAlign.driftPpm;
+      existingAlignments=alignments.map(a=>({
+        ...a,
+        rawOffset:Number.isFinite(a.rawOffset)?a.rawOffset:(Number(a.syncOffset||0)-Number(syncRes?.referenceOffset||0))
+      }));
+    }
+    const added=C.addSyncedVoiceTrack(project,{
+      source:newSrc,
+      name:trackName,
+      rawOffset,
+      confidence,
+      driftPpm,
+      referenceSource:refSrc||null,
+      existingSpeakerAlignments:existingAlignments
+    });
+    const addedTrack=C.projectTracks(added.project).find(t=>t.id===added.trackId);
+    lastSyncDetails=syncRes;
+    checkpoint('add_track','Added voice track '+(addedTrack?.name||trackName),{
+      trackId:added.trackId,role:'speaker',name:addedTrack?.name||trackName,syncOffset:addedTrack?.syncOffset
+    });
+    project=added.project;
+    activeTrack=added.trackId;
+    activeSource=newSrc.id;
+    renderedTracksSignature='';renderedLabelsSignature='';
+    $('addTrackDialog').close();
+    changed(true);
+    toast(refSrc
+      ?`Added voice track "${addedTrack.name}" synced via Zoom. Other tracks' edits kept intact.`
+      :`Added voice track "${addedTrack.name}".`);
+  }catch(e){
+    ui($('addTrackStatus'),'');
+    fail(e,true);
+  }finally{
+    $('addTrackConfirm').disabled=false;
+  }
 };
 // Audio preprocessing & Magic Edit workflows
 function openPreprocessDialog(){

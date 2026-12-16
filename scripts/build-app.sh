@@ -6,7 +6,7 @@ BUILD="$ROOT/.build"
 DIST="$ROOT/dist"
 APP="$DIST/Two Of Coins Studio.app"
 ARCH="${PODCAST_ARCH:-$(uname -m)}"
-VERSION="${PODCAST_VERSION:-3.4.0}"
+VERSION="${PODCAST_VERSION:-3.4.1}"
 SDK="$(xcrun --show-sdk-path)"
 WHISPER_BIN="${PODCAST_WHISPER_BIN:-$BUILD/whisper/bin/whisper-cli}"
 
@@ -35,7 +35,7 @@ xcrun swiftc -O -whole-module-optimization \
 xcrun swiftc -O -sdk "$SDK" -target "$ARCH-apple-macosx14.0" \
     -module-cache-path "$BUILD/swift-module-cache" \
     "$ROOT/scripts/create-icon.swift" -o "$BUILD/create-icon"
-"$BUILD/create-icon" "$BUILD/AppIcon.iconset"
+"$BUILD/create-icon" "$BUILD/AppIcon.iconset" "$ROOT/packaging/AppIconSource.jpg"
 iconutil -c icns "$BUILD/AppIcon.iconset" -o "$BUILD/AppIcon.icns"
 
 # Only replace our generated app, after compilation has succeeded.

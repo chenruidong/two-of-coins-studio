@@ -353,3 +353,23 @@ html[lang="zh-CN"] .brand{width:190px}html[lang="zh-CN"] .brand small{letter-spa
   .library-hint{margin:6px 0 12px}
   .library-foot{padding-top:10px}
 }
+
+/* v3.4.1: Add Track (Voice via Zoom / Music placement) and Delete Track with confirmation */
+.timeline-top{flex-wrap:wrap;row-gap:6px}
+.add-track-btn{font-size:10px;padding:6px 9px;background:#2b3d44;border:1px solid #486b78;color:#c9eef7;white-space:nowrap;font-weight:550}
+.add-track-btn:hover:enabled{background:#37515b;color:#fff}
+.track-ms-btn.delete-track{display:inline-flex;align-items:center;justify-content:center;padding:2px 5px;color:#c99891;border-color:#4e3e3e;background:#262d30;flex-shrink:0}
+.track-ms-btn.delete-track:hover:enabled{background:#6d3935;border-color:#9e534d;color:#ffd8d4}
+.track-label-row.collapsed-row .track-ms-btn.delete-track{padding:1px 4px}
+button.danger{background:#8c3831;border:1px solid #bd564d;color:#fff0ed;font-weight:600;padding:10px 16px}
+button.danger:hover:enabled{background:#a6443b;color:#fff}
+#addTrackDialog{width:540px;max-width:92vw;max-height:88vh;overflow:auto}
+#deleteTrackDialog{width:440px;max-width:90vw}
+.add-track-types{display:flex;flex-direction:column;gap:6px;margin:10px 0}
+.add-track-types .format-option{margin:0;padding:11px 12px;cursor:pointer}
+.add-track-field{display:flex;flex-direction:column;gap:5px;margin-bottom:10px;font-size:11px;color:#b8d0d7}
+.add-track-field input[type="text"]{background:#121a1e;border:1px solid #3c525d;color:#e3eff3;border-radius:5px;padding:7px 9px;font-size:12px;width:100%;user-select:text}
+.add-track-select{width:100%;padding:7px 8px;font-size:11px;margin-bottom:6px}
+.add-track-hint{margin:6px 0 0;line-height:1.5}
+.add-track-fades{margin-top:10px}
+.add-track-status{min-height:14px;margin-top:4px;color:#9fd4e0}

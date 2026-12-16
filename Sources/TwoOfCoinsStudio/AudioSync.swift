@@ -16,8 +16,8 @@ enum AudioSync {
         guard let method = payload["method"] as? String else {
             throw StudioError.message("Missing sync method.")
         }
-        guard let rawTracks = payload["tracks"] as? [[String: Any]], rawTracks.count >= 2 else {
-            throw StudioError.message("Multi-speaker sync requires at least two speaker tracks.")
+        guard let rawTracks = payload["tracks"] as? [[String: Any]], !rawTracks.isEmpty else {
+            throw StudioError.message("Multi-speaker sync requires at least one speaker track.")
         }
         let tracks = try rawTracks.map { item -> TrackInput in
             guard let id = item["id"] as? String, !id.isEmpty,
@@ -28,6 +28,9 @@ enum AudioSync {
             return TrackInput(id: id, name: name, path: path)
         }
         if method == "clap" {
+            guard tracks.count >= 2 else {
+                throw StudioError.message("Multi-speaker sync requires at least two speaker tracks.")
+            }
             let searchWindow = (payload["searchWindowSeconds"] as? NSNumber)?.doubleValue ?? 600.0
             let manualTimes = payload["manualClapTimes"] as? [String: Double] ?? [:]
             return try alignByClap(tracks: tracks, searchWindowSeconds: searchWindow, manualClapTimes: manualTimes, progress: progress)

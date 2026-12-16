@@ -181,6 +181,31 @@ enum AudioSyncTests {
             throw StudioError.message("3-speaker Zoom offset mismatch: \(z3_0), \(z3_1), \(z3_2)\n\(debug)")
         }
 
-        print("PASS: 2-speaker & 3-speaker clap sync (<5ms) and Zoom AAC reference correlation (<15ms, including negative pre-roll offset).")
+        // 5. Test single-track Zoom sync via AudioSync.handle (used when adding/replacing one voice track)
+        let singleZoom = try AudioSync.handle(payload: [
+            "method": "zoom",
+            "reference": ["id": "zoom", "name": "Zoom", "path": zoomM4AURL.path],
+            "tracks": [["id": "sp1", "name": "S1", "path": sp1URL.path]]
+        ])
+        let sAl = singleZoom["alignments"] as! [[String: Any]]
+        let s1Raw = sAl[0]["rawOffset"] as! Double
+        let z3_1Raw = zAl3[1]["rawOffset"] as! Double
+        guard sAl.count == 1, abs(s1Raw - z3_1Raw) < 0.015 else {
+            throw StudioError.message("Single-track Zoom handle rawOffset mismatch: \(s1Raw) vs \(z3_1Raw)")
+        }
+        var clapRejectedSingle = false
+        do {
+            _ = try AudioSync.handle(payload: [
+                "method": "clap",
+                "tracks": [["id": "sp1", "name": "S1", "path": sp1URL.path]]
+            ])
+        } catch {
+            clapRejectedSingle = true
+        }
+        guard clapRejectedSingle else {
+            throw StudioError.message("Clap sync should still require at least two tracks.")
+        }
+
+        print("PASS: 2-speaker & 3-speaker clap sync (<5ms), single-track Zoom replacement sync (<15ms), and Zoom AAC reference correlation (<15ms, including negative pre-roll offset).")
     }
 }

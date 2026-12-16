@@ -201,12 +201,37 @@
     const track = projectTracks(p).find(t => t.id === trackId);
     return Boolean(track && track.role === 'music');
   }
+  function nextTrackId(tracks) {
+    const used = new Set((tracks || []).map(t => t.id));
+    const maxId = (tracks || []).reduce((max, t) => Math.max(max, t.id), -1);
+    if (maxId + 1 <= 31 && !used.has(maxId + 1)) return maxId + 1;
+    for (let id = 0; id <= 31; id++) {
+      if (!used.has(id)) return id;
+    }
+    throw Error('Project cannot exceed 32 tracks.');
+  }
+  function defaultMusicTrackName(tracks) {
+    const existing = new Set((tracks || []).map(t => t.name));
+    if (!existing.has('Music')) return 'Music';
+    for (let i = 2; i <= 64; i++) {
+      const candidate = `Music ${i}`;
+      if (!existing.has(candidate)) return candidate;
+    }
+    return 'Music';
+  }
+  function nextSpeakerColor(tracks) {
+    const used = new Set((tracks || []).filter(t => t.role === 'speaker').map(t => t.color).filter(Boolean));
+    for (const c of DEFAULT_COLORS) {
+      if (!used.has(c)) return c;
+    }
+    const count = (tracks || []).filter(t => t.role === 'speaker').length;
+    return DEFAULT_COLORS[count % DEFAULT_COLORS.length];
+  }
   function ensureMusicTrack(project) {
     const next = ensureProjectTracks(project);
     const existing = next.tracks.find(t => t.role === 'music');
     if (existing) return { project: next, trackId: existing.id };
-    const nextId = next.tracks.reduce((max, t) => Math.max(max, t.id), -1) + 1;
-    if (nextId > 31) throw Error('Project cannot exceed 32 tracks.');
+    const nextId = nextTrackId(next.tracks);
     next.tracks.push({
       id: nextId,
       name: 'Music',
@@ -218,6 +243,430 @@
       includeInExport: true
     });
     return { project: validate(next), trackId: nextId };
+  }
+  function buildSyncedTrackClips(source, syncOffset, sync, trackId) {
+    if (!source || !Number.isFinite(source.duration) || source.duration <= EPS) return [];
+    if (!Number.isFinite(syncOffset)) throw Error('Invalid track sync offset.');
+    const mStart = Math.max(0, syncOffset);
+    const mEnd = syncOffset + source.duration;
+    if (mEnd <= mStart + 0.002) return [];
+    const collapsed = Array.isArray(sync?.collapsedRanges)
+      ? [...sync.collapsedRanges].sort((a, b) => a.start - b.start)
+      : [];
+    const inserted = Array.isArray(sync?.insertedGaps)
+      ? [...sync.insertedGaps].sort((a, b) => a.at - b.at)
+      : [];
+    const afterCollapse = [];
+    let cursor = mStart;
+    for (const r of collapsed) {
+      if (r.end <= cursor + EPS) continue;
+      if (r.start >= mEnd - EPS) break;
+      if (r.start > cursor + EPS) afterCollapse.push([cursor, Math.min(mEnd, r.start)]);
+      cursor = Math.max(cursor, Math.min(mEnd, r.end));
+    }
+    if (cursor < mEnd - EPS) afterCollapse.push([cursor, mEnd]);
+    const finalPieces = [];
+    for (const [a, b] of afterCollapse) {
+      let cur = a;
+      for (const g of inserted) {
+        if (g.at <= cur + 0.001) continue;
+        if (g.at >= b - 0.001) break;
+        finalPieces.push([cur, g.at]);
+        cur = g.at;
+      }
+      finalPieces.push([cur, b]);
+    }
+    const clips = [];
+    for (const [a, b] of finalPieces) {
+      const dur = b - a;
+      if (dur <= 0.002) continue;
+      const sourceStart = Math.max(0, a - syncOffset);
+      const clampedDur = Math.min(dur, source.duration - sourceStart);
+      if (clampedDur <= 0.002) continue;
+      clips.push({
+        id: uid(),
+        sourceId: source.id,
+        sourceStart,
+        duration: clampedDur,
+        start: Math.max(0, masterToTimeline(sync, a)),
+        track: trackId
+      });
+    }
+    return clips;
+  }
+  function deleteTrack(project, trackId) {
+    if (project?.review) throw Error('Finish review before deleting a track.');
+    const next = ensureProjectTracks(project);
+    const idx = next.tracks.findIndex(t => t.id === trackId);
+    if (idx < 0) throw Error('Track not found.');
+    next.tracks.splice(idx, 1);
+    next.clips = next.clips.filter(c => c.track !== trackId);
+    if (!next.tracks.length) {
+      delete next.tracks;
+      delete next.sync;
+      next.mode = 'single';
+      next.clips = [];
+    }
+    return validate(next);
+  }
+  function addMusicTrack(project, {
+    name = '',
+    source = null,
+    sourceId = null,
+    start = 0,
+    fadeIn = 0,
+    fadeOut = 0,
+    gain = 1
+  } = {}) {
+    if (project?.review) throw Error('Finish review before adding a track.');
+    if (!Number.isFinite(start) || start < 0) throw Error('Music placement time must be nonnegative.');
+    if (!Number.isFinite(fadeIn) || fadeIn < 0 || !Number.isFinite(fadeOut) || fadeOut < 0) {
+      throw Error('Transition fade durations must be nonnegative.');
+    }
+    if (!Number.isFinite(gain) || gain < 0 || gain > 4) {
+      throw Error('Track volume must be between 0% and 400%.');
+    }
+    const next = ensureProjectTracks(project);
+    if (source && !next.sources.some(s => s.id === source.id)) {
+      next.sources.push(JSON.parse(JSON.stringify(source)));
+    }
+    const resolvedSourceId = source ? source.id : sourceId;
+    const resolvedSource = resolvedSourceId ? next.sources.find(s => s.id === resolvedSourceId) : null;
+    if (resolvedSourceId && !resolvedSource) throw Error('Music audio source not found.');
+    const trackId = nextTrackId(next.tracks);
+    const trimmedName = String(name || '').trim();
+    const trackName = trimmedName || (resolvedSource ? (resolvedSource.name.replace(/\.[^.]+$/, '') || defaultMusicTrackName(next.tracks)) : defaultMusicTrackName(next.tracks));
+    next.tracks.push({
+      id: trackId,
+      name: trackName,
+      role: 'music',
+      color: '#9b98bc',
+      muted: false,
+      solo: false,
+      gain: 1,
+      includeInExport: true
+    });
+    let clipId = null;
+    if (resolvedSource) {
+      const rawClip = {
+        id: uid(),
+        sourceId: resolvedSource.id,
+        sourceStart: 0,
+        duration: resolvedSource.duration,
+        start,
+        track: trackId,
+        ...(fadeIn > EPS ? { fadeIn } : {}),
+        ...(fadeOut > EPS ? { fadeOut } : {}),
+        ...(Math.abs(gain - 1) > EPS ? { gain } : {})
+      };
+      const norm = normalizeClip(rawClip);
+      if ('fadeIn' in rawClip) rawClip.fadeIn = norm.fadeIn;
+      if ('fadeOut' in rawClip) rawClip.fadeOut = norm.fadeOut;
+      if ('gain' in rawClip) rawClip.gain = norm.gain;
+      next.clips = placeOnFreeTrack(next.clips, rawClip, start, trackId);
+      clipId = rawClip.id;
+    }
+    return { project: validate(next), trackId, clipId };
+  }
+  function medianNumber(values) {
+    const finite = values.filter(Number.isFinite).sort((a, b) => a - b);
+    if (!finite.length) return 0;
+    const mid = finite.length >> 1;
+    return finite.length % 2 === 1 ? finite[mid] : (finite[mid - 1] + finite[mid]) / 2;
+  }
+  function insertSpeakerTrackRecord(tracks, record) {
+    let insertAtIdx = tracks.length;
+    for (let i = tracks.length - 1; i >= 0; i--) {
+      if (tracks[i].role === 'speaker') {
+        insertAtIdx = i + 1;
+        break;
+      }
+    }
+    if (insertAtIdx === tracks.length) {
+      const firstNonSpeaker = tracks.findIndex(t => t.role !== 'speaker');
+      if (firstNonSpeaker >= 0) insertAtIdx = firstNonSpeaker;
+    }
+    tracks.splice(insertAtIdx, 0, record);
+  }
+  function addSyncedVoiceTrack(project, {
+    source,
+    name = '',
+    rawOffset = 0,
+    confidence = undefined,
+    driftPpm = undefined,
+    referenceSource = null,
+    existingSpeakerAlignments = null
+  } = {}) {
+    if (project?.review) throw Error('Finish review before adding a track.');
+    if (!source || typeof source.id !== 'string' || !Number.isFinite(source.duration) || source.duration <= 0) {
+      throw Error('Invalid source media.');
+    }
+    if (!Number.isFinite(rawOffset)) throw Error('Invalid track sync offset.');
+    const next = ensureProjectTracks(project);
+    if (!next.sources.some(s => s.id === source.id)) {
+      next.sources.push(JSON.parse(JSON.stringify(source)));
+    }
+    if (referenceSource && !next.sources.some(s => s.id === referenceSource.id)) {
+      next.sources.push(JSON.parse(JSON.stringify(referenceSource)));
+    }
+    const cleanName = String(name || '').trim() || source.name.replace(/\.[^.]+$/, '') || 'Voice';
+
+    // Path 1: Already sync-locked multi-speaker project — keep all existing tracks and edits intact!
+    if (isSyncLocked(next)) {
+      let refTrack = next.tracks.find(t => t.role === 'reference');
+      const existingSpeakers = next.tracks.filter(t => t.role === 'speaker');
+      const usingExistingZoomRef = Boolean(
+        refTrack &&
+        (!referenceSource || referenceSource.id === refTrack.sourceId) &&
+        (next.sync?.method === 'zoom' || !existingSpeakers.length)
+      );
+      let refSyncOffset;
+      if (usingExistingZoomRef) {
+        refSyncOffset = refTrack.syncOffset;
+      } else {
+        const refSrc = referenceSource || (refTrack ? next.sources.find(s => s.id === refTrack.sourceId) : null);
+        if (!refSrc) throw Error('Zoom reference audio is required to sync a voice track.');
+        const alignMap = new Map((existingSpeakerAlignments || []).map(a => [a.sourceId, a]));
+        const implied = [];
+        for (const sp of existingSpeakers) {
+          const a = alignMap.get(sp.sourceId);
+          if (a && Number.isFinite(a.rawOffset) && Number.isFinite(sp.syncOffset)) {
+            implied.push(sp.syncOffset - a.rawOffset);
+          }
+        }
+        refSyncOffset = implied.length ? medianNumber(implied) : Math.max(0, -rawOffset);
+        if (refTrack) {
+          refTrack.sourceId = refSrc.id;
+          refTrack.syncOffset = refSyncOffset;
+          refTrack.syncMethod = 'zoom';
+          next.clips = next.clips.filter(c => c.track !== refTrack.id);
+          const refClips = buildSyncedTrackClips(refSrc, refSyncOffset, next.sync, refTrack.id);
+          next.clips.push(...refClips);
+        } else {
+          const refId = nextTrackId(next.tracks);
+          refTrack = {
+            id: refId,
+            name: 'Zoom Reference',
+            role: 'reference',
+            color: '#889499',
+            muted: true,
+            solo: false,
+            gain: 1,
+            includeInExport: false,
+            sourceId: refSrc.id,
+            syncOffset: refSyncOffset,
+            syncMethod: 'zoom'
+          };
+          next.tracks.push(refTrack);
+          const refClips = buildSyncedTrackClips(refSrc, refSyncOffset, next.sync, refId);
+          next.clips.push(...refClips);
+        }
+        next.sync = { ...next.sync, locked: true, method: 'zoom', referenceSourceId: refSrc.id };
+      }
+      const newTrackId = nextTrackId(next.tracks);
+      const newSyncOffset = refSyncOffset + rawOffset;
+      const newClips = buildSyncedTrackClips(source, newSyncOffset, next.sync, newTrackId);
+      if (!newClips.length) {
+        throw Error('The new voice recording does not overlap the current timeline after sync.');
+      }
+      const newTrack = {
+        id: newTrackId,
+        name: cleanName,
+        role: 'speaker',
+        color: nextSpeakerColor(next.tracks),
+        muted: false,
+        solo: false,
+        gain: 1,
+        includeInExport: true,
+        sourceId: source.id,
+        syncOffset: newSyncOffset,
+        syncMethod: 'zoom',
+        ...(Number.isFinite(confidence) ? { syncConfidence: confidence } : {}),
+        ...(Number.isFinite(driftPpm) ? { driftPpm } : {})
+      };
+      insertSpeakerTrackRecord(next.tracks, newTrack);
+      next.clips.push(...newClips);
+      return { project: validate(next), trackId: newTrackId };
+    }
+
+    // Path 2: Single-track project (not yet sync-locked)
+    const existingVoiceTracks = next.tracks.filter(t => t.role === 'speaker');
+    const existingVoiceClips = next.clips
+      .filter(c => existingVoiceTracks.some(t => t.id === c.track))
+      .sort((a, b) => a.start - b.start);
+
+    // If there are no existing voice clips at all and no Zoom reference is provided, add as simple voice track.
+    if (!existingVoiceClips.length && !referenceSource) {
+      const targetTrack = existingVoiceTracks[0];
+      if (targetTrack) {
+        targetTrack.name = cleanName;
+        targetTrack.sourceId = source.id;
+        next.clips.push({ id: uid(), sourceId: source.id, sourceStart: 0, duration: source.duration, start: 0, track: targetTrack.id });
+        return { project: validate(next), trackId: targetTrack.id };
+      }
+      const trackId = nextTrackId(next.tracks);
+      insertSpeakerTrackRecord(next.tracks, {
+        id: trackId,
+        name: cleanName,
+        role: 'speaker',
+        color: nextSpeakerColor(next.tracks),
+        muted: false,
+        solo: false,
+        gain: 1,
+        includeInExport: true,
+        sourceId: source.id
+      });
+      next.clips.push({ id: uid(), sourceId: source.id, sourceStart: 0, duration: source.duration, start: 0, track: trackId });
+      return { project: validate(next), trackId };
+    }
+
+    if (!referenceSource) {
+      throw Error('Zoom reference audio is required to sync a voice track.');
+    }
+
+    if (!existingVoiceClips.length) {
+      // Remove empty placeholder speaker track(s) and enter sync-locked multi-speaker mode with the new voice + Zoom ref.
+      const keepMusic = next.tracks.filter(t => t.role === 'music');
+      const minOff = Math.min(0, rawOffset);
+      const refSyncOffset = -minOff;
+      const newSyncOffset = Math.max(0, rawOffset - minOff);
+      next.tracks = [...keepMusic];
+      const spkId = nextTrackId(next.tracks);
+      insertSpeakerTrackRecord(next.tracks, {
+        id: spkId,
+        name: cleanName,
+        role: 'speaker',
+        color: nextSpeakerColor(next.tracks),
+        muted: false,
+        solo: false,
+        gain: 1,
+        includeInExport: true,
+        sourceId: source.id,
+        syncOffset: newSyncOffset,
+        syncMethod: 'zoom',
+        ...(Number.isFinite(confidence) ? { syncConfidence: confidence } : {}),
+        ...(Number.isFinite(driftPpm) ? { driftPpm } : {})
+      });
+      const refId = nextTrackId(next.tracks);
+      next.tracks.push({
+        id: refId,
+        name: 'Zoom Reference',
+        role: 'reference',
+        color: '#889499',
+        muted: true,
+        solo: false,
+        gain: 1,
+        includeInExport: false,
+        sourceId: referenceSource.id,
+        syncOffset: refSyncOffset,
+        syncMethod: 'zoom'
+      });
+      next.mode = 'multispeaker';
+      next.sync = { locked: true, method: 'zoom', referenceSourceId: referenceSource.id };
+      next.clips.push(
+        ...buildSyncedTrackClips(source, newSyncOffset, next.sync, spkId),
+        ...buildSyncedTrackClips(referenceSource, refSyncOffset, next.sync, refId)
+      );
+      return { project: validate(next), trackId: spkId };
+    }
+
+    // Upgrade single voice track with existing clips to sync-locked multi-speaker while preserving its exact clips!
+    const primaryTrack = existingVoiceTracks.find(t => existingVoiceClips.some(c => c.track === t.id));
+    const primaryClips = existingVoiceClips.filter(c => c.track === primaryTrack.id);
+    const uniqueSources = [...new Set(primaryClips.map(c => c.sourceId))];
+    if (existingVoiceClips.length !== primaryClips.length || primaryClips.some(c => c.kind === 'silence') || uniqueSources.length !== 1) {
+      throw Error('Existing voice track has rearranged or multiple-source clips that cannot be sync-locked automatically. Use Multi-speaker sync to create a fresh synced session.');
+    }
+    const s0Id = uniqueSources[0];
+    const alignMap = new Map((existingSpeakerAlignments || []).map(a => [a.sourceId, a]));
+    const s0Align = alignMap.get(s0Id);
+    if (!s0Align || !Number.isFinite(s0Align.rawOffset)) {
+      throw Error('Could not compute Zoom alignment for the existing voice track.');
+    }
+    const s0Offset = primaryClips[0].start - primaryClips[0].sourceStart;
+    const collapsed = [];
+    const inserted = [];
+    for (let i = 1; i < primaryClips.length; i++) {
+      const prev = primaryClips[i - 1], curr = primaryClips[i];
+      const prevM = prev.sourceStart + prev.duration + s0Offset;
+      const currM = curr.sourceStart + s0Offset;
+      const prevTl = prev.start + prev.duration;
+      const currTl = curr.start;
+      if (currM < prevM - 0.002 || currTl < prevTl - 0.002) {
+        throw Error('Existing voice track has rearranged or multiple-source clips that cannot be sync-locked automatically. Use Multi-speaker sync to create a fresh synced session.');
+      }
+      const deltaM = currM - prevM;
+      const deltaTl = currTl - prevTl;
+      if (deltaM > deltaTl + 0.002) {
+        collapsed.push({ start: prevM, end: prevM + (deltaM - deltaTl) });
+      } else if (deltaTl > deltaM + 0.002) {
+        inserted.push({ at: currM, duration: deltaTl - deltaM });
+      }
+    }
+    const mergedCollapsed = mergeRanges(collapsed);
+    const mergedInserted = [];
+    for (const g of inserted.sort((a, b) => a.at - b.at)) {
+      const last = mergedInserted.at(-1);
+      if (last && Math.abs(last.at - g.at) <= 0.001) last.duration += g.duration;
+      else mergedInserted.push({ ...g });
+    }
+    const syncObj = {
+      locked: true,
+      method: 'zoom',
+      referenceSourceId: referenceSource.id,
+      ...(mergedCollapsed.length ? { collapsedRanges: mergedCollapsed } : {}),
+      ...(mergedInserted.length ? { insertedGaps: mergedInserted } : {})
+    };
+    const s0Src = next.sources.find(s => s.id === s0Id);
+    primaryTrack.sourceId = s0Id;
+    primaryTrack.syncOffset = s0Offset;
+    primaryTrack.syncMethod = 'zoom';
+    if (!primaryTrack.name || primaryTrack.name === 'Voice') {
+      primaryTrack.name = s0Src?.name?.replace(/\.[^.]+$/, '') || 'Voice 1';
+    }
+    if (Number.isFinite(s0Align.confidence)) primaryTrack.syncConfidence = s0Align.confidence;
+    if (Number.isFinite(s0Align.driftPpm)) primaryTrack.driftPpm = s0Align.driftPpm;
+
+    const refSyncOffset = s0Offset - s0Align.rawOffset;
+    const newSyncOffset = refSyncOffset + rawOffset;
+    const newTrackId = nextTrackId(next.tracks);
+    const newClips = buildSyncedTrackClips(source, newSyncOffset, syncObj, newTrackId);
+    if (!newClips.length) {
+      throw Error('The new voice recording does not overlap the current timeline after sync.');
+    }
+    insertSpeakerTrackRecord(next.tracks, {
+      id: newTrackId,
+      name: cleanName,
+      role: 'speaker',
+      color: nextSpeakerColor(next.tracks),
+      muted: false,
+      solo: false,
+      gain: 1,
+      includeInExport: true,
+      sourceId: source.id,
+      syncOffset: newSyncOffset,
+      syncMethod: 'zoom',
+      ...(Number.isFinite(confidence) ? { syncConfidence: confidence } : {}),
+      ...(Number.isFinite(driftPpm) ? { driftPpm } : {})
+    });
+    const refId = nextTrackId(next.tracks);
+    next.tracks.push({
+      id: refId,
+      name: 'Zoom Reference',
+      role: 'reference',
+      color: '#889499',
+      muted: true,
+      solo: false,
+      gain: 1,
+      includeInExport: false,
+      sourceId: referenceSource.id,
+      syncOffset: refSyncOffset,
+      syncMethod: 'zoom'
+    });
+    next.mode = 'multispeaker';
+    next.sync = syncObj;
+    next.clips.push(...newClips, ...buildSyncedTrackClips(referenceSource, refSyncOffset, syncObj, refId));
+    return { project: validate(next), trackId: newTrackId };
   }
   function setTrackGain(project, trackId, gain) {
     if (!Number.isFinite(gain) || gain < 0 || gain > 4) throw Error('Track volume must be between 0% and 400%.');
@@ -1257,6 +1706,6 @@
     }
     return p;
   }
-  const api={uid,DEFAULT_COLORS,DEFAULT_VOLUME_RAMP,magicFillerLabels,collapsedBefore,insertedBefore,masterToTimeline,syncedOpeningRanges,timelineToMasterPoint,regionMultiplierAt,trackGainAt,projectTracks,ensureProjectTracks,remapVolumeRegionsForRemovals,remapVolumeRegionsForGap,isFreeTrack,ensureMusicTrack,setTrackGain,upsertTrackVolumeRegion,removeTrackVolumeRegion,isMultiSpeaker,isSyncLocked,isSyncedTrack,validTrackIds,assertSyncEditAllowed,trimSyncedPreRoll,collapseSyncedRanges,splitSpeakersAndOpenGap,findFillerOnlySilences,findCollapsibleEditGaps,createMultiSpeakerProject,renderableClips,renderableTracks,deleteProjectRanges,normalizeClip,clipGain,trimClip,placeOnFreeTrack,insertionPoint,moveClip,pasteClip,insertSilence,duration,mergeRanges,deleteRanges,split,projectWords,wordIndex,wordsIn,sentences,labels,findMatches,isMatchLocked,filterUnlockedMatches,setWordsLocked,mergeMatchProposals,exportSubtitles,searchable,validate};
+  const api={uid,DEFAULT_COLORS,DEFAULT_VOLUME_RAMP,magicFillerLabels,collapsedBefore,insertedBefore,masterToTimeline,syncedOpeningRanges,timelineToMasterPoint,regionMultiplierAt,trackGainAt,projectTracks,ensureProjectTracks,remapVolumeRegionsForRemovals,remapVolumeRegionsForGap,isFreeTrack,nextTrackId,ensureMusicTrack,buildSyncedTrackClips,deleteTrack,addMusicTrack,addSyncedVoiceTrack,setTrackGain,upsertTrackVolumeRegion,removeTrackVolumeRegion,isMultiSpeaker,isSyncLocked,isSyncedTrack,validTrackIds,assertSyncEditAllowed,trimSyncedPreRoll,collapseSyncedRanges,splitSpeakersAndOpenGap,findFillerOnlySilences,findCollapsibleEditGaps,createMultiSpeakerProject,renderableClips,renderableTracks,deleteProjectRanges,normalizeClip,clipGain,trimClip,placeOnFreeTrack,insertionPoint,moveClip,pasteClip,insertSilence,duration,mergeRanges,deleteRanges,split,projectWords,wordIndex,wordsIn,sentences,labels,findMatches,isMatchLocked,filterUnlockedMatches,setWordsLocked,mergeMatchProposals,exportSubtitles,searchable,validate};
   if(typeof module!=='undefined')module.exports=api;else root.StudioCore=api;
 })(typeof window!=='undefined'?window:this);

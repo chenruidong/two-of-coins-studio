@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${PODCAST_VERSION:-3.4.0}"
+VERSION="${PODCAST_VERSION:-3.4.1}"
 ARCH="${PODCAST_ARCH:-$(uname -m)}"
 APP="$ROOT/dist/Two Of Coins Studio.app"
 DMG="$ROOT/dist/Two-Of-Coins-Studio-$VERSION-$ARCH.dmg"
