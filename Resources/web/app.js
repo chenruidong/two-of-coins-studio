@@ -467,8 +467,11 @@ function renderControls(){
   const selectedClipObj=project.clips.find(c=>c.id===selectedClip);
   const selectedClipSynced=selectedClipObj?C.isSyncedTrack(project,selectedClipObj.track):activeSynced;
   const singleTrack=C.isSingleTrackProject(project);
+  const canInPlace=C.canRemoveSilenceInPlace(project);
   $('collapseDeadAir').hidden=!syncLocked;
   $('collapseDeadAir').disabled=busy||reviewing||!syncLocked;
+  if($('silenceInPlacePanel'))$('silenceInPlacePanel').hidden=!(syncLocked||canInPlace);
+  if($('removeSilenceInPlaceBtn'))$('removeSilenceInPlaceBtn').disabled=busy||reviewing||!canInPlace;
   $('silenceRemovalPanel').hidden=!singleTrack;
   $('removeSilenceBtn').disabled=busy||reviewing||!singleTrack;
   $('reviewSelection').disabled=busy||!hasSelection;
@@ -1599,6 +1602,24 @@ function removeSingleTrackSilence(){
   }catch(e){fail(e);}
 }
 if($('removeSilenceBtn'))$('removeSilenceBtn').onclick=removeSingleTrackSilence;
+function removeSilenceInPlace(){
+  if(busy||arrangementBlocked()||!C.canRemoveSilenceInPlace(project))return;
+  const thresholdDb=Number($('silenceInPlaceThresholdDb')?.value);
+  const keepGap=Number($('silenceInPlaceKeepGap')?.value);
+  try{
+    const res=C.removeSilencesInPlace(project,{thresholdDb,keepGap});
+    if(!res.count){
+      toast(`No silences longer than ${keepGap.toFixed(2)}s found below ${thresholdDb} dB.`);
+      return;
+    }
+    const trackSuffix=res.trackCount===1?'':'s';
+    checkpoint('remove_silence_in_place',`Removed ${res.count} silence${res.count===1?'':'s'} in place across ${res.trackCount} track${trackSuffix} (${res.removedSeconds.toFixed(1)}s)`,{count:res.count,trackCount:res.trackCount,seconds:res.removedSeconds,thresholdDb,keepGap});
+    project=res.project;
+    changed(true);
+    toast(`Removed ${res.count} silence${res.count===1?'':'s'} in place across ${res.trackCount} track${trackSuffix} (${res.removedSeconds.toFixed(1)}s). ⌘Z to undo.`);
+  }catch(e){fail(e);}
+}
+if($('removeSilenceInPlaceBtn'))$('removeSilenceInPlaceBtn').onclick=removeSilenceInPlace;
 function setTranscriptHidden(hidden){
   transcriptHidden=Boolean(hidden);
   document.querySelector?.('.workspace')?.classList?.toggle?.('transcript-hidden',transcriptHidden);

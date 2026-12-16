@@ -1540,20 +1540,35 @@
     if (isSyncLocked(project)) return false;
     return new Set(project.clips.map(c => c.track)).size === 1;
   }
-  function findSingleTrackSilences(project, { thresholdDb = -40, keepGap = 0.35 } = {}) {
+  function inPlaceSilenceTrackIds(project) {
+    if (!project || !Array.isArray(project.clips) || !project.clips.length) return [];
+    const clipTrackSet = new Set(project.clips.map(c => c.track));
+    return projectTracks(project)
+      .filter(t => t.role === 'speaker' && clipTrackSet.has(t.id))
+      .map(t => t.id);
+  }
+  function canRemoveSilenceInPlace(project) {
+    if (!project || !Array.isArray(project.clips) || !project.clips.length) return false;
+    if (isSingleTrackProject(project)) return false;
+    return inPlaceSilenceTrackIds(project).length > 0;
+  }
+  function validateSilenceOptions({ thresholdDb = -40, keepGap = 0.35 } = {}) {
     if (!Number.isFinite(thresholdDb) || thresholdDb < -80 || thresholdDb > -5) {
       throw Error('Silence threshold must be between -80 dB and -5 dB.');
     }
     if (!Number.isFinite(keepGap) || keepGap < 0 || keepGap > 10) {
       throw Error('Remaining silence gap must be between 0 and 10 seconds.');
     }
-    if (!isSingleTrackProject(project)) return [];
-    const trackId = project.clips[0].track;
+    return { thresholdDb, keepGap };
+  }
+  function findTrackSilences(project, trackId, { thresholdDb = -40, keepGap = 0.35, clipToExisting = false } = {}) {
+    validateSilenceOptions({ thresholdDb, keepGap });
     const trackMeta = projectTracks(project).find(t => t.id === trackId);
     const sources = new Map((project.sources || []).map(s => [s.id, s]));
     const useProcessed = Boolean(project.audioProcessing?.enabled);
     const linearThreshold = Math.pow(10, thresholdDb / 20);
-    const trackClips = project.clips.filter(c => c.track === trackId).sort((a, b) => a.start - b.start);
+    const trackClips = (project.clips || []).filter(c => c.track === trackId).sort((a, b) => a.start - b.start);
+    if (!trackClips.length) return [];
     const totalDuration = trackClips.reduce((m, c) => Math.max(m, c.start + c.duration), 0);
     const active = [];
     for (const c of trackClips) {
@@ -1610,7 +1625,27 @@
     if (totalDuration - lastEnd >= keepGap + minCutDelta) {
       cuts.push({ start: lastEnd + keepGap, end: totalDuration, track: trackId });
     }
-    return cuts;
+    if (!clipToExisting) return cuts;
+    const clipIntervals = mergeRanges(trackClips.map(c => ({ start: c.start, end: c.start + c.duration })));
+    const clippedCuts = [];
+    for (const cut of cuts) {
+      for (const ci of clipIntervals) {
+        if (ci.end <= cut.start + EPS) continue;
+        if (ci.start >= cut.end - EPS) break;
+        const a = Math.max(cut.start, ci.start);
+        const b = Math.min(cut.end, ci.end);
+        if (b - a >= minCutDelta) {
+          clippedCuts.push({ start: a, end: b, track: trackId });
+        }
+      }
+    }
+    return clippedCuts;
+  }
+  function findSingleTrackSilences(project, { thresholdDb = -40, keepGap = 0.35 } = {}) {
+    validateSilenceOptions({ thresholdDb, keepGap });
+    if (!isSingleTrackProject(project)) return [];
+    const trackId = project.clips[0].track;
+    return findTrackSilences(project, trackId, { thresholdDb, keepGap, clipToExisting: false });
   }
   function removeSingleTrackSilences(project, { thresholdDb = -40, keepGap = 0.35 } = {}) {
     if (project?.review) throw Error('Finish review before removing silence.');
@@ -1628,6 +1663,28 @@
         : t);
     }
     return { project: validate(next), count: cuts.length, removedSeconds, cuts };
+  }
+  function findInPlaceSilences(project, { thresholdDb = -40, keepGap = 0.35 } = {}) {
+    validateSilenceOptions({ thresholdDb, keepGap });
+    const trackIds = inPlaceSilenceTrackIds(project);
+    if (!trackIds.length) return [];
+    const cuts = [];
+    for (const trackId of trackIds) {
+      cuts.push(...findTrackSilences(project, trackId, { thresholdDb, keepGap, clipToExisting: true }));
+    }
+    return cuts;
+  }
+  function removeSilencesInPlace(project, { thresholdDb = -40, keepGap = 0.35 } = {}) {
+    if (project?.review) throw Error('Finish review before removing silence.');
+    const cuts = findInPlaceSilences(project, { thresholdDb, keepGap });
+    if (!cuts.length) {
+      return { project: copyArrangement(project), count: 0, trackCount: 0, removedSeconds: 0, cuts: [] };
+    }
+    const removedSeconds = cuts.reduce((sum, r) => sum + (r.end - r.start), 0);
+    const affectedTracks = new Set(cuts.map(r => r.track));
+    const next = copyArrangement(project);
+    next.clips = deleteRanges(next.clips, cuts, false);
+    return { project: validate(next), count: cuts.length, trackCount: affectedTracks.size, removedSeconds, cuts };
   }
   function pasteClip(clips,copiedClip,time,track=copiedClip?.track??0,options={}) {
     if(options.lockedTracks?.has(track))throw Error('Sync lock is active. Clips cannot be pasted onto synced tracks.');
@@ -2066,6 +2123,6 @@
     }
     return p;
   }
-  const api={uid,DEFAULT_COLORS,DEFAULT_VOLUME_RAMP,magicFillerLabels,collapsedBefore,insertedBefore,masterToTimeline,syncedOpeningRanges,timelineToMasterPoint,regionMultiplierAt,trackGainAt,projectTracks,ensureProjectTracks,remapVolumeRegionsForRemovals,remapVolumeRegionsForGap,isFreeTrack,nextTrackId,ensureMusicTrack,buildSyncedTrackClips,deleteTrack,isSourceInUse,deleteSource,addMusicTrack,addSyncedVoiceTrack,setTrackGain,upsertTrackVolumeRegion,removeTrackVolumeRegion,isMultiSpeaker,isSyncLocked,isSyncedTrack,validTrackIds,assertSyncEditAllowed,trimSyncedPreRoll,collapseSyncedRanges,splitSpeakersAndOpenGap,findFillerOnlySilences,findCollapsibleEditGaps,createMultiSpeakerProject,renderableClips,renderableTracks,deleteProjectRanges,normalizeClip,clipGain,normalizedClipGain,trimClip,placeOnFreeTrack,insertionPoint,moveClip,collectSegmentBoundaries,snapTimeToBoundaries,snapSegmentStart,setClipMuted,setClipStarred,slideClip,isSingleTrackProject,findSingleTrackSilences,removeSingleTrackSilences,pasteClip,insertSilence,duration,mergeRanges,deleteRanges,split,prepareTranscript,projectTranscriptClip,projectWords,wordIndex,wordsIn,sentences,labels,searchIndex,findIndexedMatches,findMatches,isMatchLocked,filterUnlockedMatches,setWordsLocked,mergeMatchProposals,exportSubtitles,searchable,validate};
+  const api={uid,DEFAULT_COLORS,DEFAULT_VOLUME_RAMP,magicFillerLabels,collapsedBefore,insertedBefore,masterToTimeline,syncedOpeningRanges,timelineToMasterPoint,regionMultiplierAt,trackGainAt,projectTracks,ensureProjectTracks,remapVolumeRegionsForRemovals,remapVolumeRegionsForGap,isFreeTrack,nextTrackId,ensureMusicTrack,buildSyncedTrackClips,deleteTrack,isSourceInUse,deleteSource,addMusicTrack,addSyncedVoiceTrack,setTrackGain,upsertTrackVolumeRegion,removeTrackVolumeRegion,isMultiSpeaker,isSyncLocked,isSyncedTrack,validTrackIds,assertSyncEditAllowed,trimSyncedPreRoll,collapseSyncedRanges,splitSpeakersAndOpenGap,findFillerOnlySilences,findCollapsibleEditGaps,createMultiSpeakerProject,renderableClips,renderableTracks,deleteProjectRanges,normalizeClip,clipGain,normalizedClipGain,trimClip,placeOnFreeTrack,insertionPoint,moveClip,collectSegmentBoundaries,snapTimeToBoundaries,snapSegmentStart,setClipMuted,setClipStarred,slideClip,isSingleTrackProject,inPlaceSilenceTrackIds,canRemoveSilenceInPlace,findSingleTrackSilences,removeSingleTrackSilences,findInPlaceSilences,removeSilencesInPlace,pasteClip,insertSilence,duration,mergeRanges,deleteRanges,split,prepareTranscript,projectTranscriptClip,projectWords,wordIndex,wordsIn,sentences,labels,searchIndex,findIndexedMatches,findMatches,isMatchLocked,filterUnlockedMatches,setWordsLocked,mergeMatchProposals,exportSubtitles,searchable,validate};
   if(typeof module!=='undefined')module.exports=api;else root.StudioCore=api;
 })(typeof window!=='undefined'?window:this);

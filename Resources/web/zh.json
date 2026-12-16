@@ -897,5 +897,9 @@
   "Click to save {level} to zoom button": "点击将 {level} 保存到左侧缩放按钮",
   "Zoom button set to {level}.": "缩放按钮已设为 {level}。",
   "Right-click segment": "右键点击片段",
-  "Mute, copy, paste, or star segment": "静音、复制、粘贴或标星片段"
+  "Mute, copy, paste, or star segment": "静音、复制、粘贴或标星片段",
+  "Silence removal (in place)": "原地静音消除",
+  "Remove silence in place": "原地移除静音",
+  "Detect quiet silences on each speaker track and cut them in place without shifting clips": "检测每条说话人轨道上的静音段并原地切除，不移动片段时间位置",
+  "Removed {count} silence{suffix} in place across {tracks} track{trackSuffix} ({sec}s). ⌘Z to undo.": "已在 {tracks} 条轨道原地移除 {count} 段静音（共 {sec} 秒）。按 ⌘Z 撤销。"
 }

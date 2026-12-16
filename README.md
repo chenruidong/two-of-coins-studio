@@ -36,7 +36,7 @@ Open the app, click **Model** in the right sidebar, and download a speech model.
 
 ### 2. Clean up audio (optional)
 - Use **Edit → Audio Preprocessing…** to reduce background noise and balance speaking volume across tracks, and toggle **Processed** anytime to compare with the original audio.
-- For single-track postprocessing, use **Detect & remove silence** in the left sidebar with editable threshold (dB) and remaining gap (s).
+- For single-track postprocessing, use **Remove silence** in the left sidebar with editable threshold (dB) and remaining gap (s). In multi-track view, use **Remove silence in place** (below **Collapse dead air**) to run the same silence detection across all individual speaker tracks and cut silences in place without moving clips in time.
 
 ### 3. Edit by text
 - Click **Transcribe audio** to generate a word-linked transcript.
