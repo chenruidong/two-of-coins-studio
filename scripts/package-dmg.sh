@@ -4,6 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION="${PODCAST_VERSION:-3.4.2}"
 ARCH="${PODCAST_ARCH:-$(uname -m)}"
+SIGN_IDENTITY="${PODCAST_SIGN_IDENTITY:--}"
+NOTARY_PROFILE="${PODCAST_NOTARY_PROFILE:-}"
 APP="$ROOT/dist/Two Of Coins Studio.app"
 DMG="$ROOT/dist/Two-Of-Coins-Studio-$VERSION-$ARCH.dmg"
 
@@ -29,16 +31,47 @@ codesign --verify --deep --strict "$APP"
 mkdir -p "$ROOT/.build" "$ROOT/dist"
 STAGING="$(mktemp -d "$ROOT/.build/dmg-stage.XXXXXX")"
 trap 'rm -rf "$STAGING"' EXIT
+
+if [[ -n "$NOTARY_PROFILE" ]]; then
+    if [[ "$SIGN_IDENTITY" == "-" ]]; then
+        echo "Notarization requires PODCAST_SIGN_IDENTITY set to a Developer ID Application identity." >&2
+        exit 1
+    fi
+    APP_ZIP="$STAGING/Two-Of-Coins-Studio-$VERSION-$ARCH-app.zip"
+    printf 'Notarizing %s…\n' "$APP"
+    ditto -c -k --keepParent "$APP" "$APP_ZIP"
+    xcrun notarytool submit "$APP_ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
+    xcrun stapler staple "$APP"
+    xcrun stapler validate "$APP"
+    spctl --assess --type execute -vv "$APP"
+    rm -f "$APP_ZIP"
+fi
+
 ditto "$APP" "$STAGING/Two Of Coins Studio.app"
 ln -s /Applications "$STAGING/Applications"
-cat > "$STAGING/Install Two Of Coins Studio.txt" <<'EOF'
+if [[ -n "$NOTARY_PROFILE" ]]; then
+    cat > "$STAGING/Install Two Of Coins Studio.txt" <<'EOF'
 TWO OF COINS STUDIO / 两块钱编辑室
 
 Drag Two Of Coins Studio to the Applications folder, then open it from Applications.
 Requires macOS 14 or later and a Mac matching this disk image's architecture.
 
 将 Two Of Coins Studio 拖入 Applications 文件夹，然后打开应用。
-点击右上角的 中文 / English 按钮即可切换界面语言。
+可在顶部菜单栏「窗口 (Window)」中切换中文 / English 界面语言。
+已下载的转录模型会在应用更新后保留。
+
+Transcription runs locally. The first transcription requires downloading a
+multilingual Whisper model from the app. The model is not included in the DMG.
+EOF
+else
+    cat > "$STAGING/Install Two Of Coins Studio.txt" <<'EOF'
+TWO OF COINS STUDIO / 两块钱编辑室
+
+Drag Two Of Coins Studio to the Applications folder, then open it from Applications.
+Requires macOS 14 or later and a Mac matching this disk image's architecture.
+
+将 Two Of Coins Studio 拖入 Applications 文件夹，然后打开应用。
+可在顶部菜单栏「窗口 (Window)」中切换中文 / English 界面语言。
 已下载的转录模型会在应用更新后保留。
 
 This local build has an ad-hoc signature and is not Apple-notarized. If macOS
@@ -49,9 +82,20 @@ need to be changed.
 Transcription runs locally. The first transcription requires downloading a
 multilingual Whisper model from the app. The model is not included in the DMG.
 EOF
+fi
 
 hdiutil create -volname "Two Of Coins Studio" -srcfolder "$STAGING" -ov -format UDZO \
     -imagekey zlib-level=9 "$DMG"
+if [[ "$SIGN_IDENTITY" != "-" ]]; then
+    codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG"
+fi
+if [[ -n "$NOTARY_PROFILE" ]]; then
+    printf 'Notarizing %s…\n' "$DMG"
+    xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
+    xcrun stapler staple "$DMG"
+    xcrun stapler validate "$DMG"
+    spctl --assess --type open --context context:primary-signature -vv "$DMG"
+fi
 hdiutil verify "$DMG"
 (cd "$ROOT/dist" && shasum -a 256 "$(basename "$DMG")" > "$(basename "$DMG").sha256")
 printf '\nPackaged %s\n' "$DMG"

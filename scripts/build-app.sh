@@ -50,9 +50,16 @@ cp "$WHISPER_BIN" "$APP/Contents/Resources/bin/whisper-cli"
 cp "$ROOT/docs/WHISPER-LICENSE.txt" "$APP/Contents/Resources/licenses/WHISPER-LICENSE.txt"
 cp "$ROOT/docs/WHISPER-MODEL-LICENSE.txt" "$APP/Contents/Resources/licenses/WHISPER-MODEL-LICENSE.txt"
 
-# Local ad-hoc signing is deliberate. This does not claim Developer ID notarization.
-codesign --force --sign - "$APP/Contents/Resources/bin/whisper-cli"
-codesign --force --sign - "$APP"
+SIGN_IDENTITY="${PODCAST_SIGN_IDENTITY:--}"
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+    # Local ad-hoc signing for development builds.
+    codesign --force --sign - "$APP/Contents/Resources/bin/whisper-cli"
+    codesign --force --sign - "$APP"
+else
+    # Developer ID signing with hardened runtime and secure timestamp for notarization.
+    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP/Contents/Resources/bin/whisper-cli"
+    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP"
+fi
 codesign --verify --deep --strict --verbose=2 "$APP"
 plutil -lint "$APP/Contents/Info.plist"
 printf '\nBuilt %s\n' "$APP"
