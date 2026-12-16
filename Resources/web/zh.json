@@ -913,5 +913,12 @@
   "Restore segment in playback & export (R)": "恢复此片段的播放和导出（R）",
   "Exclude from playback & export": "从播放和导出中排除此片段",
   "Segment muted (excluded from playback & export).": "片段已静音（播放和导出均不包含）。",
-  "Unmute selected muted segment": "取消静音选中的静音片段"
+  "Unmute selected muted segment": "取消静音选中的静音片段",
+  "Drag segment edge handles to adjust cut boundaries.": "拖动片段左右边缘手柄可调整剪切边界。",
+  "Drag left boundary": "拖动左边界",
+  "Drag right boundary": "拖动右边界",
+  "Drag left cut boundary": "拖动左侧剪切边界",
+  "Drag right cut boundary": "拖动右侧剪切边界",
+  "Drag edge bars": "拖动边缘竖条",
+  "Move cut boundary or trim/extend segment": "移动剪切边界或裁剪/恢复片段长度"
 }

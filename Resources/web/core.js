@@ -1600,6 +1600,207 @@
     validate({ ...project, clips: result });
     return result;
   }
+  const ADJACENT_EDGE_EPS = 0.001;
+  const MIN_RESIZE_DURATION = 0.01;
+  function minEdgeDuration(clip) {
+    return Math.max(MIN_CLIP_DURATION, Math.min(clip.duration, MIN_RESIZE_DURATION));
+  }
+  function clampClipEnvelope(clip) {
+    const out = { ...clip };
+    const norm = normalizeClip(out);
+    for (const key of ['fadeIn', 'fadeOut', 'gain']) {
+      if (key in out) out[key] = norm[key];
+    }
+    return out;
+  }
+  function clipLeftExtendLimit(project, clip) {
+    let minT = 0;
+    if (clip.kind !== 'silence') {
+      minT = Math.max(minT, clip.start - clip.sourceStart);
+    }
+    if (isSyncedTrack(project, clip.track) && clip.manualPosition !== true) {
+      const trackMeta = projectTracks(project).find(t => t.id === clip.track);
+      const syncOffset = trackMeta?.syncOffset ?? 0;
+      const masterStart = clip.sourceStart + syncOffset;
+      const collapsed = Array.isArray(project.sync?.collapsedRanges) ? project.sync.collapsedRanges : [];
+      const inserted = Array.isArray(project.sync?.insertedGaps) ? project.sync.insertedGaps : [];
+      for (const r of collapsed) {
+        if (r.end <= masterStart + 0.001) {
+          minT = Math.max(minT, clip.start - (masterStart - r.end));
+        }
+      }
+      for (const g of inserted) {
+        if (g.at <= masterStart + 0.001) {
+          minT = Math.max(minT, clip.start - (masterStart - g.at));
+        }
+      }
+    }
+    return Math.min(minT, clip.start);
+  }
+  function clipRightExtendLimit(project, clip) {
+    let maxT = Infinity;
+    if (clip.kind !== 'silence') {
+      const src = (project?.sources || []).find(s => s.id === clip.sourceId);
+      const srcDur = Number.isFinite(src?.duration) ? src.duration : (clip.sourceStart + clip.duration);
+      maxT = Math.min(maxT, clip.start + Math.max(0, srcDur - clip.sourceStart));
+    }
+    if (isSyncedTrack(project, clip.track) && clip.manualPosition !== true) {
+      const trackMeta = projectTracks(project).find(t => t.id === clip.track);
+      const syncOffset = trackMeta?.syncOffset ?? 0;
+      const masterEnd = clip.sourceStart + syncOffset + clip.duration;
+      const collapsed = Array.isArray(project.sync?.collapsedRanges) ? project.sync.collapsedRanges : [];
+      const inserted = Array.isArray(project.sync?.insertedGaps) ? project.sync.insertedGaps : [];
+      for (const r of collapsed) {
+        if (r.start >= masterEnd - 0.001) {
+          maxT = Math.min(maxT, clip.start + clip.duration + (r.start - masterEnd));
+        }
+      }
+      for (const g of inserted) {
+        if (g.at >= masterEnd - 0.001) {
+          maxT = Math.min(maxT, clip.start + clip.duration + (g.at - masterEnd));
+        }
+      }
+    }
+    return Math.max(maxT, clip.start + clip.duration);
+  }
+  function clipEdgeContext(project, clipId, edge) {
+    const side = edge === 'left' || edge === 'start' ? 'left' : (edge === 'right' || edge === 'end' ? 'right' : null);
+    if (!side) return null;
+    const clips = project?.clips || [];
+    const clip = clips.find(c => c.id === clipId);
+    if (!clip) return null;
+    const clipEnd = clip.start + clip.duration;
+    const sameTrack = clips.filter(c => c.track === clip.track && c.id !== clip.id);
+    if (side === 'right') {
+      let next = null;
+      for (const other of sameTrack) {
+        if (other.start >= clipEnd - ADJACENT_EDGE_EPS) {
+          if (!next || other.start < next.start) next = other;
+        }
+      }
+      const adjacent = Boolean(next && Math.abs(next.start - clipEnd) <= ADJACENT_EDGE_EPS);
+      const minByClip = clip.start + minEdgeDuration(clip);
+      const maxByClip = clipRightExtendLimit(project, clip);
+      if (adjacent) {
+        const nextEnd = next.start + next.duration;
+        const maxByNext = nextEnd - minEdgeDuration(next);
+        const minByNext = clipLeftExtendLimit(project, next);
+        const nextCanExtendLeft = (clipEnd - minByNext) > EPS;
+        const rollMax = Math.max(clipEnd, Math.min(maxByClip, maxByNext));
+        const rollMin = nextCanExtendLeft ? Math.min(clipEnd, Math.max(minByClip, minByNext)) : minByClip;
+        return {
+          side, clip, neighbor: next, adjacent: true, boundary: clipEnd,
+          minT: rollMin, maxT: rollMax, neighborCanRollOnInward: nextCanExtendLeft
+        };
+      }
+      const maxT = Math.max(clipEnd, Math.min(maxByClip, next ? next.start : Infinity));
+      return {
+        side, clip, neighbor: next, adjacent: false, boundary: clipEnd,
+        minT: minByClip, maxT, neighborCanRollOnInward: false
+      };
+    }
+    let prev = null;
+    for (const other of sameTrack) {
+      const otherEnd = other.start + other.duration;
+      if (otherEnd <= clip.start + ADJACENT_EDGE_EPS) {
+        if (!prev || otherEnd > prev.start + prev.duration) prev = other;
+      }
+    }
+    const adjacent = Boolean(prev && Math.abs((prev.start + prev.duration) - clip.start) <= ADJACENT_EDGE_EPS);
+    const maxByClip = clipEnd - minEdgeDuration(clip);
+    const minByClip = clipLeftExtendLimit(project, clip);
+    if (adjacent) {
+      const minByPrev = prev.start + minEdgeDuration(prev);
+      const maxByPrev = clipRightExtendLimit(project, prev);
+      const prevCanExtendRight = (maxByPrev - clip.start) > EPS;
+      const rollMin = Math.min(clip.start, Math.max(minByPrev, minByClip));
+      const rollMax = prevCanExtendRight ? Math.max(clip.start, Math.min(maxByPrev, maxByClip)) : maxByClip;
+      return {
+        side, clip, neighbor: prev, adjacent: true, boundary: clip.start,
+        minT: rollMin, maxT: rollMax, neighborCanRollOnInward: prevCanExtendRight
+      };
+    }
+    const minT = Math.min(clip.start, Math.max(minByClip, prev ? prev.start + prev.duration : 0));
+    return {
+      side, clip, neighbor: prev, adjacent: false, boundary: clip.start,
+      minT, maxT: maxByClip, neighborCanRollOnInward: false
+    };
+  }
+  function snapSegmentEdge(project, clipId, edge, desiredTime, thresholdSec) {
+    const desired = Math.max(0, Number.isFinite(desiredTime) ? desiredTime : 0);
+    const ctx = clipEdgeContext(project, clipId, edge);
+    if (!ctx || !Number.isFinite(desiredTime) || !(thresholdSec > 0)) {
+      return { time: desired, snapped: false, boundary: null };
+    }
+    const excludeIds = new Set([ctx.clip.id]);
+    if (ctx.adjacent && ctx.neighbor) excludeIds.add(ctx.neighbor.id);
+    const hiddenTracks = new Set(projectTracks(project).filter(t => t.role === 'reference').map(t => t.id));
+    const raw = [];
+    for (const c of project?.clips || []) {
+      if (!c || excludeIds.has(c.id) || hiddenTracks.has(c.track)) continue;
+      if (Number.isFinite(c.start)) raw.push(c.start);
+      if (Number.isFinite(c.start) && Number.isFinite(c.duration)) raw.push(c.start + c.duration);
+    }
+    raw.sort((a, b) => a - b);
+    const boundaries = [];
+    for (const t of raw) {
+      if (t < ctx.minT - EPS || t > ctx.maxT + EPS) continue;
+      if (!boundaries.length || Math.abs(t - boundaries[boundaries.length - 1]) > EPS) {
+        boundaries.push(Math.max(ctx.minT, Math.min(ctx.maxT, t)));
+      }
+    }
+    return snapTimeToBoundaries(desired, boundaries, thresholdSec);
+  }
+  function resizeClipEdge(project, clipId, edge, targetTime) {
+    if (project?.review) throw Error('Finish review to edit segments.');
+    const clips = project?.clips || [];
+    const ctx = clipEdgeContext(project, clipId, edge);
+    if (!ctx || !Number.isFinite(targetTime)) return clips.map(c => ({ ...c }));
+    const T = Math.max(ctx.minT, Math.min(ctx.maxT, targetTime));
+    if (Math.abs(T - ctx.boundary) < EPS) return clips.map(c => ({ ...c }));
+    const updates = new Map();
+    const { clip, neighbor, side, adjacent, boundary, neighborCanRollOnInward } = ctx;
+    if (side === 'right') {
+      const roll = adjacent && (T > boundary || neighborCanRollOnInward);
+      updates.set(clip.id, clampClipEnvelope({
+        ...clip,
+        duration: Math.max(MIN_CLIP_DURATION, T - clip.start)
+      }));
+      if (roll && neighbor) {
+        const nextEnd = neighbor.start + neighbor.duration;
+        const nextSourceStart = neighbor.kind === 'silence'
+          ? 0
+          : Math.max(0, neighbor.sourceStart + (T - neighbor.start));
+        updates.set(neighbor.id, clampClipEnvelope({
+          ...neighbor,
+          start: T,
+          sourceStart: nextSourceStart,
+          duration: Math.max(MIN_CLIP_DURATION, nextEnd - T)
+        }));
+      }
+    } else {
+      const roll = adjacent && (T < boundary || neighborCanRollOnInward);
+      const clipEnd = clip.start + clip.duration;
+      const clipSourceStart = clip.kind === 'silence'
+        ? 0
+        : Math.max(0, clip.sourceStart + (T - clip.start));
+      updates.set(clip.id, clampClipEnvelope({
+        ...clip,
+        start: T,
+        sourceStart: clipSourceStart,
+        duration: Math.max(MIN_CLIP_DURATION, clipEnd - T)
+      }));
+      if (roll && neighbor) {
+        updates.set(neighbor.id, clampClipEnvelope({
+          ...neighbor,
+          duration: Math.max(MIN_CLIP_DURATION, T - neighbor.start)
+        }));
+      }
+    }
+    const result = clips.map(c => updates.has(c.id) ? updates.get(c.id) : { ...c });
+    validate({ ...project, clips: result });
+    return result;
+  }
   function isSingleTrackProject(project) {
     if (!project || !Array.isArray(project.clips) || !project.clips.length) return false;
     if (isSyncLocked(project)) return false;
@@ -2190,6 +2391,6 @@
     }
     return p;
   }
-  const api={uid,MIN_CLIP_DURATION,DEFAULT_COLORS,DEFAULT_VOLUME_RAMP,magicFillerLabels,collapsedBefore,insertedBefore,masterToTimeline,syncedOpeningRanges,timelineToMasterPoint,regionMultiplierAt,trackGainAt,projectTracks,ensureProjectTracks,remapVolumeRegionsForRemovals,remapVolumeRegionsForGap,isFreeTrack,nextTrackId,ensureMusicTrack,buildSyncedTrackClips,deleteTrack,isSourceInUse,deleteSource,addMusicTrack,addSyncedVoiceTrack,setTrackGain,upsertTrackVolumeRegion,removeTrackVolumeRegion,isMultiSpeaker,isSyncLocked,isSyncedTrack,validTrackIds,assertSyncEditAllowed,trimSyncedPreRoll,collapseSyncedRanges,splitSpeakersAndOpenGap,findFillerOnlySilences,findCollapsibleEditGaps,createMultiSpeakerProject,renderableClips,renderableTracks,muteProjectRanges,deleteProjectRanges,normalizeClip,clipGain,normalizedClipGain,trimClip,placeOnFreeTrack,insertionPoint,moveClip,collectSegmentBoundaries,snapTimeToBoundaries,snapSegmentStart,setClipMuted,setClipStarred,slideClip,isSingleTrackProject,inPlaceSilenceTrackIds,canRemoveSilenceInPlace,findSingleTrackSilences,removeSingleTrackSilences,findInPlaceSilences,removeSilencesInPlace,pasteClip,insertSilence,duration,mergeRanges,deleteRanges,split,prepareTranscript,projectTranscriptClip,projectWords,wordIndex,wordsIn,sentences,labels,searchIndex,findIndexedMatches,findMatches,isMatchLocked,filterUnlockedMatches,setWordsLocked,mergeMatchProposals,exportSubtitles,searchable,validate};
+  const api={uid,MIN_CLIP_DURATION,DEFAULT_COLORS,DEFAULT_VOLUME_RAMP,magicFillerLabels,collapsedBefore,insertedBefore,masterToTimeline,syncedOpeningRanges,timelineToMasterPoint,regionMultiplierAt,trackGainAt,projectTracks,ensureProjectTracks,remapVolumeRegionsForRemovals,remapVolumeRegionsForGap,isFreeTrack,nextTrackId,ensureMusicTrack,buildSyncedTrackClips,deleteTrack,isSourceInUse,deleteSource,addMusicTrack,addSyncedVoiceTrack,setTrackGain,upsertTrackVolumeRegion,removeTrackVolumeRegion,isMultiSpeaker,isSyncLocked,isSyncedTrack,validTrackIds,assertSyncEditAllowed,trimSyncedPreRoll,collapseSyncedRanges,splitSpeakersAndOpenGap,findFillerOnlySilences,findCollapsibleEditGaps,createMultiSpeakerProject,renderableClips,renderableTracks,muteProjectRanges,deleteProjectRanges,normalizeClip,clipGain,normalizedClipGain,trimClip,placeOnFreeTrack,insertionPoint,moveClip,collectSegmentBoundaries,snapTimeToBoundaries,snapSegmentStart,setClipMuted,setClipStarred,slideClip,clipEdgeContext,snapSegmentEdge,resizeClipEdge,isSingleTrackProject,inPlaceSilenceTrackIds,canRemoveSilenceInPlace,findSingleTrackSilences,removeSingleTrackSilences,findInPlaceSilences,removeSilencesInPlace,pasteClip,insertSilence,duration,mergeRanges,deleteRanges,split,prepareTranscript,projectTranscriptClip,projectWords,wordIndex,wordsIn,sentences,labels,searchIndex,findIndexedMatches,findMatches,isMatchLocked,filterUnlockedMatches,setWordsLocked,mergeMatchProposals,exportSubtitles,searchable,validate};
   if(typeof module!=='undefined')module.exports=api;else root.StudioCore=api;
 })(typeof window!=='undefined'?window:this);

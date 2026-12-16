@@ -1199,7 +1199,9 @@ function renderTimeline({layout=true,scrollOnly=false,viewport,scroll}={}){
         const moveBarLabel=escape(L('Drag to move segment in time'));
         moveBarHtml=`<button type="button" class="clip-move-bar" data-clip-move-bar="${escape(clip.id)}" style="left:${barLeft.toFixed(1)}px;width:${barW}px" aria-label="${moveBarLabel}" title="${moveBarLabel}"><span></span></button>`;
       }
-      const handles=!project.review&&selectedClip===clip.id&&source?`<div class="fade-region in" style="width:${effect.fadeIn*scale}px"></div><div class="fade-region out" style="width:${effect.fadeOut*scale}px"></div><button class="fade-handle in" data-fade="fadeIn" aria-label="Drag fade in" title="Fade in: ${effect.fadeIn.toFixed(2)} s" style="left:${Math.max(0,Math.min(clipWidth-14,effect.fadeIn*scale-7))}px">Ⅱ</button><button class="fade-handle out" data-fade="fadeOut" aria-label="Drag fade out" title="Fade out: ${effect.fadeOut.toFixed(2)} s" style="right:${Math.max(0,Math.min(clipWidth-14,effect.fadeOut*scale-7))}px">Ⅱ</button><div class="fade-label" style="left:${Math.max(5,scroll-clip.start*scale+5)}px">↗ ${effect.fadeIn.toFixed(1)}s · ↘ ${effect.fadeOut.toFixed(1)}s · ${Math.round(effect.gain*100)}%</div>`:'';
+      const fadeOverlay=!project.review&&selectedClip===clip.id&&source?`<div class="fade-region in" style="width:${effect.fadeIn*scale}px"></div><div class="fade-region out" style="width:${effect.fadeOut*scale}px"></div><div class="fade-label" style="left:${Math.max(5,scroll-clip.start*scale+5)}px">↗ ${effect.fadeIn.toFixed(1)}s · ↘ ${effect.fadeOut.toFixed(1)}s · ${Math.round(effect.gain*100)}%</div>`:'';
+      const edgeHandles=!project.review&&selectedClip===clip.id?`<button type="button" class="edge-handle left" data-edge="left" aria-label="${escape(L('Drag left boundary'))}" title="${escape(L('Drag left cut boundary'))}">Ⅱ</button><button type="button" class="edge-handle right" data-edge="right" aria-label="${escape(L('Drag right boundary'))}" title="${escape(L('Drag right cut boundary'))}">Ⅱ</button>`:'';
+      const handles=fadeOverlay+edgeHandles;
       const headerTitle=C.isSyncedTrack(project,clip.track)?name:C.isFreeTrack(project,clip.track)?L('Drag freely · '+name):L('Drag to insert · '+name);
       const badges=(clip.starred?'<span class="clip-badge star" title="'+escape(L('Starred'))+'">★</span>':'')+(clip.muted?'<span class="clip-badge muted" title="'+escape(L('Muted (excluded from playback & export)'))+'">🔇</span>':'');
       const header=`<div class="clip-header" title="${escape(headerTitle)}">${badges}${escape(name)} · ${fmt(clip.duration)}</div>`;
@@ -1303,8 +1305,10 @@ function updateSelection(){
     const lm=laneMetrics(rr.track);
     overlay.style.left=rr.start*scale+'px';overlay.style.width=Math.max(1,(rr.end-rr.start)*scale)+'px';overlay.style.top=lm.top+'px';overlay.style.height=lm.height+'px';
   }
-  const c=project.clips.find(c=>c.id===selectedClip);$('clipPosition').hidden=!c||!!project.review||C.isSyncedTrack(project,c.track);if(c)$('clipStart').value=c.start.toFixed(2);
-  const effectClip=drag?.preview?.find(x=>x.id===selectedClip)||c;$('clipEffects').hidden=!!project.review||!effectClip||effectClip.kind==='silence';
+  const c=project.clips.find(c=>c.id===selectedClip);
+  const effectClip=drag?.preview?.find(x=>x.id===selectedClip)||c;
+  $('clipPosition').hidden=!effectClip||!!project.review||C.isSyncedTrack(project,effectClip.track);if(effectClip)$('clipStart').value=effectClip.start.toFixed(2);
+  $('clipEffects').hidden=!!project.review||!effectClip||effectClip.kind==='silence';
   if(effectClip){
     const effect=C.normalizeClip(effectClip),pct=Math.round(effect.gain*100);
     const tMeta=trackOf(effectClip.track);
@@ -1314,7 +1318,7 @@ function updateSelection(){
     if(document.activeElement!==$('clipGain'))$('clipGain').value=String(pct);
     if($('clipGainDb'))$('clipGainDb').textContent=gainDbLabel(effect.gain);
   }
-  ui($('selectionInfo'),rr?`${fmt(rr.start,true)} – ${fmt(rr.end,true)} · ${(rr.end-rr.start).toFixed(2)}s${selected.size?' · '+selected.size+' word'+(selected.size===1?'':'s'):''}`:c?`Segment · ${fmt(c.duration,true)}`:'No selection');
+  ui($('selectionInfo'),rr?`${fmt(rr.start,true)} – ${fmt(rr.end,true)} · ${(rr.end-rr.start).toFixed(2)}s${selected.size?' · '+selected.size+' word'+(selected.size===1?'':'s'):''}`:effectClip?`Segment · ${fmt(effectClip.duration,true)}`:'No selection');
   for(const key of highlightedKeys)if(!selected.has(key))markWord(key,'selected',false);
   for(const key of selected)if(!highlightedKeys.has(key))markWord(key,'selected',true);
   highlightedKeys=new Set(selected);
@@ -2643,6 +2647,7 @@ $('clipGain').onchange=e=>{
 };
 $('clipGain').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();e.target.blur?.();}};
 $('applyEffects').onclick=()=>{if(busy||arrangementBlocked())return;const c=project.clips.find(c=>c.id===selectedClip);if(!c||c.kind==='silence')return;const fadeIn=Number($('fadeIn').value),fadeOut=Number($('fadeOut').value),gain=Number($('clipGain').value)/100;if(![fadeIn,fadeOut,gain].every(Number.isFinite)||fadeIn<0||fadeOut<0||gain<0||gain>4){toast('Use nonnegative fade durations and a volume from 0 to 400%.');return;}clipGainSnapshot=null;const edited=C.normalizeClip({...c,fadeIn,fadeOut,gain});commitClips(project.clips.map(x=>x.id===c.id?edited:x));};
+for(const key of ['fadeIn','fadeOut']){$(key).onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();$('applyEffects').onclick();}};}
 $('applyPosition').onclick=()=>{if(busy||arrangementBlocked())return;const c=project.clips.find(c=>c.id===selectedClip),v=Number($('clipStart').value);if(c&&Number.isFinite(v)&&v>=0){try{commitClips(C.moveClip(project.clips,c.id,v,activeTrack,syncEditOptions()));}catch(e){fail(e);}}};
 // Multi-speaker setup & synchronization workflow
 function renderMultiSpeakerDialog(){
@@ -3177,7 +3182,7 @@ function timelineTime(clientX){return Math.max(0,(clientX-$('timeline').getBound
 function trackAt(clientY){for(const lane of document.querySelectorAll('.lane')){const rect=lane.getBoundingClientRect();if(clientY>=rect.top&&clientY<=rect.bottom)return Number(lane.dataset.track);}return null;}
 function isOnPlayhead(e){
   if(e.target?.closest?.('#playhead'))return true;
-  if(e.target?.closest?.('[data-fade],[data-clip-move-bar],[data-lvol-edge],[data-vol-region],[data-word-time]'))return false;
+  if(e.target?.closest?.('[data-edge],[data-clip-move-bar],[data-lvol-edge],[data-vol-region],[data-word-time]'))return false;
   return false;
 }
 function renderInsertionMarker(){const marker=$('insertionMarker'),point=drag?.kind==='move'&&drag.moved&&drag.valid?drag.point:null;marker.hidden=!point;if(point){const lm=laneMetrics(point.track);marker.style.left=point.start*scale+'px';marker.style.top=lm.top+'px';marker.style.height=lm.height+'px';const label=marker.querySelector?.('span');if(label)label.textContent=point.free?fmt(point.start,true):L('Insert here');}}
@@ -3237,17 +3242,17 @@ $('timeline').onpointerdown=e=>{
    return;
  }
  const clickedTrack=Number(lane.dataset.track);
- if(localVol&&localVol.trackId===clickedTrack&&!e.target.closest('[data-fade]')&&!e.target.closest('.clip-header')){
+ if(localVol&&localVol.trackId===clickedTrack&&!e.target.closest('[data-edge]')&&!e.target.closest('.clip-header')){
    cancelPendingLaneClick();
    drag={kind:'lvol-range',start:x,x:e.clientX,y:e.clientY,pointer:e.pointerId};
    $('timeline').setPointerCapture(e.pointerId);return;
  }
  const isFollowup=Boolean(pendingLaneClick)||(e.detail>=2);
  cancelPendingLaneClick();
- const c=clipEl?project.clips.find(c=>c.id===clipEl.dataset.clip):clipAtTimelinePoint(clickedTrack,x),fade=e.target.closest('[data-fade]');
+ const c=clipEl?project.clips.find(c=>c.id===clipEl.dataset.clip):clipAtTimelinePoint(clickedTrack,x),edgeHandle=e.target.closest('[data-edge]');
  const canMove=!project.review&&c&&!C.isSyncedTrack(project,c.track)&&Boolean(e.target.closest('.clip-header'));
- if(!project.review&&c&&(fade||canMove)){
-   drag={kind:fade?'fade':'move',field:fade?.dataset.fade,id:c.id,track:clickedTrack,clipId:c.id,initial:{...c},pointerTime:x,x:e.clientX,y:e.clientY,moved:false,pointer:e.pointerId,valid:true,isDoubleClickFollowup:isFollowup,detail:e.detail||0};
+ if(!project.review&&c&&(edgeHandle||canMove)){
+   drag={kind:edgeHandle?'edge':'move',edge:edgeHandle?.dataset.edge,id:c.id,track:clickedTrack,clipId:c.id,initial:{...c},pointerTime:x,x:e.clientX,y:e.clientY,moved:false,pointer:e.pointerId,valid:true,isDoubleClickFollowup:isFollowup,detail:e.detail||0};
  }else{
    drag={kind:'select',start:x,track:clickedTrack,clipId:c?.id||null,x:e.clientX,y:e.clientY,pointer:e.pointerId,moved:false,isDoubleClickFollowup:isFollowup,detail:e.detail||0};
  }
@@ -3255,7 +3260,7 @@ $('timeline').onpointerdown=e=>{
 };
 function handleTimelineDblClick(e){
  if(busy)return;
- if(e.target?.closest?.('[data-fade],[data-clip-move-bar],[data-vol-region],[data-lvol-edge],input,select,textarea'))return;
+ if(e.target?.closest?.('[data-edge],[data-clip-move-bar],[data-vol-region],[data-lvol-edge],input,select,textarea'))return;
  cancelPendingLaneClick();
  const button=e.target?.closest?.('[data-word-key]'),w=wordByKey.get(button?.dataset?.wordKey);
  const targetTime=Number.isFinite(e.clientX)?timelineTime(e.clientX):(w?w.start:time);
@@ -3274,7 +3279,7 @@ $('timeline').onclick=e=>{
    if(w)selectWord(w,e.shiftKey,true);
  }
 };
-$('timeline').onpointermove=e=>{if(!drag)return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y;if(!drag.moved&&Math.hypot(dx,dy)>3){drag.moved=true;cancelPendingLaneClick();if(drag.kind!=='select'&&drag.kind!=='lvol-edge'&&drag.kind!=='lvol-range'&&drag.kind!=='scrub')stop();if(drag.kind==='scrub')$('playhead')?.classList?.add?.('scrubbing');if(drag.kind==='move'||drag.kind==='fade'){activeTrack=drag.track;selected.clear();range=null;selectedClip=drag.id;}}if(!drag.moved)return;
+$('timeline').onpointermove=e=>{if(!drag)return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y;if(!drag.moved&&Math.hypot(dx,dy)>3){drag.moved=true;cancelPendingLaneClick();if(drag.kind!=='select'&&drag.kind!=='lvol-edge'&&drag.kind!=='lvol-range'&&drag.kind!=='scrub')stop();if(drag.kind==='scrub')$('playhead')?.classList?.add?.('scrubbing');if(drag.kind==='move'||drag.kind==='edge'){activeTrack=drag.track;selected.clear();range=null;selectedClip=drag.id;}}if(!drag.moved)return;
  const sc=$('timelineScroll'),rect=sc.getBoundingClientRect();
  if(e.clientX<rect.left+25){sc.scrollLeft=Math.max(0,sc.scrollLeft-14);syncHorizontalScrollbar();}
  else if(e.clientX>rect.right-25){sc.scrollLeft+=14;syncHorizontalScrollbar();}
@@ -3324,12 +3329,21 @@ $('timeline').onpointermove=e=>{if(!drag)return;const dx=e.clientX-drag.x,dy=e.c
   }
   else drag.preview=null;
   renderTimeline();
- }else if(drag.kind==='fade'){
-  const c=drag.initial,other=drag.field==='fadeIn'?'fadeOut':'fadeIn',delta=(x-drag.pointerTime)*(drag.field==='fadeIn'?1:-1),value=Math.max(0,Math.min(c.duration-(c[other]||0),(c[drag.field]||0)+delta));
-  const edited=C.normalizeClip({...c,[drag.field]:value});drag.preview=project.clips.map(c=>c.id===drag.id?edited:c);renderTimeline();
+ }else if(drag.kind==='edge'){
+  const c=drag.initial,initialBoundary=drag.edge==='left'?c.start:c.start+c.duration;
+  const rawTarget=Math.max(0,initialBoundary+(x-drag.pointerTime));
+  let target=rawTarget;
+  drag.snapBoundary=null;
+  if(segmentMagnet){
+   const snap=C.snapSegmentEdge(project,drag.id,drag.edge,rawTarget,SNAP_THRESHOLD_PX/Math.max(scale,0.001));
+   target=snap.time;
+   drag.snapBoundary=snap.snapped?snap.boundary:null;
+  }
+  try{drag.preview=C.resizeClipEdge(project,drag.id,drag.edge,target);drag.valid=true;}catch(_){drag.preview=null;drag.valid=false;}
+  renderTimeline();
  }else{activeTrack=drag.track;selected.clear();range={start:Math.max(0,Math.min(drag.start,x)),end:Math.min(C.duration(project),Math.max(drag.start,x)),track:drag.track};selectedClip=null;updateActiveTrackClasses();updateSelection();}
 };
-$('timeline').onpointerup=e=>{if(!drag)return;const ended=drag;drag=null;$('playhead')?.classList?.remove?.('scrubbing');renderSnapGuide();if(ended.kind==='scrub')return;if(ended.kind==='slide'){if(ended.moved&&ended.valid&&ended.preview){commitClips(ended.preview,ended.id,'move_segment','Moved segment in time');}return;}if(ended.moved&&ended.valid&&ended.preview){const moved=ended.preview.find(c=>c.id===ended.id);if(moved)activeTrack=moved.track;commitClips(ended.preview,ended.id);return;}if(!ended.moved&&(ended.kind==='select'||ended.kind==='move'||ended.kind==='fade')){if(ended.isDoubleClickFollowup||ended.detail>=2)return;scheduleLaneClick(()=>{clearSelection();activeTrack=ended.track;selectedClip=ended.clipId||null;renderTimeline();});return;}if(ended.moved)renderTimeline();};
+$('timeline').onpointerup=e=>{if(!drag)return;const ended=drag;drag=null;$('playhead')?.classList?.remove?.('scrubbing');renderSnapGuide();if(ended.kind==='scrub')return;if(ended.kind==='slide'){if(ended.moved&&ended.valid&&ended.preview){commitClips(ended.preview,ended.id,'move_segment','Moved segment in time');}return;}if(ended.kind==='edge'){if(ended.moved&&ended.valid&&ended.preview){if(!commitClips(ended.preview,ended.id,'resize_segment','Adjusted segment boundary'))renderTimeline();return;}if(!ended.moved){if(ended.isDoubleClickFollowup||ended.detail>=2)return;scheduleLaneClick(()=>{clearSelection();activeTrack=ended.track;selectedClip=ended.clipId||null;renderTimeline();});return;}renderTimeline();return;}if(ended.moved&&ended.valid&&ended.preview){const moved=ended.preview.find(c=>c.id===ended.id);if(moved)activeTrack=moved.track;commitClips(ended.preview,ended.id);return;}if(!ended.moved&&(ended.kind==='select'||ended.kind==='move')){if(ended.isDoubleClickFollowup||ended.detail>=2)return;scheduleLaneClick(()=>{clearSelection();activeTrack=ended.track;selectedClip=ended.clipId||null;renderTimeline();});return;}if(ended.moved)renderTimeline();};
 $('timeline').onpointercancel=cancelDrag;$('timeline').onlostpointercapture=cancelDrag;
 // Both native scrollbars and slider input share one paint. Keep the last
 // slider value and calculate the anchor against the last rendered scale.

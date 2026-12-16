@@ -90,12 +90,12 @@ function editor(fixture, options = {}) {
   const x = at => 100 + at * read('scale') - element('timelineScroll').scrollLeft;
   const y = track => track === 0 ? 90 : 290;
   const target = map => ({closest: selector => map[selector] || null});
-  function begin(id, at, field) {
+  function begin(id, at, edge) {
     const clip = read('project.clips').find(c => c.id === id);
     assert.ok(clip, `Missing clip ${id}`);
     const clipEl = {dataset: {clip: id}};
     const map = {'.lane': lanes[clip.track], '[data-clip]': clipEl};
-    if(field) map['[data-fade]'] = {dataset: {fade: field}};
+    if(edge) map['[data-edge]'] = {dataset: {edge}};
     else map['.clip-header'] = clipEl;
     element('timeline').onpointerdown({button: 0, pointerId: 1, clientX: x(at), clientY: y(clip.track), target: target(map)});
   }
@@ -243,20 +243,21 @@ test('numeric Move uses insertion and the selected destination track', async () 
   assert.equal(clip(ui, 'music').start, 10);
 });
 
-test('fade handles preview without mutation, commit bounded fades, and cancel safely', async () => {
+test('edge dragbars preview without mutation, adjust cut boundaries, clamp fades safely, and cancel/undo cleanly', async () => {
   const original = fixture(); original.clips[0].fadeOut = 2;
   const ui = editor(original);
-  ui.begin('a', 0, 'fadeIn'); ui.move(7);
+  // Segment a is [0..10] adjacent to b [10..20] from same 30s source; dragging right handle moves shared boundary.
+  ui.begin('a', 10, 'right'); ui.move(12);
   assert.deepEqual(ui.project(), original);
-  assert.equal(ui.element('fadeIn').value, '7.00');
-  ui.end(); near(clip(ui, 'a').fadeIn, 7); near(clip(ui, 'a').fadeOut, 2);
+  assert.match(ui.element('selectionInfo').textContent, /00:12\.00/);
+  ui.end();
+  near(clip(ui, 'a').duration, 12); near(clip(ui, 'b').start, 12); near(clip(ui, 'b').duration, 8);
+  near(clip(ui, 'a').fadeOut, 2);
   assert.equal(ui.read('undoStack.length'), 1);
-  const faded = ui.project();
-  ui.begin('a', 8, 'fadeOut'); ui.move(1); ui.end();
-  near(clip(ui, 'a').fadeOut, 3); near(clip(ui, 'a').fadeIn, 7);
-  ui.click('undo'); assert.deepEqual(ui.project(), faded);
-  ui.begin('a', 7, 'fadeIn'); ui.move(4); ui.cancel();
-  assert.deepEqual(ui.project(), faded); assert.equal(ui.read('redoStack.length'), 1);
+  const rolled = ui.project();
+  // Drag left handle of a right to trim open left edge, then cancel cleanly.
+  ui.begin('a', 0, 'left'); ui.move(3); ui.cancel();
+  assert.deepEqual(ui.project(), rolled); assert.equal(ui.read('undoStack.length'), 1);
   ui.click('undo'); assert.deepEqual(ui.project(), original);
 });
 
