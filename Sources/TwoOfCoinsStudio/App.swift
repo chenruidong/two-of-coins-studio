@@ -55,7 +55,7 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var pendingProject: URL?
     private var pendingOperations = 0
     private var documentTitle: String?
-    private var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.4.1" }
+    private var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.4.2" }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
@@ -173,9 +173,16 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         edit.addItem(withTitle: StudioLanguage.text("Copy"), action: #selector(copyCommand), keyEquivalent: "c")
         edit.addItem(withTitle: StudioLanguage.text("Paste"), action: #selector(pasteCommand), keyEquivalent: "v")
         edit.addItem(withTitle: StudioLanguage.text("Select All"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        edit.addItem(.separator())
+        edit.addItem(withTitle: StudioLanguage.text("Split Selected Track"), action: #selector(splitCommand), keyEquivalent: "")
+        edit.addItem(withTitle: StudioLanguage.text("Insert Silence…"), action: #selector(silenceCommand), keyEquivalent: "")
+        edit.addItem(withTitle: StudioLanguage.text("Delete Selection"), action: #selector(deleteCommand), keyEquivalent: "")
         let windowRoot = NSMenuItem(); menu.addItem(windowRoot); windowRoot.submenu = NSMenu(title: StudioLanguage.text("Window"))
         windowRoot.submenu?.addItem(withTitle: StudioLanguage.text("Minimize"), action: #selector(NSWindow.miniaturize(_:)), keyEquivalent: "m")
         windowRoot.submenu?.addItem(withTitle: StudioLanguage.text("Zoom"), action: #selector(NSWindow.zoom(_:)), keyEquivalent: "")
+        windowRoot.submenu?.addItem(.separator())
+        let languageTitle = StudioLanguage.current == "zh" ? "语言：切换为 English" : "Language: Switch to 中文"
+        windowRoot.submenu?.addItem(withTitle: languageTitle, action: #selector(toggleLanguageCommand), keyEquivalent: "")
         NSApp.mainMenu = menu
         NSApp.windowsMenu = windowRoot.submenu
     }
@@ -199,6 +206,10 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     @objc private func exportCommand() { emit("command", ["command": "export"]) }
     @objc private func undoCommand() { emit("command", ["command": "undo"]) }
     @objc private func redoCommand() { emit("command", ["command": "redo"]) }
+    @objc private func splitCommand() { emit("command", ["command": "split"]) }
+    @objc private func silenceCommand() { emit("command", ["command": "silence"]) }
+    @objc private func deleteCommand() { emit("command", ["command": "delete"]) }
+    @objc private func toggleLanguageCommand() { emit("command", ["command": "toggleLanguage"]) }
     @objc private func copyCommand() { clipboardCommand("copy", fallback: #selector(NSText.copy(_:))) }
     @objc private func pasteCommand() { clipboardCommand("paste", fallback: #selector(NSText.paste(_:))) }
     private func clipboardCommand(_ command: String, fallback: Selector) {

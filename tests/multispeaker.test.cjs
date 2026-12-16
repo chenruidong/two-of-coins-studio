@@ -348,10 +348,12 @@ test('GUI enforces sync lock, performs non-ripple filler deletion, speaker filte
   // GUI sync lock checks
   assert.equal(ui.el('syncLockBar').hidden, false);
   assert.equal(ui.el('moveTool').disabled, true);
-  assert.equal(ui.el('paste').disabled, true);
-  assert.equal(ui.el('silence').disabled, true);
   assert.equal(ui.el('applyPosition').disabled, true);
   assert.equal(ui.el('speakerFilterRow').hidden, false);
+  // Menu commands for silence/paste are blocked by sync lock
+  vm.runInContext("window.nativeEvent('command', { command: 'silence' })", ui.context);
+  assert.ok(!ui.el('silenceDialog').open);
+  assert.match(ui.el('toast').textContent, /Sync lock is active/);
 
   // Dragging a clip header on a synced track must NOT move the clip
   const before = ui.project();
@@ -372,7 +374,7 @@ test('GUI enforces sync lock, performs non-ripple filler deletion, speaker filte
 
   // Waveform deletion on track 0 leaves gap in place
   ui.selectWaveform(10, 12, 0);
-  await ui.click('delete');
+  vm.runInContext("window.nativeEvent('command', { command: 'delete' })", ui.context);
   await new Promise(r => setTimeout(r, 10));
   const sp0After = ui.project().clips.filter(c => c.track === 0).sort((a, b) => a.start - b.start);
   assert.equal(sp0After.length, 2);

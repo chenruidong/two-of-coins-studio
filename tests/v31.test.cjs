@@ -298,25 +298,25 @@ test('GUI Magic Edit defaults to Zoom sync, trims pre-roll, transcribes without 
   await ui.click('msAddSpeakers');
   await ui.click('msChooseReference');
   assert.equal(ui.read('msDraft.method'), 'zoom');
-  await ui.click('msMagicEdit');
+  ui.el('msTrimPreRoll').checked = true;
+  await ui.click('msApply');
+  await new Promise(r => setTimeout(r, 20));
+  await ui.click('transcribe');
   await new Promise(r => setTimeout(r, 20));
 
   const p = ui.project();
   assert.equal(p.mode, 'multispeaker');
   assert.equal(p.sync.locked, true);
   assert.equal(p.sync.method, 'zoom');
-  // Pre-roll (2.0s) was trimmed by default!
+  // Pre-roll (2.0s) was trimmed!
   assert.equal(p.tracks[0].syncOffset, 0);
   assert.equal(p.tracks[1].syncOffset, -2.0);
-  // Magic Edit keeps filler words intact for review & locking!
   assert.equal(p.sync.collapsedRanges, undefined);
   assert.deepEqual(ui.read('words.filter(w=>w.track===0).map(w=>w.text)'), ['Hello', 'um', 'uh', 'world.']);
-  assert.equal(ui.el('fillerPanel').hidden, false);
   assert.doesNotThrow(() => core.validate(p));
 
   const autoSave = ui.nativeCalls.filter(c => c.action === 'autoSaveProject').at(-1);
   assert.ok(autoSave);
-  assert.equal(autoSave.payload.historyEntry.action, 'magic_edit');
   assert.equal(ui.el('saveState').textContent.startsWith('Auto-saved'), true);
 
   // Now lock "uh" via right-click context menu, select both filler chips ("um" + "uh"), and bulk remove:
@@ -380,7 +380,7 @@ test('GUI track global & local volume controls highlight window, apply cosine re
   assert.equal(exportCall.payload.tracks[0].volumeRegions.length, 1);
 
   // Undo reverts local volume region
-  ui.click('undo');
+  vm.runInContext("window.nativeEvent('command', { command: 'undo' })", ui.context);
   assert.equal(ui.project().tracks[0].volumeRegions?.length ?? 0, 0);
   assert.equal(ui.el('localVolOverlay').hidden, true);
 });

@@ -281,13 +281,14 @@ html[lang="zh-CN"] .brand{width:190px}html[lang="zh-CN"] .brand small{letter-spa
 .lane.active-track{border-color:#4f9eb0;box-shadow:inset 0 0 0 1px #39bed533}
 .timeline-scroll{padding-bottom:0;scrollbar-width:none}
 .timeline-scroll::-webkit-scrollbar{height:0;display:none}
-.timeline-hscroll-wrap{display:flex;align-items:center;margin:2px 20px 0 14px;flex-shrink:0;height:14px}
+.timeline-hscroll-wrap{display:flex;align-items:center;margin:6px 20px 2px 14px;flex-shrink:0;height:24px}
 .timeline-hscroll-spacer{width:168px;flex-shrink:0}
-.timeline-hscroll{flex:1;min-width:0;overflow-x:scroll;overflow-y:hidden;height:14px;background:#1c2023;border-radius:7px;scrollbar-width:thin;scrollbar-color:#637780 #1c2023}
-.timeline-hscroll::-webkit-scrollbar{height:12px;-webkit-appearance:none}
-.timeline-hscroll::-webkit-scrollbar-track{background:#1c2023;border-radius:6px}
-.timeline-hscroll::-webkit-scrollbar-thumb{background:#5c7078;border-radius:6px;border:2px solid #1c2023;min-width:36px}
-.timeline-hscroll::-webkit-scrollbar-thumb:hover{background:#76909a}
+.timeline-hscroll{flex:1;min-width:0;overflow-x:scroll;overflow-y:hidden;height:24px;background:#231e1b;border:1px solid #4a3326;border-radius:12px;scrollbar-width:auto;scrollbar-color:#ff5e1f #231e1b}
+.timeline-hscroll::-webkit-scrollbar{height:22px;-webkit-appearance:none}
+.timeline-hscroll::-webkit-scrollbar-track{background:#231e1b;border-radius:11px}
+.timeline-hscroll::-webkit-scrollbar-thumb{background:#ff5e1f;border-radius:11px;border:3px solid #231e1b;min-width:48px}
+.timeline-hscroll::-webkit-scrollbar-thumb:hover{background:#ff793f}
+.timeline-hscroll::-webkit-scrollbar-thumb:active{background:#e84e12}
 .timeline-hscroll-inner{height:1px}
 .lane{height:128px;margin-top:0;margin-bottom:14px}
 .music-lane{height:78px;margin-top:0;margin-bottom:14px}
@@ -333,12 +334,10 @@ html[lang="zh-CN"] .brand{width:190px}html[lang="zh-CN"] .brand small{letter-spa
 #collapseDeadAir:hover:enabled{background:#3a5952;color:#fff}
 @media(max-width:1200px){#saveAs{padding:7px 6px;font-size:11px}}
 
+.workspace{height:100vh}
 /* Compact vertical chrome on 13-inch laptops so the transport bar is always fully visible */
 @media(max-height:820px){
-  .toolbar{height:58px}
-  .edit-tools button{padding:5px 8px;white-space:nowrap}
-  .edit-tools button span{font-size:14px;margin-right:3px}
-  .workspace{height:calc(100vh - 58px)}
+  .workspace{height:100vh}
   .project-heading{margin:12px 24px 10px}
   .eyebrow{margin-bottom:4px}
   #projectName{font-size:19px}

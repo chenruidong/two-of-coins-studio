@@ -266,7 +266,7 @@ test('2: z deletes selected segment if selected; no-op if none selected; Cmd+Z s
   assert.equal(ui.project().clips.filter(c => c.track === 0).length, 2);
 });
 
-test('4: Save as… button triggers saveProject with saveAs:true and updates project name', async () => {
+test('4: Save as… menu command triggers saveProject with saveAs:true and updates project name', async () => {
   const ui = createV34Harness(makeMultiFixture(), {
     nativeHandler: msg => {
       if (msg.action === 'saveProject' && msg.payload.saveAs) {
@@ -275,7 +275,7 @@ test('4: Save as… button triggers saveProject with saveAs:true and updates pro
       return {};
     }
   });
-  await ui.click('saveAs');
+  await vm.runInContext('saveCurrentProject(true)', ui.context);
   const saveCall = ui.nativeCalls.filter(c => c.action === 'saveProject').at(-1);
   assert.ok(saveCall);
   assert.equal(saveCall.payload.saveAs, true);
@@ -286,7 +286,7 @@ test('4: Save as… button triggers saveProject with saveAs:true and updates pro
 test('5, 6, 7: Combined track removed, docked horizontal scrollbar syncs bidirectionally, compact wave & larger 16px subtitles', () => {
   assert.match(css, /\.clip-caption\{[^}]*font-size:16px/);
   assert.match(css, /\.clip-caption \.word\{[^}]*font-size:16px/);
-  assert.match(css, /\.timeline-hscroll::-webkit-scrollbar\{height:12px/);
+  assert.match(css, /\.timeline-hscroll::-webkit-scrollbar\{height:22px/);
 
   const ui = createV34Harness(makeMultiFixture());
   const lanes = ui.updateDynamicLanes();

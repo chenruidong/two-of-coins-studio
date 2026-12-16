@@ -312,8 +312,8 @@ test('GUI Collapse dead air button collapses edit gaps in one click, respects tr
   ui.click('collapseDeadAir');
   assert.equal(ui.el('toast').textContent, 'No collapsible dead air found across all speakers.');
 
-  // Undo restores the 1s gap
-  ui.click('undo');
+  // Undo restores the 1s gap (via Edit menu command)
+  vm.runInContext("window.nativeEvent('command', { command: 'undo' })", ui.context);
   near(core.duration(ui.project()), beforeDur);
 });
 

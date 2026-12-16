@@ -771,5 +771,11 @@
   "The new voice recording does not overlap the current timeline after sync.": "同步后新的人声录音与当前时间线没有重叠部分。",
   "Existing voice track has rearranged or multiple-source clips that cannot be sync-locked automatically. Use Multi-speaker sync to create a fresh synced session.": "现有人声轨包含重排或多源片段，无法自动锁定同步。请使用“多说话人同步”重新创建同步会话。",
   "Could not compute Zoom alignment for the existing voice track.": "无法计算现有人声轨的 Zoom 对齐偏移。",
-  "Multi-speaker sync requires at least one speaker track.": "多说话人同步需要至少一条说话人轨道。"
+  "Multi-speaker sync requires at least one speaker track.": "多说话人同步需要至少一条说话人轨道。",
+  "Model: Large v3 ▾": "模型：Large v3 ▾",
+  "Optimized for faster transcription": "针对转录速度优化",
+  "Default · full large model · highest accuracy": "默认模型 · 完整大模型 · 最高准确度",
+  "Split Selected Track": "拆分选中轨道",
+  "Insert Silence…": "插入静音…",
+  "Delete Selection": "删除选中内容"
 }

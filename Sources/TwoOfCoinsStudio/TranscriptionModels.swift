@@ -12,14 +12,14 @@ struct TranscriptionModel {
 
     // Immutable upstream revision: app releases never silently change installed weights.
     static let revision = "5359861c739e955e79d9a303bcbc70fb988958b1"
-    static let defaultID = "large-v3-turbo"
+    static let defaultID = "large-v3"
     static let catalog: [TranscriptionModel] = [
         model("tiny", "Tiny", "Smallest download · quick drafts", 77_691_713, "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21"),
         model("base", "Base", "Lightweight · quick drafts", 147_951_465, "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe"),
         model("small", "Small", "A middle option for size and transcription quality", 487_601_967, "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b"),
         model("medium", "Medium", "Larger model · allow more time and memory", 1_533_763_059, "6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208"),
-        model("large-v3-turbo", "Large v3 Turbo", "Default · optimized for faster transcription", 1_624_555_275, "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69"),
-        model("large-v3", "Large v3", "Full large model · largest download and memory use", 3_095_033_483, "64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2")
+        model("large-v3-turbo", "Large v3 Turbo", "Optimized for faster transcription", 1_624_555_275, "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69"),
+        model("large-v3", "Large v3", "Default · full large model · highest accuracy", 3_095_033_483, "64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2")
     ]
     private static func model(_ id: String, _ label: String, _ detail: String, _ bytes: Int64, _ sha: String) -> TranscriptionModel {
         TranscriptionModel(id: id, label: label, detail: detail, bytes: bytes, sha256: sha,

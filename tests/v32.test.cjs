@@ -100,13 +100,6 @@ function v32Editor(initialProject = null, options = {}) {
   const el = id => { assert.ok(elements.has(id), `Unknown element ${id}`); return elements.get(id); };
   el('rate').value = '1';
   el('silenceDuration').value = '1';
-  el('gapDuration').value = '5';
-  el('gapFadeOutEnabled').checked = true;
-  el('gapFadeInEnabled').checked = true;
-  el('gapFadeOut').value = '0.5';
-  el('gapFadeIn').value = '0.5';
-  el('gapMusicFadeIn').value = '0.5';
-  el('gapMusicFadeOut').value = '0.5';
   el('timeline').getBoundingClientRect = () => ({ left: 100 - el('timelineScroll').scrollLeft });
   const tracksContainer = makeNode();
   const syncRadios = ['clap', 'zoom'].map(v => Object.assign(makeNode('input'), { name: 'syncMethod', value: v, checked: v === 'clap' }));
@@ -428,56 +421,4 @@ test('splitSpeakersAndOpenGap keeps all speakers sync-locked, applies transition
   assert.doesNotThrow(() => review.validate(reviewed));
   const committed = review.commit(review.approveAll(reviewed));
   assert.doesNotThrow(() => core.validate(committed));
-});
-
-test('GUI Split & Open Gap dialog splits all speakers, places optional music with fades, and undoes in one step', async () => {
-  const mus = { id: 'mus0', name: 'Sting.mp3', path: '/tmp/sting.mp3', duration: 7.5, channels: 2, peaks: [0.5] };
-  const base = makeMultiFixture();
-  base.sources.push(mus);
-
-  const ui = v32Editor(base, {
-    nativeHandler(msg) {
-      if (msg.action === 'ensureProjectDir') return { directory: '/tmp/p3', path: '/tmp/p3/project.podcaststudio' };
-      if (msg.action === 'autoSaveProject') return { directory: '/tmp/p3', path: '/tmp/p3/project.podcaststudio', savedAt: '2026-12-15T05:00:00Z' };
-      return {};
-    }
-  });
-
-  // Move playhead to t = 18.0 and press 'g' to open Split & Open Gap dialog
-  vm.runInContext('time = 18.0; updatePlayback();', ui.context);
-  ui.key('g');
-  assert.equal(ui.el('splitGapDialog').open, true);
-
-  // Pick music source, match opening length to music, set speaker & music fades, confirm
-  ui.el('gapMusicSource').value = 'mus0';
-  ui.el('gapMusicSource').onchange();
-  assert.equal(ui.el('gapMusicOptions').hidden, false);
-  ui.click('gapFitMusic');
-  assert.equal(ui.el('gapDuration').value, '7.5');
-  ui.el('gapFadeOut').value = '0.7';
-  ui.el('gapFadeIn').value = '0.9';
-  ui.el('gapMusicFadeIn').value = '0.4';
-  ui.el('gapMusicFadeOut').value = '0.6';
-  ui.click('splitGapConfirm');
-
-  assert.equal(ui.el('splitGapDialog').open, false);
-  const after = ui.project();
-  assert.doesNotThrow(() => core.validate(after));
-  assert.deepEqual(after.sync.insertedGaps, [{ at: 18.0, duration: 7.5 }]);
-  const alicePieces = after.clips.filter(c => c.track === 0).sort((a, b) => a.start - b.start);
-  near(alicePieces[0].fadeOut, 0.7);
-  near(alicePieces[1].start, 25.5);
-  near(alicePieces[1].fadeIn, 0.9);
-  const musicTrack = after.tracks.find(t => t.role === 'music');
-  assert.ok(musicTrack);
-  const mClip = after.clips.find(c => c.track === musicTrack.id);
-  near(mClip.start, 18.0);
-  near(mClip.duration, 7.5);
-  near(mClip.fadeIn, 0.4);
-  near(mClip.fadeOut, 0.6);
-
-  // Single undo restores the entire project cleanly
-  ui.click('undo');
-  assert.deepEqual(ui.project().clips, base.clips);
-  assert.equal(ui.project().sync.insertedGaps, undefined);
 });
