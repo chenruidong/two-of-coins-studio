@@ -13,17 +13,12 @@ Requires Apple silicon and macOS 14+.
 ### Homebrew (recommended)
 
 ```bash
-brew tap chenruidong/tap
-brew trust chenruidong/tap
 brew install --cask chenruidong/tap/two-of-coins-studio
 ```
 
-> Note: This is a personal project, so Apple notarization is not yet performed; the Homebrew cask clears `com.apple.quarantine` in `postflight_steps` after install and upgrade.
-
 ### Direct download
 
-1. Download the `.dmg` from the [latest release](https://github.com/chenruidong/two-of-coins-studio/releases/latest), open it, and drag **Two Of Coins Studio** to **Applications**.
-2. Since the app is not yet Apple-notarized, if macOS blocks the first launch, allow it in **System Settings → Privacy & Security**.
+Download the `.dmg` from the [latest release](https://github.com/chenruidong/two-of-coins-studio/releases/latest), open it, and drag **Two Of Coins Studio** to **Applications**.
 
 ### First launch
 

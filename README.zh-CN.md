@@ -13,17 +13,12 @@
 ### Homebrew（推荐）
 
 ```bash
-brew tap chenruidong/tap
-brew trust chenruidong/tap
 brew install --cask chenruidong/tap/two-of-coins-studio
 ```
 
-> 说明：本项目为个人项目，暂未进行 Apple 公证（notarization）；Homebrew cask 会在安装和更新后的 `postflight_steps` 中自动清除 `com.apple.quarantine` 属性。
-
 ### 直接下载
 
-1. 前往[最新版本发布页](https://github.com/chenruidong/two-of-coins-studio/releases/latest)下载 `.dmg` 文件，打开后将 **Two Of Coins Studio** 拖入**应用程序（Applications）**文件夹。
-2. 由于应用暂未经 Apple 公证，如果 macOS 阻止首次打开，请前往**系统设置 → 隐私与安全性**允许打开。
+前往[最新版本发布页](https://github.com/chenruidong/two-of-coins-studio/releases/latest)下载 `.dmg` 文件，打开后将 **Two Of Coins Studio** 拖入**应用程序（Applications）**文件夹。
 
 ### 首次启动
 
