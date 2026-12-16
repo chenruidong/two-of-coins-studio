@@ -1257,6 +1257,7 @@
     const hasSolo = !forExport && tracks.some(t => t.solo);
     const monitorSoloIds = forExport ? new Set() : monitorSoloTrackIds(monitor);
     return project.clips.filter(c => {
+      if (!forExport && c.muted) return false;
       const t = trackMap.get(c.track);
       if (!t) return true;
       if (forExport) {
@@ -1386,6 +1387,114 @@
     const byId=new Map(result.map(c=>[c.id,c]));
     return clips.map(c=>byId.get(c.id));
   }
+  function legalSlideIntervals(project, clip) {
+    const clips = project?.clips || [];
+    const others = clips.filter(c => c.track === clip.track && c.id !== clip.id).sort((a, b) => a.start - b.start);
+    const dur = clip.duration;
+    const intervals = [];
+    let prevEnd = 0;
+    for (const o of others) {
+      if (o.start - prevEnd >= dur - EPS) intervals.push([prevEnd, Math.max(prevEnd, o.start - dur)]);
+      prevEnd = Math.max(prevEnd, o.start + o.duration);
+    }
+    intervals.push([prevEnd, Infinity]);
+    return intervals;
+  }
+  function collectSegmentBoundaries(project, { excludeClipId = null, includeHiddenReference = false } = {}) {
+    const hiddenTracks = includeHiddenReference
+      ? new Set()
+      : new Set(projectTracks(project).filter(t => t.role === 'reference').map(t => t.id));
+    const raw = [];
+    for (const c of project?.clips || []) {
+      if (!c || (excludeClipId != null && c.id === excludeClipId) || hiddenTracks.has(c.track)) continue;
+      if (Number.isFinite(c.start)) raw.push(c.start);
+      if (Number.isFinite(c.start) && Number.isFinite(c.duration)) raw.push(c.start + c.duration);
+    }
+    raw.sort((a, b) => a - b);
+    const out = [];
+    for (const t of raw) {
+      if (!out.length || Math.abs(t - out[out.length - 1]) > EPS) out.push(t);
+    }
+    return out;
+  }
+  function snapTimeToBoundaries(time, boundaries, thresholdSec) {
+    if (!Number.isFinite(time) || !Array.isArray(boundaries) || !boundaries.length || !(thresholdSec > 0)) {
+      return { time, snapped: false, boundary: null };
+    }
+    let bestBoundary = null, bestDist = Infinity;
+    for (const b of boundaries) {
+      if (!Number.isFinite(b)) continue;
+      const d = Math.abs(time - b);
+      if (d <= thresholdSec + EPS && d < bestDist - EPS) {
+        bestDist = d;
+        bestBoundary = b;
+      }
+    }
+    return bestBoundary !== null
+      ? { time: bestBoundary, snapped: true, boundary: bestBoundary }
+      : { time, snapped: false, boundary: null };
+  }
+  function snapSegmentStart(project, clipId, desiredStart, thresholdSec) {
+    const desired = Math.max(0, Number.isFinite(desiredStart) ? desiredStart : 0);
+    const clip = (project?.clips || []).find(c => c.id === clipId);
+    if (!clip || !Number.isFinite(desiredStart) || !(thresholdSec > 0)) {
+      return { start: desired, snapped: false, boundary: null, edge: null };
+    }
+    const dur = clip.duration;
+    const boundaries = collectSegmentBoundaries(project, { excludeClipId: clipId });
+    if (!boundaries.length) return { start: desired, snapped: false, boundary: null, edge: null };
+    const locked = isSyncedTrack(project, clip.track);
+    const intervals = locked ? legalSlideIntervals(project, clip) : null;
+    const isLegal = cand => locked
+      ? intervals.some(([lo, hi]) => cand >= lo - EPS && cand <= hi + EPS)
+      : cand >= -EPS;
+    let bestStart = desired, bestBoundary = null, bestEdge = null, bestDist = Infinity;
+    const consider = (cand, boundary, edge, dist) => {
+      if (cand < -EPS || dist > thresholdSec + EPS || !isLegal(cand)) return;
+      const clampedCand = Math.max(0, cand);
+      if (dist < bestDist - EPS || (Math.abs(dist - bestDist) <= EPS && edge === 'start' && bestEdge === 'end')) {
+        bestDist = dist;
+        bestStart = clampedCand;
+        bestBoundary = boundary;
+        bestEdge = edge;
+      }
+    };
+    for (const b of boundaries) {
+      consider(b, b, 'start', Math.abs(desired - b));
+      consider(b - dur, b, 'end', Math.abs((desired + dur) - b));
+    }
+    return bestBoundary !== null
+      ? { start: bestStart, snapped: true, boundary: bestBoundary, edge: bestEdge }
+      : { start: desired, snapped: false, boundary: null, edge: null };
+  }
+  function setClipMuted(project, clipId, muted) {
+    if (project?.review) throw Error('Finish review to edit segments.');
+    const clips = project?.clips || [];
+    if (!clips.some(c => c.id === clipId)) throw Error('Timeline segment not found.');
+    const next = copyArrangement(project);
+    next.clips = next.clips.map(c => {
+      if (c.id !== clipId) return c;
+      const updated = { ...c };
+      if (muted) updated.muted = true;
+      else delete updated.muted;
+      return updated;
+    });
+    return validate(next);
+  }
+  function setClipStarred(project, clipId, starred) {
+    if (project?.review) throw Error('Finish review to edit segments.');
+    const clips = project?.clips || [];
+    if (!clips.some(c => c.id === clipId)) throw Error('Timeline segment not found.');
+    const next = copyArrangement(project);
+    next.clips = next.clips.map(c => {
+      if (c.id !== clipId) return c;
+      const updated = { ...c };
+      if (starred) updated.starred = true;
+      else delete updated.starred;
+      return updated;
+    });
+    return validate(next);
+  }
   function slideClip(project, clipId, targetStart) {
     if (project?.review) throw Error('Finish review to rearrange clips.');
     const clips = project?.clips || [];
@@ -1394,15 +1503,7 @@
     const desired = Math.max(0, Number.isFinite(targetStart) ? targetStart : clip.start);
     if (Math.abs(desired - clip.start) < EPS) return clips.map(c => ({ ...c }));
     if (isSyncedTrack(project, clip.track)) {
-      const others = clips.filter(c => c.track === clip.track && c.id !== clip.id).sort((a, b) => a.start - b.start);
-      const dur = clip.duration;
-      const intervals = [];
-      let prevEnd = 0;
-      for (const o of others) {
-        if (o.start - prevEnd >= dur - EPS) intervals.push([prevEnd, Math.max(prevEnd, o.start - dur)]);
-        prevEnd = Math.max(prevEnd, o.start + o.duration);
-      }
-      intervals.push([prevEnd, Infinity]);
+      const intervals = legalSlideIntervals(project, clip);
       let best = clip.start, bestDist = Infinity;
       for (const [lo, hi] of intervals) {
         const cand = Math.max(lo, Math.min(hi, desired));
@@ -1920,6 +2021,8 @@
       else if(!sources.has(c.sourceId)||c.sourceStart+c.duration>sources.get(c.sourceId).duration+.05)throw Error('Invalid timeline segment.');
       if(c.gain!==undefined&&(!Number.isFinite(c.gain)||c.gain<0||c.gain>4))throw Error('Invalid segment volume.');
       if(c.manualPosition!==undefined&&typeof c.manualPosition!=='boolean')throw Error('Invalid timeline segment.');
+      if(c.muted!==undefined&&typeof c.muted!=='boolean')throw Error('Invalid timeline segment.');
+      if(c.starred!==undefined&&typeof c.starred!=='boolean')throw Error('Invalid timeline segment.');
       if(['fadeIn','fadeOut'].some(key=>c[key]!==undefined&&(!Number.isFinite(c[key])||c[key]<0||c[key]>c.duration+EPS)))throw Error('Invalid segment fade.');
       if((c.fadeIn||0)+(c.fadeOut||0)>c.duration+EPS)throw Error('Segment fades exceed its duration.');
     }
@@ -1963,6 +2066,6 @@
     }
     return p;
   }
-  const api={uid,DEFAULT_COLORS,DEFAULT_VOLUME_RAMP,magicFillerLabels,collapsedBefore,insertedBefore,masterToTimeline,syncedOpeningRanges,timelineToMasterPoint,regionMultiplierAt,trackGainAt,projectTracks,ensureProjectTracks,remapVolumeRegionsForRemovals,remapVolumeRegionsForGap,isFreeTrack,nextTrackId,ensureMusicTrack,buildSyncedTrackClips,deleteTrack,isSourceInUse,deleteSource,addMusicTrack,addSyncedVoiceTrack,setTrackGain,upsertTrackVolumeRegion,removeTrackVolumeRegion,isMultiSpeaker,isSyncLocked,isSyncedTrack,validTrackIds,assertSyncEditAllowed,trimSyncedPreRoll,collapseSyncedRanges,splitSpeakersAndOpenGap,findFillerOnlySilences,findCollapsibleEditGaps,createMultiSpeakerProject,renderableClips,renderableTracks,deleteProjectRanges,normalizeClip,clipGain,normalizedClipGain,trimClip,placeOnFreeTrack,insertionPoint,moveClip,slideClip,isSingleTrackProject,findSingleTrackSilences,removeSingleTrackSilences,pasteClip,insertSilence,duration,mergeRanges,deleteRanges,split,prepareTranscript,projectTranscriptClip,projectWords,wordIndex,wordsIn,sentences,labels,searchIndex,findIndexedMatches,findMatches,isMatchLocked,filterUnlockedMatches,setWordsLocked,mergeMatchProposals,exportSubtitles,searchable,validate};
+  const api={uid,DEFAULT_COLORS,DEFAULT_VOLUME_RAMP,magicFillerLabels,collapsedBefore,insertedBefore,masterToTimeline,syncedOpeningRanges,timelineToMasterPoint,regionMultiplierAt,trackGainAt,projectTracks,ensureProjectTracks,remapVolumeRegionsForRemovals,remapVolumeRegionsForGap,isFreeTrack,nextTrackId,ensureMusicTrack,buildSyncedTrackClips,deleteTrack,isSourceInUse,deleteSource,addMusicTrack,addSyncedVoiceTrack,setTrackGain,upsertTrackVolumeRegion,removeTrackVolumeRegion,isMultiSpeaker,isSyncLocked,isSyncedTrack,validTrackIds,assertSyncEditAllowed,trimSyncedPreRoll,collapseSyncedRanges,splitSpeakersAndOpenGap,findFillerOnlySilences,findCollapsibleEditGaps,createMultiSpeakerProject,renderableClips,renderableTracks,deleteProjectRanges,normalizeClip,clipGain,normalizedClipGain,trimClip,placeOnFreeTrack,insertionPoint,moveClip,collectSegmentBoundaries,snapTimeToBoundaries,snapSegmentStart,setClipMuted,setClipStarred,slideClip,isSingleTrackProject,findSingleTrackSilences,removeSingleTrackSilences,pasteClip,insertSilence,duration,mergeRanges,deleteRanges,split,prepareTranscript,projectTranscriptClip,projectWords,wordIndex,wordsIn,sentences,labels,searchIndex,findIndexedMatches,findMatches,isMatchLocked,filterUnlockedMatches,setWordsLocked,mergeMatchProposals,exportSubtitles,searchable,validate};
   if(typeof module!=='undefined')module.exports=api;else root.StudioCore=api;
 })(typeof window!=='undefined'?window:this);

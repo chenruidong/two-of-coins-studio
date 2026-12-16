@@ -49,7 +49,7 @@ Open the app, click **Model** in the right sidebar, and download a speech model.
 
 ### 4. Edit on the timeline
 - **Cut**: drag across a waveform and press **Delete**. Double-click anywhere in the editor to move the playhead without changing selection. In multi-speaker mode, speaker tracks stay sync-locked so cuts don't push speakers out of sync; use **Collapse dead air** in the left sidebar to close all-silent edit gaps.
-- **Arrange**: select a segment and drag its top-center bar to slide it in time (even on sync-locked tracks), press **X** to split the selected track at the playhead, or press **Z** to delete a selected segment. Use **W / S** to switch tracks, **A / D** to nudge the playhead, **Q / E** (or the speed slider) to adjust playback speed in 0.1× steps, and **T** to hide/show the transcript panel. Music tracks always move freely.
+- **Arrange**: select a segment and drag its top-center bar to slide it in time (even on sync-locked tracks), press **X** to split the selected track at the playhead, or press **Z** to delete a selected segment. Toggle **Cursor snap** and **Segment magnet** in the lower-left footer to snap dragged playheads or segment edges to nearby boundaries across all tracks. Right-click any segment to **Mute / Unmute** (temporary playback mute), **Copy / Paste**, or **Star / Un-star** (red salience highlight). Use **W / S** to switch tracks, **A / D** to nudge the playhead, **Q / E** (or the speed slider) to adjust playback speed in 0.1× steps, **L** / **T** to hide or show the left library and right transcript panels for a full editing workspace, and the **zoom bar** to drag the timescale slider (showing the live visible window in seconds — click the readout to save it to the left zoom button, e.g. `5 sec`, and click that button anytime to jump right back) or **Fit** the whole episode. Music tracks always move freely.
 - **Mix**: select a segment to set volume or drag its yellow handles to fade in/out. Use each track's **M** (mute), **🎧** (playback-only monitor solo), volume control, and **◫** (local volume) to adjust levels.
 
 ### 5. Export
@@ -65,6 +65,7 @@ Open the app, click **Model** in the right sidebar, and download a speech model.
 | Play / pause | `Space` |
 | Playback speed slower / faster (±0.1×) | `Q` / `E` |
 | Hide / show transcript panel | `T` |
+| Hide / show resource library | `L` |
 | Show shortcuts cheatsheet | `⇧⌘/` |
 | Delete selection | `Delete` |
 | Delete selected segment | `Z` |

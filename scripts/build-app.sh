@@ -6,7 +6,7 @@ BUILD="$ROOT/.build"
 DIST="$ROOT/dist"
 APP="$DIST/Two Of Coins Studio.app"
 ARCH="${PODCAST_ARCH:-$(uname -m)}"
-VERSION="${PODCAST_VERSION:-3.7.0}"
+VERSION="${PODCAST_VERSION:-3.8.0}"
 SDK="$(xcrun --show-sdk-path)"
 WHISPER_BIN="${PODCAST_WHISPER_BIN:-$BUILD/whisper/bin/whisper-cli}"
 
