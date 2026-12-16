@@ -538,3 +538,26 @@ button.danger:hover:enabled{background:#a6443b;color:#fff}
 .zoom-readout{position:absolute;bottom:calc(100% + 9px);left:50%;transform:translateX(-50%);padding:4px 10px;border-radius:999px;background:#22343b;border:1px solid var(--cyan);color:#e9fbff;font:11px ui-monospace,SFMono-Regular,monospace;font-variant-numeric:tabular-nums;line-height:1.25;white-space:nowrap;box-shadow:0 6px 18px #0009;z-index:12;cursor:pointer}
 .zoom-readout:hover{background:#2f505d;border-color:#7be4f5;color:#fff}
 .zoom-readout::after{content:'';position:absolute;top:100%;left:50%;transform:translateX(-50%);border:5px solid transparent;border-top-color:var(--cyan)}
+
+/* Scrubbing shouldn't invalidate the waveform tiles under the cursor. */
+.playhead,.snap-guide{will-change:transform}
+.lane{contain:layout paint}
+
+.lane-wave{position:absolute;inset:0;pointer-events:none;z-index:1}
+.lane-wave canvas{position:absolute;top:33px}
+.collapsed-lane .lane-wave canvas{top:19px}
+.shared-wave .clip.muted:not(.selected):not(.starred){filter:none;background:linear-gradient(180deg,#3d4749,#31393c)}
+.shared-wave .clip.muted.selected{z-index:2}
+.shared-wave .clip:not(.selected){contain:layout style paint}
+.shared-wave .clip .fade-label{z-index:2}
+.timeline{contain:layout paint}
+.timeline-scroll,.timeline-hscroll,.transport{transform:translateZ(0)}
+.transcript{contain:layout paint}
+.ruler{contain:layout style paint}
+.lane-wave canvas,.lane-overview canvas{transform:translateZ(0)}
+#currentTime{display:inline-block;contain:layout style paint;font-variant-numeric:tabular-nums}
+
+.narrow-wave canvas{top:0}
+.clip-caption.narrow-words{bottom:7px;background:transparent}
+.narrow-words .word{pointer-events:auto;overflow:hidden;border-radius:0;padding:0;text-indent:2px}
+.narrow-words .word.muted-clip{opacity:.189}

@@ -1376,7 +1376,7 @@
       if (isSyncedTrack(project, r.track)) syncedRanges.push(r);
       else unlockedRanges.push(r);
     }
-    let clips = project.clips.map(c => ({ ...c }));
+    let clips = project.clips;
     if (syncedRanges.length) clips = deleteRanges(clips, syncedRanges, false);
     if (unlockedRanges.length) clips = deleteRanges(clips, unlockedRanges, true);
     validate({ ...project, clips });
@@ -1499,18 +1499,35 @@
       ? { time: bestBoundary, snapped: true, boundary: bestBoundary }
       : { time, snapped: false, boundary: null };
   }
+  function lowerBound(points,value){
+    let lo=0,hi=points.length;
+    while(lo<hi){
+      const mid=(lo+hi)>>1;
+      if(points[mid]<value)lo=mid+1;else hi=mid;
+    }
+    return lo;
+  }
+  // Only use binary search on our own sorted, EPS-deduplicated arrays.
+  // snapTimeToBoundaries remains compatible with unsorted public input.
+  function prepareScrub(project){
+    const points=collectSegmentBoundaries(project);
+    return (time,threshold)=>{
+      const at=lowerBound(points,time);
+      return snapTimeToBoundaries(time,points.slice(Math.max(0,at-1),at+1),threshold);
+    };
+  }
   function snapSegmentStart(project, clipId, desiredStart, thresholdSec) {
     const desired = Math.max(0, Number.isFinite(desiredStart) ? desiredStart : 0);
     const clip = (project?.clips || []).find(c => c.id === clipId);
     if (!clip || !Number.isFinite(desiredStart) || !(thresholdSec > 0)) {
       return { start: desired, snapped: false, boundary: null, edge: null };
     }
-    const dur = clip.duration;
     const boundaries = collectSegmentBoundaries(project, { excludeClipId: clipId });
-    if (!boundaries.length) return { start: desired, snapped: false, boundary: null, edge: null };
-    const locked = isSyncedTrack(project, clip.track);
-    const intervals = locked ? legalSlideIntervals(project, clip) : null;
-    const isLegal = cand => locked
+    const intervals = isSyncedTrack(project, clip.track) ? legalSlideIntervals(project, clip) : null;
+    return snapStart(clip.duration, desired, thresholdSec, boundaries, intervals);
+  }
+  function snapStart(dur, desired, thresholdSec, boundaries, intervals) {
+    const isLegal = cand => intervals
       ? intervals.some(([lo, hi]) => cand >= lo - EPS && cand <= hi + EPS)
       : cand >= -EPS;
     let bestStart = desired, bestBoundary = null, bestEdge = null, bestDist = Infinity;
@@ -1524,7 +1541,10 @@
         bestEdge = edge;
       }
     };
-    for (const b of boundaries) {
+    const first=lowerBound(boundaries,desired-thresholdSec-EPS);
+    for(let i=first;i<boundaries.length;i++){
+      const b=boundaries[i];
+      if(b>desired+dur+thresholdSec+EPS)break;
       consider(b, b, 'start', Math.abs(desired - b));
       consider(b - dur, b, 'end', Math.abs((desired + dur) - b));
     }
@@ -1532,33 +1552,127 @@
       ? { start: bestStart, snapped: true, boundary: bestBoundary, edge: bestEdge }
       : { start: desired, snapped: false, boundary: null, edge: null };
   }
+  function setClipFlag(project, clipId, flag, on){
+    if(project?.review)throw Error('Finish review to edit segments.');
+    const clips=project?.clips||[];
+    const at=clips.findIndex(c=>c.id===clipId);
+    if(at<0)throw Error('Timeline segment not found.');
+    const updated={...clips[at]};
+    if(on)updated[flag]=true;
+    else delete updated[flag];
+    const next=clips.slice();
+    next[at]=updated;
+    return validate({...project,clips:next});
+  }
   function setClipMuted(project, clipId, muted) {
-    if (project?.review) throw Error('Finish review to edit segments.');
-    const clips = project?.clips || [];
-    if (!clips.some(c => c.id === clipId)) throw Error('Timeline segment not found.');
-    const next = copyArrangement(project);
-    next.clips = next.clips.map(c => {
-      if (c.id !== clipId) return c;
-      const updated = { ...c };
-      if (muted) updated.muted = true;
-      else delete updated.muted;
-      return updated;
-    });
-    return validate(next);
+    return setClipFlag(project,clipId,'muted',muted);
   }
   function setClipStarred(project, clipId, starred) {
-    if (project?.review) throw Error('Finish review to edit segments.');
-    const clips = project?.clips || [];
-    if (!clips.some(c => c.id === clipId)) throw Error('Timeline segment not found.');
-    const next = copyArrangement(project);
-    next.clips = next.clips.map(c => {
-      if (c.id !== clipId) return c;
-      const updated = { ...c };
-      if (starred) updated.starred = true;
-      else delete updated.starred;
-      return updated;
-    });
-    return validate(next);
+    return setClipFlag(project,clipId,'starred',starred);
+  }
+
+  // Private, immutable editor snapshots. A flag change leaves every interval
+  // and ID intact, and removing an entire locked occurrence cannot create an
+  // overlap. No other operation can inherit this proof. Public validate()
+  // always checks the entire input, including mutable projects.
+  const checkedGeometry=new WeakMap();
+  function geometryRules(p){
+    // Metadata is inexpensive relative to the timeline and may be mutable.
+    // Compare all dependencies by value, even when their identity is stable.
+    const rules=[isSyncLocked(p)];
+    for(const s of p.sources)rules.push(s.id,s.duration);
+    rules.push(null);
+    for(const t of projectTracks(p))rules.push(t.id,t.sourceId,t.role,t.syncOffset);
+    rules.push(null);
+    for(const r of p.sync?.collapsedRanges||[])rules.push(r.start,r.end);
+    rules.push(null);
+    for(const g of p.sync?.insertedGaps||[])rules.push(g.at,g.duration);
+    return rules;
+  }
+  const immutableRecords=new WeakSet();
+  function immutableClip(c){
+    if(immutableRecords.has(c))return c;
+    const record=Object.freeze({...c});
+    immutableRecords.add(record);
+    return record;
+  }
+  function prepareEditorProject(raw){
+    const p=validate(raw);
+    if(!isSyncLocked(p)||p.review)return p;
+    const clips=Object.freeze(p.clips.map(immutableClip));
+    checkedGeometry.set(clips,geometryRules(p));
+    return {...p,clips};
+  }
+  function editLockedSegment(project,id,action){
+    if(project.review!==undefined)throw Error('Finish review to edit segments.');
+    const at=project.clips.findIndex(c=>c.id===id);
+    const original=project.clips[at];
+    if(!original||!isSyncedTrack(project,original.track))throw Error('Timeline segment not found.');
+    const deleting=action==='delete';
+    const flag=action==='mute'||action==='unmute'?'muted':action==='star'||action==='unstar'?'starred':null;
+    if(!flag&&!deleting)throw Error('Invalid timeline segment.');
+    const proof=checkedGeometry.get(project.clips);
+    let clips;
+    if(deleting){
+      clips=project.clips.filter(c=>c!==original&&c.duration>=MIN_CLIP_DURATION);
+    }else{
+      clips=project.clips.slice();
+      const updated={...original};
+      if(action==='mute'||action==='star')updated[flag]=true;
+      else delete updated[flag];
+      clips[at]=immutableClip(updated);
+    }
+    if(!proof)clips=clips.map(immutableClip);
+    const next={...project,clips:Object.freeze(clips)};
+    // Revalidate metadata and the new record, even on a cache hit. Fail
+    // closed on changed sources, sync mapping, track roles or offsets.
+    if(proof)validate({...next,clips:deleting?[]:[clips[at]]});
+    else validate(next);
+    const rules=geometryRules(next);
+    if(proof&&(proof.length!==rules.length||rules.some((v,i)=>v!==proof[i])))validate(next);
+    checkedGeometry.set(clips,rules);
+    return next;
+  }
+  function lockedSlide(project,clip,desired,intervals){
+    if(Math.abs(desired-clip.start)<EPS)return clip;
+    let best = clip.start, bestDist = Infinity;
+    for (const [lo, hi] of intervals) {
+      const cand = Math.max(lo, Math.min(hi, desired));
+      const dist = Math.abs(cand - desired);
+      if (dist < bestDist - EPS) { best = cand; bestDist = dist; }
+    }
+    if (Math.abs(best - clip.start) < EPS) return clip;
+    const updated = { ...clip, start: best };
+    const trackMeta = projectTracks(project).find(t => t.id === clip.track);
+    const collapsed = Array.isArray(project.sync?.collapsedRanges) ? project.sync.collapsedRanges : [];
+    const inserted = Array.isArray(project.sync?.insertedGaps) ? project.sync.insertedGaps : [];
+    const masterStart = clip.sourceStart + (trackMeta?.syncOffset ?? 0);
+    const masterEnd = masterStart + clip.duration;
+    const expectedStart = masterToTimeline(project.sync, masterStart);
+    const overlapsCollapsed = collapsed.some(r => r.start < masterEnd - 0.001 && r.end > masterStart + 0.001);
+    const straddlesInserted = inserted.some(g => g.at > masterStart + 0.001 && g.at < masterEnd - 0.001);
+    if (!overlapsCollapsed && !straddlesInserted && Math.abs(best - expectedStart) <= 0.001) {
+      delete updated.manualPosition;
+    } else {
+      updated.manualPosition = true;
+    }
+    return updated;
+  }
+  function prepareSlideDrag(project,clipId){
+    const clip=project.clips.find(c=>c.id===clipId);
+    if(!clip||project.review||!isSyncedTrack(project,clip.track))return null;
+    const intervals=legalSlideIntervals(project,clip);
+    let boundaries;
+    return {
+      snap(desired,threshold){
+        boundaries??=collectSegmentBoundaries(project,{excludeClipId:clipId});
+        return snapStart(clip.duration,desired,threshold,boundaries,intervals);
+      },
+      preview(desired){
+        const updated=lockedSlide(project,clip,desired,intervals);
+        return updated===clip?new Map():new Map([[clipId,updated]]);
+      }
+    };
   }
   function slideClip(project, clipId, targetStart) {
     if (project?.review) throw Error('Finish review to rearrange clips.');
@@ -1569,28 +1683,9 @@
     if (Math.abs(desired - clip.start) < EPS) return clips.map(c => ({ ...c }));
     if (isSyncedTrack(project, clip.track)) {
       const intervals = legalSlideIntervals(project, clip);
-      let best = clip.start, bestDist = Infinity;
-      for (const [lo, hi] of intervals) {
-        const cand = Math.max(lo, Math.min(hi, desired));
-        const dist = Math.abs(cand - desired);
-        if (dist < bestDist - EPS) { best = cand; bestDist = dist; }
-      }
-      if (Math.abs(best - clip.start) < EPS) return clips.map(c => ({ ...c }));
-      const updated = { ...clip, start: best };
-      const trackMeta = projectTracks(project).find(t => t.id === clip.track);
-      const collapsed = Array.isArray(project.sync?.collapsedRanges) ? project.sync.collapsedRanges : [];
-      const inserted = Array.isArray(project.sync?.insertedGaps) ? project.sync.insertedGaps : [];
-      const masterStart = clip.sourceStart + (trackMeta?.syncOffset ?? 0);
-      const masterEnd = masterStart + clip.duration;
-      const expectedStart = masterToTimeline(project.sync, masterStart);
-      const overlapsCollapsed = collapsed.some(r => r.start < masterEnd - 0.001 && r.end > masterStart + 0.001);
-      const straddlesInserted = inserted.some(g => g.at > masterStart + 0.001 && g.at < masterEnd - 0.001);
-      if (!overlapsCollapsed && !straddlesInserted && Math.abs(best - expectedStart) <= 0.001) {
-        delete updated.manualPosition;
-      } else {
-        updated.manualPosition = true;
-      }
-      const result = clips.map(c => c.id === clip.id ? updated : { ...c });
+      const updated=lockedSlide(project,clip,desired,intervals);
+      if(updated===clip)return clips.slice();
+      const result=clips.map(c=>c===clip?updated:c);
       validate({ ...project, clips: result });
       return result;
     }
@@ -1726,12 +1821,27 @@
       minT, maxT: maxByClip, neighborCanRollOnInward: false
     };
   }
+  function prepareEdgeDrag(project, clipId, edge) {
+    const ctx = clipEdgeContext(project, clipId, edge);
+    if (!ctx) return null;
+    let boundaries;
+    return {
+      snap(time, threshold) {
+        boundaries ??= edgeBoundaries(project, ctx);
+        return snapTimeToBoundaries(time, boundaries, threshold);
+      },
+      preview(time) { return edgeChanges(ctx, time); }
+    };
+  }
   function snapSegmentEdge(project, clipId, edge, desiredTime, thresholdSec) {
     const desired = Math.max(0, Number.isFinite(desiredTime) ? desiredTime : 0);
     const ctx = clipEdgeContext(project, clipId, edge);
     if (!ctx || !Number.isFinite(desiredTime) || !(thresholdSec > 0)) {
       return { time: desired, snapped: false, boundary: null };
     }
+    return snapTimeToBoundaries(desired, edgeBoundaries(project, ctx), thresholdSec);
+  }
+  function edgeBoundaries(project, ctx) {
     const excludeIds = new Set([ctx.clip.id]);
     if (ctx.adjacent && ctx.neighbor) excludeIds.add(ctx.neighbor.id);
     const hiddenTracks = new Set(projectTracks(project).filter(t => t.role === 'reference').map(t => t.id));
@@ -1749,16 +1859,23 @@
         boundaries.push(Math.max(ctx.minT, Math.min(ctx.maxT, t)));
       }
     }
-    return snapTimeToBoundaries(desired, boundaries, thresholdSec);
+    return boundaries;
   }
   function resizeClipEdge(project, clipId, edge, targetTime) {
     if (project?.review) throw Error('Finish review to edit segments.');
     const clips = project?.clips || [];
     const ctx = clipEdgeContext(project, clipId, edge);
-    if (!ctx || !Number.isFinite(targetTime)) return clips.map(c => ({ ...c }));
-    const T = Math.max(ctx.minT, Math.min(ctx.maxT, targetTime));
-    if (Math.abs(T - ctx.boundary) < EPS) return clips.map(c => ({ ...c }));
+    const updates = edgeChanges(ctx, targetTime);
+    if (!updates.size) return clips.slice();
+    const result = clips.map(c => updates.get(c.id) || c);
+    validate({ ...project, clips: result });
+    return result;
+  }
+  function edgeChanges(ctx, targetTime) {
     const updates = new Map();
+    if (!ctx || !Number.isFinite(targetTime)) return updates;
+    const T = Math.max(ctx.minT, Math.min(ctx.maxT, targetTime));
+    if (Math.abs(T - ctx.boundary) < EPS) return updates;
     const { clip, neighbor, side, adjacent, boundary, neighborCanRollOnInward } = ctx;
     if (side === 'right') {
       const roll = adjacent && (T > boundary || neighborCanRollOnInward);
@@ -1797,9 +1914,7 @@
         }));
       }
     }
-    const result = clips.map(c => updates.has(c.id) ? updates.get(c.id) : { ...c });
-    validate({ ...project, clips: result });
-    return result;
+    return updates;
   }
   function isSingleTrackProject(project) {
     if (!project || !Array.isArray(project.clips) || !project.clips.length) return false;
@@ -1849,8 +1964,22 @@
       const pps = peaks.length / source.duration;
       const i0 = Math.max(0, Math.floor(c.sourceStart * pps));
       const i1 = Math.min(peaks.length, Math.ceil((c.sourceStart + c.duration) * pps));
+      const effect = normalizeClip(c);
+      const constantGain = trackMeta?.volumeRegions?.length ? null : trackGainAt(trackMeta, 0);
       let runStart = null;
+      // Fully covered bins have a constant gain when there is no envelope.
+      // Keep precise clipping and midpoint semantics at both ends.
+      const flat = constantGain !== null && !effect.fadeIn && !effect.fadeOut && 1 / pps > EPS;
       for (let i = i0; i < i1; i++) {
+        if (flat && i > i0 && i < i1 - 1) {
+          const audible = (peaks[i] || 0) * effect.gain * constantGain >= linearThreshold;
+          if (audible !== (runStart !== null)) {
+            const at = c.start + (i / pps - c.sourceStart);
+            if (!audible) active.push({ start: runStart, end: at });
+            runStart = audible ? at : null;
+          }
+          continue;
+        }
         const binStartSrc = i / pps;
         const binEndSrc = (i + 1) / pps;
         const binStartTl = Math.max(c.start, c.start + (binStartSrc - c.sourceStart));
@@ -1858,7 +1987,7 @@
         if (binEndTl <= binStartTl + EPS) continue;
         const midTl = (binStartTl + binEndTl) / 2;
         const midRel = midTl - c.start;
-        const eff = (peaks[i] || 0) * clipGain(c, midRel) * trackGainAt(trackMeta, midTl);
+        const eff = (peaks[i] || 0) * normalizedClipGain(effect, midRel) * (constantGain ?? trackGainAt(trackMeta, midTl));
         if (eff >= linearThreshold) {
           if (runStart === null) runStart = binStartTl;
         } else if (runStart !== null) {
@@ -1894,9 +2023,11 @@
     if (!clipToExisting) return cuts;
     const clipIntervals = mergeRanges(trackClips.map(c => ({ start: c.start, end: c.start + c.duration })));
     const clippedCuts = [];
+    let first = 0;
     for (const cut of cuts) {
-      for (const ci of clipIntervals) {
-        if (ci.end <= cut.start + EPS) continue;
+      while (first < clipIntervals.length && clipIntervals[first].end <= cut.start + EPS) first++;
+      for (let i = first; i < clipIntervals.length; i++) {
+        const ci = clipIntervals[i];
         if (ci.start >= cut.end - EPS) break;
         const a = Math.max(cut.start, ci.start);
         const b = Math.min(cut.end, ci.end);
@@ -1991,7 +2122,7 @@
       return track.removed[lo]+(lo<track.all.length?Math.max(0,time-track.all[lo].start):0);
     }
     return clips.flatMap(c => {
-      const track=tracks.get(c.track);if(!track)return [{...c}];
+      const track=tracks.get(c.track);if(!track)return [c];
       // A word/clip deletion must not trim another clip merely because its audio
       // overlaps. Unscoped track selections deliberately cut every clip there.
       const rr=track.byClip.get(c.id)||track.broad;
@@ -2015,9 +2146,12 @@
     }).filter(c=>c.duration>=MIN_CLIP_DURATION);
   }
   function split(clips, id, time) {
-    return clips.flatMap(c=>c.id!==id||time<c.start+MIN_CLIP_DURATION||time>c.start+c.duration-MIN_CLIP_DURATION?[c]:[
-      sliceClip(c,c.start,time), sliceClip(c,time,c.start+c.duration,{id:uid()})
-    ]);
+    const i = clips.findIndex(c => c.id === id);
+    const result = clips.slice(), c = clips[i];
+    if (c && time >= c.start + MIN_CLIP_DURATION && time <= c.start + c.duration - MIN_CLIP_DURATION) {
+      result.splice(i, 1, sliceClip(c, c.start, time), sliceClip(c, time, c.start + c.duration, { id: uid() }));
+    }
+    return result;
   }
   // Prefix maxima keep binary search valid even when later words end earlier.
   function wordIndex(list) {
@@ -2340,7 +2474,7 @@
     const allowedTracks=validTrackIds(p);
     const clipIds=new Set();
     for(const c of p.clips){
-      if(typeof c.id!=='string'||!c.id||clipIds.has(c.id)||![c.start,c.duration,c.sourceStart,c.track].every(Number.isFinite)||c.start<0||c.duration<=0||c.sourceStart<0||!Number.isInteger(c.track)||!allowedTracks.has(c.track))throw Error('Invalid timeline segment.');
+      if(typeof c.id!=='string'||!c.id||clipIds.has(c.id)||!Number.isFinite(c.start)||!Number.isFinite(c.duration)||!Number.isFinite(c.sourceStart)||c.start<0||c.duration<=0||c.sourceStart<0||!Number.isInteger(c.track)||!allowedTracks.has(c.track))throw Error('Invalid timeline segment.');
       clipIds.add(c.id);
       if(c.kind==='silence'){if(c.sourceStart!==0)throw Error('Invalid silence segment.');}
       else if(!sources.has(c.sourceId)||c.sourceStart+c.duration>sources.get(c.sourceId).duration+.05)throw Error('Invalid timeline segment.');
@@ -2348,19 +2482,30 @@
       if(c.manualPosition!==undefined&&typeof c.manualPosition!=='boolean')throw Error('Invalid timeline segment.');
       if(c.muted!==undefined&&typeof c.muted!=='boolean')throw Error('Invalid timeline segment.');
       if(c.starred!==undefined&&typeof c.starred!=='boolean')throw Error('Invalid timeline segment.');
-      if(['fadeIn','fadeOut'].some(key=>c[key]!==undefined&&(!Number.isFinite(c[key])||c[key]<0||c[key]>c.duration+EPS)))throw Error('Invalid segment fade.');
+      if(c.fadeIn!==undefined&&(!Number.isFinite(c.fadeIn)||c.fadeIn<0||c.fadeIn>c.duration+EPS))throw Error('Invalid segment fade.');
+      if(c.fadeOut!==undefined&&(!Number.isFinite(c.fadeOut)||c.fadeOut<0||c.fadeOut>c.duration+EPS))throw Error('Invalid segment fade.');
       if((c.fadeIn||0)+(c.fadeOut||0)>c.duration+EPS)throw Error('Segment fades exceed its duration.');
     }
     if(isSyncLocked(p)){
       const tracks=projectTracks(p);
       const collapsed=Array.isArray(p.sync?.collapsedRanges)?p.sync.collapsedRanges:[];
       const inserted=Array.isArray(p.sync?.insertedGaps)?p.sync.insertedGaps:[];
+      // Both lists have just been checked for order. Keep this index local
+      // to validation so even in-place mutations are verified on the next call.
+      const removed=[0],opened=[0];
+      for(const r of collapsed)removed.push(removed.at(-1)+(r.end-r.start));
+      for(const g of inserted)opened.push(opened.at(-1)+g.duration);
+      const byTrack=new Map();
+      for(const c of p.clips){
+        if(!byTrack.has(c.track))byTrack.set(c.track,[]);
+        byTrack.get(c.track).push(c);
+      }
       for(const t of tracks){
         if(t.role!=='speaker'&&t.role!=='reference')continue;
         if(!t.sourceId||!sources.has(t.sourceId)||typeof t.syncOffset!=='number'||!Number.isFinite(t.syncOffset)){
           throw Error('Sync-locked track is missing its synced source or offset.');
         }
-        const trackClips=p.clips.filter(c=>c.track===t.id).sort((a,b)=>a.start-b.start);
+        const trackClips=(byTrack.get(t.id)||[]).sort((a,b)=>a.start-b.start);
         let prevEnd=-Infinity;
         for(const c of trackClips){
           if(c.kind==='silence')throw Error('Silence clips cannot be inserted on sync-locked tracks.');
@@ -2368,13 +2513,33 @@
           if(c.manualPosition!==true){
             const masterStart=c.sourceStart+t.syncOffset;
             const masterEnd=masterStart+c.duration;
-            if(collapsed.some(r=>r.start<masterEnd-0.001&&r.end>masterStart+0.001)){
+            let lo=0,hi=collapsed.length;
+            while(lo<hi){
+              const mid=(lo+hi)>>1;
+              if(collapsed[mid].end<=masterStart)lo=mid+1;else hi=mid;
+            }
+            let cut=removed[lo],overlap=false;
+            // Validation allows up to EPS of overlap between consecutive cuts.
+            for(let i=lo;i<collapsed.length;i++){
+              const r=collapsed[i];
+              if(r.start>=masterStart&&r.start>=masterEnd-0.001)break;
+              if(r.start<masterStart)cut+=masterStart-r.start;
+              if(r.start<masterEnd-0.001&&r.end>masterStart+0.001){overlap=true;break;}
+            }
+            if(overlap){
               throw Error('Sync lock violation: clip timing overlaps a collapsed silence range.');
             }
-            if(inserted.some(g=>g.at>masterStart+0.001&&g.at<masterEnd-0.001)){
+            lo=0;hi=inserted.length;
+            while(lo<hi){
+              const mid=(lo+hi)>>1;
+              if(inserted[mid].at<=masterStart+EPS)lo=mid+1;else hi=mid;
+            }
+            let next=lo;
+            while(next<inserted.length&&inserted[next].at<=masterStart+0.001)next++;
+            if(next<inserted.length&&inserted[next].at<masterEnd-0.001){
               throw Error('Sync lock violation: clip straddles a synced opening gap.');
             }
-            const expectedStart=masterStart-collapsedBefore(collapsed,masterStart)+insertedBefore(inserted,masterStart);
+            const expectedStart=masterStart-cut+opened[lo];
             if(Math.abs(c.start-expectedStart)>0.001){
               throw Error('Sync lock violation: clip timing drifted from its synced track offset.');
             }
@@ -2391,6 +2556,6 @@
     }
     return p;
   }
-  const api={uid,MIN_CLIP_DURATION,DEFAULT_COLORS,DEFAULT_VOLUME_RAMP,magicFillerLabels,collapsedBefore,insertedBefore,masterToTimeline,syncedOpeningRanges,timelineToMasterPoint,regionMultiplierAt,trackGainAt,projectTracks,ensureProjectTracks,remapVolumeRegionsForRemovals,remapVolumeRegionsForGap,isFreeTrack,nextTrackId,ensureMusicTrack,buildSyncedTrackClips,deleteTrack,isSourceInUse,deleteSource,addMusicTrack,addSyncedVoiceTrack,setTrackGain,upsertTrackVolumeRegion,removeTrackVolumeRegion,isMultiSpeaker,isSyncLocked,isSyncedTrack,validTrackIds,assertSyncEditAllowed,trimSyncedPreRoll,collapseSyncedRanges,splitSpeakersAndOpenGap,findFillerOnlySilences,findCollapsibleEditGaps,createMultiSpeakerProject,renderableClips,renderableTracks,muteProjectRanges,deleteProjectRanges,normalizeClip,clipGain,normalizedClipGain,trimClip,placeOnFreeTrack,insertionPoint,moveClip,collectSegmentBoundaries,snapTimeToBoundaries,snapSegmentStart,setClipMuted,setClipStarred,slideClip,clipEdgeContext,snapSegmentEdge,resizeClipEdge,isSingleTrackProject,inPlaceSilenceTrackIds,canRemoveSilenceInPlace,findSingleTrackSilences,removeSingleTrackSilences,findInPlaceSilences,removeSilencesInPlace,pasteClip,insertSilence,duration,mergeRanges,deleteRanges,split,prepareTranscript,projectTranscriptClip,projectWords,wordIndex,wordsIn,sentences,labels,searchIndex,findIndexedMatches,findMatches,isMatchLocked,filterUnlockedMatches,setWordsLocked,mergeMatchProposals,exportSubtitles,searchable,validate};
+  const api={uid,MIN_CLIP_DURATION,DEFAULT_COLORS,DEFAULT_VOLUME_RAMP,magicFillerLabels,collapsedBefore,insertedBefore,masterToTimeline,syncedOpeningRanges,timelineToMasterPoint,regionMultiplierAt,trackGainAt,projectTracks,ensureProjectTracks,remapVolumeRegionsForRemovals,remapVolumeRegionsForGap,isFreeTrack,nextTrackId,ensureMusicTrack,buildSyncedTrackClips,deleteTrack,isSourceInUse,deleteSource,addMusicTrack,addSyncedVoiceTrack,setTrackGain,upsertTrackVolumeRegion,removeTrackVolumeRegion,isMultiSpeaker,isSyncLocked,isSyncedTrack,validTrackIds,assertSyncEditAllowed,trimSyncedPreRoll,collapseSyncedRanges,splitSpeakersAndOpenGap,findFillerOnlySilences,findCollapsibleEditGaps,createMultiSpeakerProject,renderableClips,renderableTracks,muteProjectRanges,deleteProjectRanges,normalizeClip,clipGain,normalizedClipGain,trimClip,placeOnFreeTrack,insertionPoint,moveClip,collectSegmentBoundaries,prepareScrub,prepareSlideDrag,snapTimeToBoundaries,snapSegmentStart,setClipMuted,setClipStarred,prepareEditorProject,editLockedSegment,slideClip,clipEdgeContext,prepareEdgeDrag,snapSegmentEdge,resizeClipEdge,isSingleTrackProject,inPlaceSilenceTrackIds,canRemoveSilenceInPlace,findSingleTrackSilences,removeSingleTrackSilences,findInPlaceSilences,removeSilencesInPlace,pasteClip,insertSilence,duration,mergeRanges,deleteRanges,split,prepareTranscript,projectTranscriptClip,projectWords,wordIndex,wordsIn,sentences,labels,searchIndex,findIndexedMatches,findMatches,isMatchLocked,filterUnlockedMatches,setWordsLocked,mergeMatchProposals,exportSubtitles,searchable,validate};
   if(typeof module!=='undefined')module.exports=api;else root.StudioCore=api;
 })(typeof window!=='undefined'?window:this);
