@@ -134,7 +134,7 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func application(_ sender: NSApplication, openFile filename: String) -> Bool {
         let url = URL(fileURLWithPath: filename)
-        let isProjectDir = FileManager.default.fileExists(atPath: url.appendingPathComponent("project.podcaststudio").path)
+        let isProjectDir = ProjectStore.isProjectDirectory(url)
         guard url.pathExtension.lowercased() == "podcaststudio" || isProjectDir else { return false }
         if pendingOperations > 0 {
             emit("error", ["message": "Finish or cancel the current operation before opening another project."])
@@ -162,6 +162,7 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         file.addItem(withTitle: StudioLanguage.text("Save Project"), action: #selector(saveCommand), keyEquivalent: "s")
         let saveAs = file.addItem(withTitle: StudioLanguage.text("Save Project As…"), action: #selector(saveAsCommand), keyEquivalent: "s"); saveAs.keyEquivalentModifierMask = [.command, .shift]
         file.addItem(withTitle: StudioLanguage.text("Reveal Project Folder"), action: #selector(revealProjectFolderCommand), keyEquivalent: "")
+        file.addItem(withTitle: StudioLanguage.text("Locate Missing Audio…"), action: #selector(relinkCommand), keyEquivalent: "")
         file.addItem(.separator())
         file.addItem(withTitle: StudioLanguage.text("Export Audio…"), action: #selector(exportCommand), keyEquivalent: "e")
         let editRoot = NSMenuItem(); menu.addItem(editRoot); editRoot.submenu = NSMenu(title: StudioLanguage.text("Edit"))
@@ -211,6 +212,7 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             NSWorkspace.shared.activateFileViewerSelecting([dir])
         }
     }
+    @objc private func relinkCommand() { emit("command", ["command": "relink"]) }
     @objc private func exportCommand() { emit("command", ["command": "export"]) }
     @objc private func undoCommand() { emit("command", ["command": "undo"]) }
     @objc private func redoCommand() { emit("command", ["command": "redo"]) }
@@ -304,6 +306,7 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 }
                 loadProject(url: URL(fileURLWithPath: path), id: id)
             case "preprocessAudio": preprocessAudio(id: id, payload: payload)
+            case "relinkSources": relinkSources(id: id, payload: payload)
             case "saveProject": saveProject(id: id, payload: payload)
             case "openProject": openProject(id: id)
             case "newProject": newProject(id: id)
@@ -526,26 +529,19 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             guard let self = self else { return }
             guard response == .OK, let url = panel.url else { self.resolve(id: id, result: ["cancelled": true]); return }
             do {
-                let targetDir = url.pathExtension.lowercased() == "podcaststudio" ? url.deletingPathExtension() : url
+                let targetDir = try ProjectStore.resolveSaveTargetDirectory(for: url)
                 let chosenName = targetDir.lastPathComponent
                 var updatedProject = project
                 if !chosenName.isEmpty {
                     updatedProject["name"] = chosenName
                 }
                 try ProjectStore.ensureSubdirectories(in: targetDir)
+                var remappedProcessedPaths = [String: String]()
                 if let oldDir = self.projectDirectoryURL,
                    oldDir.resolvingSymlinksInPath().standardizedFileURL != targetDir.resolvingSymlinksInPath().standardizedFileURL {
-                    let fm = FileManager.default
+                    try ProjectStore.copyProjectArtifacts(from: oldDir, to: targetDir)
                     let oldProcessedDir = oldDir.appendingPathComponent("cache/processed", isDirectory: true)
                     let newProcessedDir = targetDir.appendingPathComponent("cache/processed", isDirectory: true)
-                    if let processedFiles = try? fm.contentsOfDirectory(at: oldProcessedDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
-                        for srcFile in processedFiles {
-                            let dstFile = newProcessedDir.appendingPathComponent(srcFile.lastPathComponent)
-                            if !fm.fileExists(atPath: dstFile.path) {
-                                try fm.copyItem(at: srcFile, to: dstFile)
-                            }
-                        }
-                    }
                     let oldPrefix = oldProcessedDir.resolvingSymlinksInPath().standardizedFileURL.path + "/"
                     func remapProcessed(_ raw: String) -> String {
                         let std = URL(fileURLWithPath: raw).resolvingSymlinksInPath().standardizedFileURL.path
@@ -557,7 +553,11 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                     if var srcs = updatedProject["sources"] as? [[String: Any]] {
                         for i in srcs.indices {
                             if let p = srcs[i]["processedPath"] as? String, !p.isEmpty {
-                                srcs[i]["processedPath"] = remapProcessed(p)
+                                let remapped = remapProcessed(p)
+                                srcs[i]["processedPath"] = remapped
+                                if remapped != p, let sid = srcs[i]["id"] as? String {
+                                    remappedProcessedPaths[sid] = remapped
+                                }
                             }
                         }
                         updatedProject["sources"] = srcs
@@ -566,7 +566,11 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                        var perSource = ap["perSource"] as? [String: [String: Any]] {
                         for (sid, var info) in perSource {
                             if let p = info["processedPath"] as? String, !p.isEmpty {
-                                info["processedPath"] = remapProcessed(p)
+                                let remapped = remapProcessed(p)
+                                info["processedPath"] = remapped
+                                if remapped != p {
+                                    remappedProcessedPaths[sid] = remapped
+                                }
                             }
                             perSource[sid] = info
                         }
@@ -582,6 +586,9 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                     uiState: payload["uiState"] as? [String: Any],
                     forceWriteTranscripts: true
                 )
+                if !remappedProcessedPaths.isEmpty {
+                    result["remappedProcessedPaths"] = remappedProcessedPaths
+                }
                 self.projectDirectoryURL = targetDir
                 self.projectURL = targetDir.appendingPathComponent("project.podcaststudio")
                 self.dirty = false; self.window.isDocumentEdited = false
@@ -631,27 +638,72 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         resolve(id: id, result: ["project": project])
     }
 
+    private func relinkSources(id: Any, payload: [String: Any]) {
+        guard let sources = payload["sources"] as? [[String: Any]], !sources.isEmpty else {
+            resolve(id: id, result: ["cancelled": true])
+            return
+        }
+        let dir = projectDirectoryURL ?? (payload["directory"] as? String).map { URL(fileURLWithPath: $0, isDirectory: true) }
+        pendingOperations += 1
+        let panel = NSOpenPanel()
+        panel.title = StudioLanguage.text("Locate missing audio")
+        panel.prompt = StudioLanguage.text("Locate")
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [.folder, .audio, .movie]
+        if let startDir = dir?.deletingLastPathComponent() ?? dir,
+           FileManager.default.fileExists(atPath: startDir.path) {
+            panel.directoryURL = startDir
+        }
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard let self = self else { return }
+            guard response == .OK, !panel.urls.isEmpty else {
+                self.pendingOperations -= 1
+                self.resolve(id: id, result: ["cancelled": true])
+                return
+            }
+            let urls = panel.urls
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { DispatchQueue.main.async { self.pendingOperations -= 1 } }
+                let result = ProjectStore.relinkSources(sources: sources, in: dir, selectedURLs: urls)
+                self.resolve(id: id, result: result)
+            }
+        }
+    }
+
     private func loadProject(url: URL, id: Any?) {
-        do {
-            let loaded = try ProjectStore.load(url: url)
-            guard let project = loaded["project"] as? [String: Any] else {
-                throw StudioError.message("This file is not a valid Two Of Coins Studio project.")
+        audio.pause()
+        pendingOperations += 1
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            do {
+                let loaded = try ProjectStore.load(url: url)
+                guard let project = loaded["project"] as? [String: Any] else {
+                    throw StudioError.message("This file is not a valid Two Of Coins Studio project.")
+                }
+                try self.validateProject(project)
+                DispatchQueue.main.async {
+                    self.pendingOperations -= 1
+                    self.audio.pause()
+                    let pathStr = (loaded["path"] as? String) ?? url.path
+                    self.projectURL = URL(fileURLWithPath: pathStr)
+                    if let dirStr = loaded["directory"] as? String {
+                        self.projectDirectoryURL = URL(fileURLWithPath: dirStr, isDirectory: true)
+                        self.window.representedURL = self.projectDirectoryURL
+                    } else {
+                        self.projectDirectoryURL = nil
+                        self.window.representedURL = self.projectURL
+                    }
+                    self.dirty = false; self.window.isDocumentEdited = false
+                    if let id = id { self.resolve(id: id, result: loaded) } else { self.emit("projectOpened", loaded) }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.pendingOperations -= 1
+                    if let id = id { self.resolve(id: id, error: error) } else { self.emit("error", ["message": error.localizedDescription]) }
+                }
             }
-            try validateProject(project)
-            audio.pause()
-            let pathStr = (loaded["path"] as? String) ?? url.path
-            projectURL = URL(fileURLWithPath: pathStr)
-            if let dirStr = loaded["directory"] as? String {
-                projectDirectoryURL = URL(fileURLWithPath: dirStr, isDirectory: true)
-                window.representedURL = projectDirectoryURL
-            } else {
-                projectDirectoryURL = nil
-                window.representedURL = projectURL
-            }
-            dirty = false; window.isDocumentEdited = false
-            if let id = id { resolve(id: id, result: loaded) } else { emit("projectOpened", loaded) }
-        } catch {
-            if let id = id { resolve(id: id, error: error) } else { emit("error", ["message": error.localizedDescription]) }
         }
     }
 

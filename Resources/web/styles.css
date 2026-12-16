@@ -478,3 +478,8 @@ button.danger:hover:enabled{background:#a6443b;color:#fff}
 .transcript{overflow-anchor:none}
 /* Avoid a rounded canvas mask for each tiny slice during dense zooms. */
 .lane .clip.narrow:not(.selected){border-radius:0}
+.missing-media-banner{margin:0 0 10px;padding:9px 10px;background:#3a3122;border:1px solid #7d6234;border-radius:8px;display:flex;flex-direction:column;gap:7px;font-size:11px;color:#f3d79e}
+.missing-media-banner button{width:100%;padding:6px 8px;font-size:11px;background:#574527;border:1px solid #967741;color:#fff2d4;text-align:center}
+.missing-media-banner button:hover{background:#6b5530;color:#fff}
+.source.missing{border-color:#9b7433}
+.source-missing{font-size:9px;color:#f0c46c;margin-top:8px}

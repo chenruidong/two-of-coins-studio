@@ -11,7 +11,7 @@ const COLLAPSED_LANE_HEIGHT=40;
 let monitorState=new Map();
 let collapsedTracks=new Set();
 let transcriptHidden=false,sourceMenuId=null,pendingLaneClick=null;
-let projectDir=null,localVol=null,autoSaveTimer=null,pendingHistoryEntry=null,lastSyncDetails=null,recentProjects=[],lastSavedAt='',syncingHScroll=false,clipGainSnapshot=null;
+let projectDir=null,localVol=null,autoSaveTimer=null,pendingHistoryEntry=null,lastSyncDetails=null,recentProjects=[],lastSavedAt='',syncingHScroll=false,clipGainSnapshot=null,missingSourceIds=new Set(),autoSaveErrorNotified=false;
 let requestId=0,pending=new Map(),toastTimer,renderQueued=false,playbackEpoch=0,playPending=false,wantsPlayback=false,transcriptRevision=0;
 function native(action,payload={}) {if(!isNative)return Promise.reject(Error(L('Open the macOS app to use audio, transcription, and project files.')));return new Promise((resolve,reject)=>{const id=String(++requestId);pending.set(id,{resolve,reject});window.webkit.messageHandlers.studio.postMessage({id,action,payload});});}
 window.nativeResult=(id,result,error)=>{const p=pending.get(String(id));if(!p)return;pending.delete(String(id));if(error)p.reject(Error(typeof error==='string'?error:error.message||JSON.stringify(error)));else p.resolve(result);};
@@ -28,6 +28,7 @@ window.nativeEvent=(name,data)=>{
     if(data.command==='open'){openCurrentProject();return;}
     if(data.command==='save'){saveCurrentProject(false);return;}
     if(data.command==='saveAs'){saveCurrentProject(true);return;}
+    if(data.command==='relink'){relinkMissingAudio();return;}
     if(data.command==='export'){openExportDialog();return;}
     if(['undo','redo'].includes(data.command)&&document.activeElement?.matches('input,textarea')){document.execCommand(data.command);return;}
     if(data.command==='undo'){history(true);return;}
@@ -127,11 +128,18 @@ async function flushAutoSave(forceTranscripts=false){
         projectDir=res.directory;
         rememberSavedMedia(current,projectDir);
       }
+      autoSaveErrorNotified=false;
       lastSavedAt=formatClock(res.savedAt)||lastSavedAt;
       if(project===current)setDirty(false);
     }
     return res;
-  }catch(_){return null;}
+  }catch(e){
+    if(!autoSaveErrorNotified){
+      autoSaveErrorNotified=true;
+      toast('Auto-save failed: '+(e?.message||L('Check folder permissions or cloud sync.')));
+    }
+    return null;
+  }
 }
 async function ensureProjectDirForSources(){
   if(!isNative||projectDir)return projectDir;
@@ -493,12 +501,26 @@ function renderControls(){
   }else{$('exportMultiNotice').hidden=true;}
   $('exportReviewNotice').hidden=!pendingCuts;ui($('exportReviewNotice'),`Includes ${pendingCuts} pending cut${pendingCuts===1?'':'s'}. Approve or restore them in Cut review before exporting.`);
   $('exportConfirm').disabled=busy||pendingCuts>0;
+  if($('relinkAudioBtn'))$('relinkAudioBtn').disabled=busy||!project.sources.length;
   updateReviewPlayback();
+}
+function renderMissingMediaBanner(){
+  const banner=$('missingMediaBanner');
+  if(!banner)return;
+  const count=missingSourceIds.size;
+  banner.hidden=count===0;
+  if(count>0){
+    const textEl=$('missingMediaText');
+    if(textEl)ui(textEl,count===1?'1 missing audio file':`${count} missing audio files`);
+  }
+  const btn=$('relinkAudioBtn');
+  if(btn)btn.disabled=busy||!project.sources.length;
 }
 function renderSources(){
   ui($('sourceCount'),project.sources.length);
+  renderMissingMediaBanner();
   const multi=C.isMultiSpeaker(project),voiceTrack=tracksList().find(t=>t.role==='speaker'),musicTrack=tracksList().find(t=>t.role==='music');
-  $('sources').innerHTML=project.sources.map(s=>`<div class="source ${activeSource===s.id?'selected':''}" data-source="${escape(s.id)}"><div class="source-top"><span class="source-symbol">≋</span><div class="source-name"><b title="${escape(s.name)}">${escape(s.name)}</b><small>${fmt(s.duration)} · ${L(s.channels===1?'Mono':'Stereo')}</small></div></div><div class="source-controls">${multi?`<button data-add="${musicTrack?musicTrack.id:'music'}">${L('＋ Music')}</button>`:`<button data-add="${voiceTrack?voiceTrack.id:'voice'}">${L('＋ Voice')}</button><button data-add="${musicTrack?musicTrack.id:'music'}">${L('＋ Music')}</button>`}<button data-transcribe title="${escape(L('Transcribe this recording'))}">文</button></div>${s.words?.length?'<div class="source-transcribed">'+L('✓ Transcript ready')+'</div>':''}</div>`).join('');
+  $('sources').innerHTML=project.sources.map(s=>`<div class="source ${activeSource===s.id?'selected':''}${missingSourceIds.has(s.id)?' missing':''}" data-source="${escape(s.id)}"><div class="source-top"><span class="source-symbol">≋</span><div class="source-name"><b title="${escape(s.name)}">${escape(s.name)}</b><small>${fmt(s.duration)} · ${L(s.channels===1?'Mono':'Stereo')}</small></div></div><div class="source-controls">${multi?`<button data-add="${musicTrack?musicTrack.id:'music'}">${L('＋ Music')}</button>`:`<button data-add="${voiceTrack?voiceTrack.id:'voice'}">${L('＋ Voice')}</button><button data-add="${musicTrack?musicTrack.id:'music'}">${L('＋ Music')}</button>`}<button data-transcribe title="${escape(L('Transcribe this recording'))}">文</button></div>${missingSourceIds.has(s.id)?'<div class="source-missing">'+L('⚠ Audio file missing')+'</div>':''}${s.words?.length?'<div class="source-transcribed">'+L('✓ Transcript ready')+'</div>':''}</div>`).join('');
 }
 function laneY(track){return laneMetrics(track).top;}
 function timelineWidth(viewport=$('timelineScroll').clientWidth){return Math.max(viewport,Math.ceil((C.duration({clips:drag?.preview||project.clips})+Math.max(2,30/scale))*scale));}
@@ -1668,7 +1690,17 @@ function loadProject(r){
     localVol=null;selectedReviewId=null;sidebarMode=project.review?'review':'transcript';
     const state=loaded.uiState||{};
     speakerFilter=state.speakerFilter||'all';
-    if(Array.isArray(state.filterLabels))filterLabels=new Set(state.filterLabels);
+    filterLabels=Array.isArray(state.filterLabels)?new Set(state.filterLabels):new Set();
+    if($('search'))$('search').value='';
+    autoSaveErrorNotified=false;
+    if(Array.isArray(r.missingSourceIds)){
+      missingSourceIds=new Set(r.missingSourceIds);
+    }else if(Array.isArray(r.missingFiles)&&r.missingFiles.length){
+      const missingPaths=new Set(r.missingFiles);
+      missingSourceIds=new Set(loaded.sources.filter(s=>missingPaths.has(s.path)||missingPaths.has(s.name)).map(s=>s.id));
+    }else{
+      missingSourceIds=new Set();
+    }
     undoStack=[];redoStack=[];clearSelection();
     clipGainSnapshot=null;trackGainSnapshot=null;
     time=Number.isFinite(state.time)?state.time:0;
@@ -1681,7 +1713,9 @@ function loadProject(r){
     renderedTracksSignature='';renderedLabelsSignature='';
     setDirty(false);setFitScale();render();
     if(!project.sources.length&&!project.clips.length)refreshRecentProjects();
-    if(r.missingFiles?.length)toast('Missing source files: '+r.missingFiles.join(', ')+'. Restore them to their original locations.');
+    if(r.missingTranscripts?.length)toast('Some transcripts could not be loaded: '+r.missingTranscripts.join(', ')+'. Check that cloud files in transcripts/ have finished syncing.');
+    else if(r.missingFiles?.length)toast(`Missing audio files (${r.missingFiles.length}). Click "Locate missing audio…" to relink them.`);
+    else if(r.relocatedFiles?.length)toast(r.relocatedFiles.length===1?'Relocated 1 audio file automatically.':`Relocated ${r.relocatedFiles.length} audio files automatically.`);
     else if(r.missingProcessedCache)toast('Preprocessed audio cache is missing. Run Preprocess again if needed.');
   }catch(e){fail(e);}
 }
@@ -1778,7 +1812,25 @@ async function saveCurrentProject(saveAs=false){
     const r=await native('saveProject',{project,uiState:currentUiState(),historyEntry:pendingHistoryEntry,syncDetails:lastSyncDetails,saveAs});
     if(r&&!r.cancelled){
       if(r.directory)projectDir=r.directory;
-      if(r.name){project={...project,name:r.name};}
+      let nextProject=project;
+      if(r.name)nextProject={...nextProject,name:r.name};
+      if(r.remappedProcessedPaths&&typeof r.remappedProcessedPaths==='object'){
+        const remap=r.remappedProcessedPaths;
+        nextProject={
+          ...nextProject,
+          sources:nextProject.sources.map(s=>remap[s.id]?{...s,processedPath:remap[s.id]}:s)
+        };
+        if(nextProject.audioProcessing?.perSource){
+          const nextPerSource={...nextProject.audioProcessing.perSource};
+          for(const [sid,newPath] of Object.entries(remap)){
+            if(nextPerSource[sid])nextPerSource[sid]={...nextPerSource[sid],processedPath:newPath};
+          }
+          nextProject={...nextProject,audioProcessing:{...nextProject.audioProcessing,perSource:nextPerSource}};
+        }
+      }
+      project=nextProject;
+      if(projectDir)rememberSavedMedia(project,projectDir);
+      autoSaveErrorNotified=false;
       lastSavedAt=formatClock(r.savedAt)||lastSavedAt;
       pendingHistoryEntry=null;lastSyncDetails=null;
       setDirty(false);
@@ -1786,6 +1838,43 @@ async function saveCurrentProject(saveAs=false){
     }
   }catch(e){fail(e);}
 }
+async function relinkMissingAudio(){
+  if(busy||!project.sources.length)return;
+  try{
+    const r=await native('relinkSources',{sources:project.sources,directory:projectDir});
+    if(!r||r.cancelled)return;
+    const resolved=r.resolved||{};
+    const relinkedCount=Number(r.relinkedCount)||Object.keys(resolved).length;
+    if(relinkedCount>0){
+      project={
+        ...project,
+        sources:project.sources.map(s=>{
+          const patch=resolved[s.id];
+          if(!patch)return s;
+          const next={...s,path:patch.path};
+          if(patch.relativePath)next.relativePath=patch.relativePath;
+          if(patch.fileSize!=null)next.fileSize=patch.fileSize;
+          if(patch.modifiedAt)next.modifiedAt=patch.modifiedAt;
+          if(Array.isArray(patch.peaks)&&patch.peaks.length)next.peaks=patch.peaks;
+          return next;
+        })
+      };
+      missingSourceIds=new Set(Array.isArray(r.remainingMissingIds)?r.remainingMissingIds:[]);
+      cutActivityCache.clear();
+      setDirty(true);
+      render();
+      scheduleAutoSave(true);
+      if(missingSourceIds.size===0){
+        toast(relinkedCount===1?'Relinked 1 audio file.':`Relinked ${relinkedCount} audio files.`);
+      }else{
+        toast(`Relinked ${relinkedCount} audio files; ${missingSourceIds.size} still missing.`);
+      }
+    }else{
+      toast('No matching audio files were found in the selected location.');
+    }
+  }catch(e){fail(e);}
+}
+if($('relinkAudioBtn'))$('relinkAudioBtn').onclick=relinkMissingAudio;
 $('recentProjectsList').onclick=async e=>{
   const btn=e.target.closest('[data-recent-path]');if(!btn||busy)return;
   try{stop();const r=await native('openProjectAtPath',{path:btn.dataset.recentPath});if(r)loadProject(r);}catch(e){fail(e);}

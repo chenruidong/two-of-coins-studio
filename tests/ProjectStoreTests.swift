@@ -198,6 +198,127 @@ import Foundation
         assert(legacyLoaded["directory"] == nil)
         assert((legacyLoaded["missingFiles"] as? [String])?.isEmpty == true)
 
-        print("PASS: ProjectStore directory structure, pointer-only manifest, transcripts, sync, audio-processing, jsonl history, peak regeneration, recent list, and legacy load.")
+        // 2. Renamed / cloud-conflict manifest (e.g. " B.podcaststudio") still hydrates transcripts, peaks, audio-processing, history
+        let renamedDir = root.appendingPathComponent("renamed-project", isDirectory: true)
+        try ProjectStore.copyProjectArtifacts(from: dir1, to: renamedDir)
+        let renamedManifest = renamedDir.appendingPathComponent(" B.podcaststudio")
+        try fm.copyItem(at: manifestURL, to: renamedManifest)
+        assert(ProjectStore.isProjectDirectory(renamedDir), "isProjectDirectory should detect renamed .podcaststudio")
+        let loadedRenamedFile = try ProjectStore.load(url: renamedManifest)
+        assert((loadedRenamedFile["directory"] as? String) == renamedDir.path, "Renamed manifest should hydrate parent directory")
+        let renamedSources = (loadedRenamedFile["project"] as! [String: Any])["sources"] as! [[String: Any]]
+        assert((renamedSources[0]["words"] as? [[String: Any]])?.count == 1, "Transcript should load for renamed manifest")
+        assert((renamedSources[0]["peaks"] as? [Any])?.isEmpty == false, "Peaks should load for renamed manifest")
+        assert((loadedRenamedFile["history"] as? [[String: Any]])?.count == 4, "History should be copied and loaded")
+        let loadedRenamedDir = try ProjectStore.load(url: renamedDir)
+        assert(URL(fileURLWithPath: loadedRenamedDir["path"] as! String).resolvingSymlinksInPath().standardizedFileURL == renamedManifest.resolvingSymlinksInPath().standardizedFileURL, "Opening folder should find renamed manifest")
+
+        // 3. Saving next to audio stores relativePath; moving whole folder tree (simulating cross-Mac Google Drive) auto-resolves
+        let driveA = root.appendingPathComponent("MacA/My Drive/EP01", isDirectory: true)
+        let driveAProj = driveA.appendingPathComponent("EP01 EDITOR", isDirectory: true)
+        try fm.createDirectory(at: driveA, withIntermediateDirectories: true)
+        let aliceA = driveA.appendingPathComponent("Alice.wav")
+        try writeDummyWav(url: aliceA, seconds: 1.5)
+        let nearProject: [String: Any] = [
+            "version": 3, "name": "EP01 EDITOR", "mode": "single",
+            "sources": [[
+                "id": "s_near", "name": "Alice.wav", "path": aliceA.path,
+                "duration": 1.5, "sampleRate": 16_000, "channels": 1,
+                "peaks": [0.1, 0.4, 0.2],
+                "transcriptionModel": "large-v3",
+                "words": [["id": "w0", "text": "Hi", "start": 0.1, "end": 0.3]]
+            ]],
+            "clips": [["id": "c0", "sourceId": "s_near", "sourceStart": 0.0, "duration": 1.5, "start": 0.0, "track": 0]]
+        ]
+        _ = try ProjectStore.save(project: nearProject, to: driveAProj, forceWriteTranscripts: true)
+        let savedNearManifest = try JSONSerialization.jsonObject(with: Data(contentsOf: driveAProj.appendingPathComponent("project.podcaststudio"))) as! [String: Any]
+        let savedNearSources = savedNearManifest["sources"] as! [[String: Any]]
+        assert((savedNearSources[0]["relativePath"] as? String) == "../Alice.wav", "Expected ../Alice.wav, got \(String(describing: savedNearSources[0]["relativePath"]))")
+
+        // Move folder tree to simulated MacB Google Drive shortcut path
+        let driveB = root.appendingPathComponent("MacB/.shortcut-targets-by-id/abc123/EP01", isDirectory: true)
+        try fm.createDirectory(at: driveB.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.moveItem(at: driveA, to: driveB)
+        let driveBProj = driveB.appendingPathComponent("EP01 EDITOR", isDirectory: true)
+        let loadedOnMacB = try ProjectStore.load(url: driveBProj)
+        assert((loadedOnMacB["missingFiles"] as? [String])?.isEmpty == true, "Should auto-resolve via relativePath on MacB")
+        let relocatedB = loadedOnMacB["relocatedFiles"] as? [[String: Any]] ?? []
+        assert(relocatedB.count == 1, "Expected 1 relocated file on MacB")
+        let macBSources = (loadedOnMacB["project"] as! [String: Any])["sources"] as! [[String: Any]]
+        assert(URL(fileURLWithPath: macBSources[0]["path"] as! String).resolvingSymlinksInPath().standardizedFileURL == driveB.appendingPathComponent("Alice.wav").resolvingSymlinksInPath().standardizedFileURL)
+
+        // 4. Legacy v3.4.2 manifest WITHOUT relativePath still auto-resolves from parent dir + fileSize match
+        var noRelManifest = try JSONSerialization.jsonObject(with: Data(contentsOf: driveBProj.appendingPathComponent("project.podcaststudio"))) as! [String: Any]
+        var noRelSrcs = noRelManifest["sources"] as! [[String: Any]]
+        noRelSrcs[0].removeValue(forKey: "relativePath")
+        noRelManifest["sources"] = noRelSrcs
+        try JSONSerialization.data(withJSONObject: noRelManifest, options: [.prettyPrinted]).write(to: driveBProj.appendingPathComponent("project.podcaststudio"))
+        let loadedNoRel = try ProjectStore.load(url: driveBProj)
+        assert((loadedNoRel["missingFiles"] as? [String])?.isEmpty == true, "Should auto-resolve parent dir even without relativePath")
+        assert(URL(fileURLWithPath: ((loadedNoRel["project"] as! [String: Any])["sources"] as! [[String: Any]])[0]["path"] as! String).resolvingSymlinksInPath().standardizedFileURL == driveB.appendingPathComponent("Alice.wav").resolvingSymlinksInPath().standardizedFileURL)
+
+        // 5. Saving while source is missing preserves fileSize, modifiedAt, and relativePath; relinkSources resolves from chosen folder
+        let isolatedProj = root.appendingPathComponent("isolated-copy", isDirectory: true)
+        try ProjectStore.copyProjectArtifacts(from: driveBProj, to: isolatedProj)
+        try fm.copyItem(at: driveBProj.appendingPathComponent("project.podcaststudio"), to: isolatedProj.appendingPathComponent("project.podcaststudio"))
+        let loadedMissing = try ProjectStore.load(url: isolatedProj)
+        assert((loadedMissing["missingFiles"] as? [String])?.count == 1)
+        assert((loadedMissing["missingSourceIds"] as? [String]) == ["s_near"])
+        let missingProjObj = loadedMissing["project"] as! [String: Any]
+        _ = try ProjectStore.save(project: missingProjObj, to: isolatedProj)
+        let resavedMissing = try JSONSerialization.jsonObject(with: Data(contentsOf: isolatedProj.appendingPathComponent("project.podcaststudio"))) as! [String: Any]
+        let resavedSrc = (resavedMissing["sources"] as! [[String: Any]])[0]
+        assert(resavedSrc["fileSize"] != nil, "fileSize must be preserved when saving while source is missing")
+        let relinkRes = ProjectStore.relinkSources(
+            sources: missingProjObj["sources"] as! [[String: Any]],
+            in: isolatedProj,
+            selectedURLs: [driveB]
+        )
+        assert((relinkRes["relinkedCount"] as? Int) == 1)
+        assert((relinkRes["remainingMissingIds"] as? [String])?.isEmpty == true)
+
+        // 6. Corrupted or missing transcript for a transcribed source reports missingTranscripts/warnings
+        let corruptProj = root.appendingPathComponent("corrupt-transcript", isDirectory: true)
+        try ProjectStore.copyProjectArtifacts(from: driveBProj, to: corruptProj)
+        try fm.copyItem(at: driveBProj.appendingPathComponent("project.podcaststudio"), to: corruptProj.appendingPathComponent("project.podcaststudio"))
+        try Data("not valid json{".utf8).write(to: corruptProj.appendingPathComponent("transcripts/s_near.json"))
+        let loadedCorrupt = try ProjectStore.load(url: corruptProj)
+        assert((loadedCorrupt["missingTranscripts"] as? [String])?.count == 1, "Corrupt transcript must be reported")
+        assert((loadedCorrupt["warnings"] as? [String])?.isEmpty == false, "Corrupt transcript must emit warning")
+
+        // 7. Save As target directory safety & stale processedPath self-healing
+        let resolvedFromExistingManifest = try ProjectStore.resolveSaveTargetDirectory(for: renamedManifest)
+        assert(resolvedFromExistingManifest.standardizedFileURL == renamedDir.standardizedFileURL, "Selecting existing .podcaststudio should target its project folder, not nest")
+        var blockedNonProjectFolder = false
+        do {
+            _ = try ProjectStore.resolveSaveTargetDirectory(for: driveB.appendingPathExtension("podcaststudio"))
+        } catch {
+            blockedNonProjectFolder = true
+        }
+        assert(blockedNonProjectFolder, "Should refuse to strip .podcaststudio into an existing non-empty audio folder")
+
+        // Stale absolute processedPath pointing to another folder self-heals when local cache/processed/<file> exists
+        let staleProcDir = root.appendingPathComponent("stale-proc", isDirectory: true)
+        try ProjectStore.copyProjectArtifacts(from: dir1, to: staleProcDir)
+        var staleProj = project
+        var staleAP = staleProj["audioProcessing"] as! [String: Any]
+        staleAP["perSource"] = ["sp0": ["processedPath": "/Users/other-mac/old-dir/cache/processed/sp0.wav", "measuredLufs": -24.0]]
+        staleProj["audioProcessing"] = staleAP
+        _ = try ProjectStore.save(project: staleProj, to: staleProcDir)
+        let savedStaleAP = try JSONSerialization.jsonObject(with: Data(contentsOf: staleProcDir.appendingPathComponent("audio-processing.json"))) as! [String: Any]
+        let savedStalePerSrc = (savedStaleAP["preprocessing"] as! [String: Any])["perSource"] as! [String: [String: Any]]
+        assert((savedStalePerSrc["sp0"]?["processedPath"] as? String) == "cache/processed/sp0.wav", "Save should relativize stale processedPath when local cache exists")
+        // Also test load-time self-healing when manifest itself has an old absolute processedPath
+        var rawStaleManifest = try JSONSerialization.jsonObject(with: Data(contentsOf: staleProcDir.appendingPathComponent("project.podcaststudio"))) as! [String: Any]
+        var rawAP = rawStaleManifest["audioProcessing"] as! [String: Any]
+        rawAP["perSource"] = ["sp0": ["processedPath": "/Users/other-mac/old-dir/cache/processed/sp0.wav", "measuredLufs": -24.0]]
+        rawStaleManifest["audioProcessing"] = rawAP
+        try JSONSerialization.data(withJSONObject: rawStaleManifest).write(to: staleProcDir.appendingPathComponent("project.podcaststudio"))
+        let healedLoaded = try ProjectStore.load(url: staleProcDir)
+        assert((healedLoaded["missingProcessedCache"] as? Bool) == false, "Load should self-heal stale absolute processedPath from local cache/processed/")
+        let healedSrcs = (healedLoaded["project"] as! [String: Any])["sources"] as! [[String: Any]]
+        assert((healedSrcs[0]["processedPath"] as? String) == staleProcDir.appendingPathComponent("cache/processed/sp0.wav").path)
+
+        print("PASS: ProjectStore directory structure, renamed manifests, relative/parent path resolution, relinking, Save As safety, cloud transcript warnings, stale processedPath self-healing, recent list, and legacy load.")
     }
 }
