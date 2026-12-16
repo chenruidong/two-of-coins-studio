@@ -1117,6 +1117,16 @@ final class AudioEngine {
         var speedEvents = [[String: Any]]()
         speedEngine.eventHandler = { name, event in if name == "playback" { speedEvents.append(event) } }
         let longSilence: [String: Any] = ["sources": [], "clips": [["kind": "silence", "start": 0, "duration": 6.0, "track": 0]], "playbackId": "speed-check"]
+        let waitForClockStart: () -> Double = {
+            let deadline = Date().addingTimeInterval(2.0)
+            while Date() < deadline {
+                if let t = speedEvents.reversed().first(where: { ($0["playing"] as? Bool) == true && (($0["time"] as? Double) ?? 0) > 0.001 })?["time"] as? Double {
+                    return t
+                }
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            }
+            return 0
+        }
         for testRate in [0.5, 1.2, 2.0] {
             speedEvents.removeAll()
             var req = longSilence
@@ -1126,15 +1136,17 @@ final class AudioEngine {
             guard abs(((reply["rate"] as? Double) ?? 0) - testRate) < 1e-4 else {
                 throw StudioError.message("Self-test: playback did not report requested rate \(testRate).")
             }
+            let startTime = waitForClockStart()
             RunLoop.current.run(until: Date().addingTimeInterval(0.35))
             let playingEvents = speedEvents.filter { ($0["playing"] as? Bool) == true }
             let lastTime = (playingEvents.last?["time"] as? Double) ?? 0
-            // Expected media time after ~0.35s wall-clock (allowing initial seek overhead):
+            let delta = lastTime - startTime
+            // Expected media time delta over ~0.35s wall-clock once audio clock starts:
             // 0.5x -> ~0.12-0.25s, 1.2x -> ~0.30-0.55s, 2.0x -> ~0.50-0.95s
             let minExpected = testRate * 0.15
             let maxExpected = testRate * 0.55
-            guard playingEvents.count >= 3, lastTime >= minExpected, lastTime <= maxExpected else {
-                throw StudioError.message("Self-test: timeline clock at \(testRate)x out of sync (events=\(playingEvents.count), time=\(lastTime), expected \(minExpected)...\(maxExpected)).")
+            guard playingEvents.count >= 3, startTime > 0, delta >= minExpected, delta <= maxExpected else {
+                throw StudioError.message("Self-test: timeline clock at \(testRate)x out of sync (events=\(playingEvents.count), start=\(startTime), time=\(lastTime), delta=\(delta), expected \(minExpected)...\(maxExpected)).")
             }
         }
         // Test live setRate while playing
@@ -1142,6 +1154,7 @@ final class AudioEngine {
         var liveReq = longSilence
         liveReq["rate"] = 0.75
         _ = try speedEngine.play(payload: liveReq)
+        _ = waitForClockStart()
         RunLoop.current.run(until: Date().addingTimeInterval(0.18))
         let liveReply = speedEngine.setRate(rate: 1.5)
         guard abs(((liveReply["rate"] as? Double) ?? 0) - 1.5) < 1e-4 else {
