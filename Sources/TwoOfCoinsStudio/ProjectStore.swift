@@ -4,7 +4,7 @@ import Foundation
 /// ~/two-of-coins-studio/projects/<project_slug>/ without copying raw audio files.
 enum ProjectStore {
     static let schemaVersion = "3.1.0"
-    static let studioVersion = "3.8.4"
+    static let studioVersion = "3.8.5"
 
     static var baseDirectory: URL {
         if let override = ProcessInfo.processInfo.environment["TWOOFCOINS_PROJECTS_DIR"], !override.isEmpty {
@@ -22,6 +22,32 @@ enum ProjectStore {
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return f
     }()
+
+    private struct FileStamp: Equatable {
+        let size: Int64
+        let mtime: TimeInterval
+    }
+    private struct TranscriptMeta {
+        let stamp: FileStamp
+        let count: Int
+        let model: String?
+        let locked: [Int]
+    }
+    private static let cacheLock = NSLock()
+    private static var historyCountCache = [String: (stamp: FileStamp, count: Int)]()
+    private static var createdAtCache = [String: String]()
+    private static var transcriptMetaCache = [String: TranscriptMeta]()
+
+    private static func fileStamp(at url: URL) -> FileStamp? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = (attrs[.size] as? NSNumber)?.int64Value else { return nil }
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return FileStamp(size: size, mtime: mtime)
+    }
+
+    private static func cacheKey(for url: URL) -> String {
+        url.resolvingSymlinksInPath().standardizedFileURL.path
+    }
 
     static func nowISO() -> String {
         isoFormatter.string(from: Date())
@@ -491,8 +517,25 @@ enum ProjectStore {
         let fm = FileManager.default
         let now = nowISO()
         let manifestURL = directory.appendingPathComponent("project.podcaststudio")
-        let existingManifest = readJSON(at: manifestURL)
-        let createdAt = (existingManifest?["createdAt"] as? String) ?? (project["createdAt"] as? String) ?? now
+        let manifestKey = cacheKey(for: manifestURL)
+        let cachedCreatedAt: String? = {
+            cacheLock.lock()
+            defer { cacheLock.unlock() }
+            return createdAtCache[manifestKey]
+        }()
+        let createdAt: String
+        if let existing = (project["createdAt"] as? String), !existing.isEmpty {
+            createdAt = existing
+        } else if let cached = cachedCreatedAt, !cached.isEmpty {
+            createdAt = cached
+        } else if let existingManifest = readJSON(at: manifestURL), let existing = existingManifest["createdAt"] as? String, !existing.isEmpty {
+            createdAt = existing
+        } else {
+            createdAt = now
+        }
+        cacheLock.lock()
+        createdAtCache[manifestKey] = createdAt
+        cacheLock.unlock()
 
         let rawSources = project["sources"] as? [[String: Any]] ?? []
         var pointerSources = [[String: Any]]()
@@ -564,13 +607,33 @@ enum ProjectStore {
             // Persist transcripts per speaker/source in transcripts/<sourceId>.json
             if let words = source["words"] as? [[String: Any]], !words.isEmpty {
                 let tURL = directory.appendingPathComponent("transcripts/\(sourceId).json")
-                let existingTranscript = readJSON(at: tURL)
-                let existingWords = existingTranscript?["words"] as? [[String: Any]]
-                let existingCount = existingWords?.count ?? -1
-                let existingModel = existingTranscript?["model"] as? String
+                let tKey = cacheKey(for: tURL)
                 let newModel = source["transcriptionModel"] as? String
-                let existingLocked = existingWords?.enumerated().compactMap { ($0.element["locked"] as? Bool) == true ? $0.offset : nil } ?? []
                 let newLocked = words.enumerated().compactMap { ($0.element["locked"] as? Bool) == true ? $0.offset : nil }
+                var existingCount = -1
+                var existingModel: String? = nil
+                var existingLocked = [Int]()
+                let currentStamp = fileStamp(at: tURL)
+                let cachedMeta: TranscriptMeta? = {
+                    cacheLock.lock()
+                    defer { cacheLock.unlock() }
+                    return transcriptMetaCache[tKey]
+                }()
+                if let currentStamp, let cachedMeta, cachedMeta.stamp == currentStamp {
+                    existingCount = cachedMeta.count
+                    existingModel = cachedMeta.model
+                    existingLocked = cachedMeta.locked
+                } else if let existingTranscript = readJSON(at: tURL) {
+                    let existingWords = existingTranscript["words"] as? [[String: Any]]
+                    existingCount = existingWords?.count ?? -1
+                    existingModel = existingTranscript["model"] as? String
+                    existingLocked = existingWords?.enumerated().compactMap { ($0.element["locked"] as? Bool) == true ? $0.offset : nil } ?? []
+                    if let currentStamp {
+                        cacheLock.lock()
+                        transcriptMetaCache[tKey] = TranscriptMeta(stamp: currentStamp, count: existingCount, model: existingModel, locked: existingLocked)
+                        cacheLock.unlock()
+                    }
+                }
                 let lockChanged = existingLocked != newLocked
                 if forceWriteTranscripts || lockChanged || existingCount != words.count || existingModel != newModel || ["transcribe", "magic_edit", "lock_words", "unlock_words"].contains(actionName ?? "") {
                     var tDoc: [String: Any] = [
@@ -583,6 +646,11 @@ enum ProjectStore {
                     ]
                     if let newModel { tDoc["model"] = newModel }
                     try writeJSON(tDoc, to: tURL)
+                    if let newStamp = fileStamp(at: tURL) {
+                        cacheLock.lock()
+                        transcriptMetaCache[tKey] = TranscriptMeta(stamp: newStamp, count: words.count, model: newModel, locked: newLocked)
+                        cacheLock.unlock()
+                    }
                 }
             }
         }
@@ -698,28 +766,40 @@ enum ProjectStore {
         try writeJSON(manifest, to: manifestURL)
 
         // Append step-by-step edit history to history.jsonl
+        let historyURL = directory.appendingPathComponent("history.jsonl")
         var historyCount = existingHistoryCount(in: directory)
         if let entry = historyEntry {
             historyCount += 1
-            var compactState: [String: Any] = [
-                "name": manifest["name"] ?? "Untitled episode",
-                "mode": manifest["mode"] ?? "single",
-                "clips": manifest["clips"] ?? []
+            let action = (entry["action"] as? String) ?? "edit"
+            let clipsArray = (manifest["clips"] as? [Any]) ?? []
+            let milestoneActions: Set<String> = [
+                "import", "magic_edit", "sync", "remove_silence", "remove_silence_in_place",
+                "collapse_dead_air", "delete_source", "preprocess", "review", "split_open_gap"
             ]
-            if let tracks = manifest["tracks"] { compactState["tracks"] = tracks }
-            if let sync = manifest["sync"] { compactState["sync"] = sync }
-            if let review = manifest["review"] { compactState["review"] = review }
-            if let ap = manifest["audioProcessing"] { compactState["audioProcessing"] = ap }
+            let includeFullState = clipsArray.count <= 500 || historyCount == 1 || (historyCount % 50 == 0) || milestoneActions.contains(action)
 
             var record: [String: Any] = [
                 "seq": historyCount,
                 "timestamp": (entry["timestamp"] as? String) ?? now,
-                "action": (entry["action"] as? String) ?? "edit",
-                "summary": (entry["summary"] as? String) ?? "Edit",
-                "state": compactState
+                "action": action,
+                "summary": (entry["summary"] as? String) ?? "Edit"
             ]
+            if includeFullState {
+                var compactState: [String: Any] = [
+                    "name": manifest["name"] ?? "Untitled episode",
+                    "mode": manifest["mode"] ?? "single",
+                    "clips": clipsArray
+                ]
+                if let tracks = manifest["tracks"] { compactState["tracks"] = tracks }
+                if let sync = manifest["sync"] { compactState["sync"] = sync }
+                if let review = manifest["review"] { compactState["review"] = review }
+                if let ap = manifest["audioProcessing"] { compactState["audioProcessing"] = ap }
+                record["state"] = compactState
+            } else {
+                record["clipCount"] = clipsArray.count
+            }
             if let details = entry["details"] { record["details"] = details }
-            try appendHistoryLine(record, to: directory.appendingPathComponent("history.jsonl"))
+            try appendHistoryLine(record, to: historyURL, newCount: historyCount)
         }
 
         recordRecentProject(directory: directory)
@@ -731,36 +811,161 @@ enum ProjectStore {
         ]
     }
 
-    private static func existingHistoryCount(in directory: URL) -> Int {
-        let url = directory.appendingPathComponent("history.jsonl")
-        guard let data = try? Data(contentsOf: url), let str = String(data: data, encoding: .utf8) else { return 0 }
-        return str.split(separator: "\n", omittingEmptySubsequences: true).count
+    private static func cacheHistoryCount(_ count: Int, for url: URL) {
+        guard let stamp = fileStamp(at: url) else { return }
+        let key = cacheKey(for: url)
+        cacheLock.lock()
+        historyCountCache[key] = (stamp, count)
+        cacheLock.unlock()
     }
 
-    private static func appendHistoryLine(_ record: [String: Any], to url: URL) throws {
+    private static func countNewlinesStreaming(at url: URL) -> Int {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return 0 }
+        defer { try? handle.close() }
+        var lines = 0
+        var lastByte: UInt8 = 0x0A
+        var lineHasBytes = false
+        let chunkSize = 256 * 1024
+        while true {
+            guard let chunk = try? handle.read(upToCount: chunkSize), !chunk.isEmpty else { break }
+            chunk.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+                let n = rawBuf.count
+                for i in 0..<n {
+                    let b = base[i]
+                    if b == 0x0A {
+                        if lineHasBytes {
+                            lines += 1
+                            lineHasBytes = false
+                        }
+                    } else {
+                        lineHasBytes = true
+                    }
+                    lastByte = b
+                }
+            }
+        }
+        if lineHasBytes && lastByte != 0x0A { lines += 1 }
+        return lines
+    }
+
+    private static func readTailHistoryLines(at url: URL, fileSize: Int64, maxLines: Int, maxScanBytes: Int64 = 24 * 1024 * 1024) -> [Data] {
+        guard fileSize > 0, let handle = try? FileHandle(forReadingFrom: url) else { return [] }
+        defer { try? handle.close() }
+        let step: Int64 = 1024 * 1024
+        var scanBytes: Int64 = 0
+        var offset = fileSize
+        var chunks = [Data]()
+        var foundLines = 0
+        while offset > 0 && scanBytes < maxScanBytes {
+            let toRead = min(step, offset)
+            offset -= toRead
+            scanBytes += toRead
+            do {
+                try handle.seek(toFileOffset: UInt64(offset))
+                guard let chunk = try handle.read(upToCount: Int(toRead)), !chunk.isEmpty else { break }
+                chunks.append(chunk)
+                chunk.withUnsafeBytes { rawBuf in
+                    guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+                    for i in 0..<rawBuf.count where base[i] == 0x0A {
+                        foundLines += 1
+                    }
+                }
+                // Need maxLines + 1 newlines to guarantee maxLines complete lines if we didn't reach offset 0
+                if foundLines >= maxLines + 2 { break }
+            } catch {
+                break
+            }
+        }
+        guard !chunks.isEmpty else { return [] }
+        var combined = Data()
+        combined.reserveCapacity(chunks.reduce(0) { $0 + $1.count })
+        for chunk in chunks.reversed() { combined.append(chunk) }
+
+        var ranges = [Range<Int>]()
+        combined.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+            let n = rawBuf.count
+            var start = 0
+            // If we started mid-file, discard the leading partial line before the first newline.
+            if offset > 0 {
+                while start < n && base[start] != 0x0A { start += 1 }
+                if start < n { start += 1 }
+            }
+            var cur = start
+            for i in start..<n {
+                if base[i] == 0x0A {
+                    if i > cur { ranges.append(cur..<i) }
+                    cur = i + 1
+                }
+            }
+            if cur < n { ranges.append(cur..<n) }
+        }
+        return ranges.suffix(maxLines).map { combined.subdata(in: $0) }
+    }
+
+    private static func existingHistoryCount(in directory: URL) -> Int {
+        let url = directory.appendingPathComponent("history.jsonl")
+        guard let stamp = fileStamp(at: url), stamp.size > 0 else { return 0 }
+        let key = cacheKey(for: url)
+        cacheLock.lock()
+        if let cached = historyCountCache[key], cached.stamp == stamp {
+            cacheLock.unlock()
+            return cached.count
+        }
+        cacheLock.unlock()
+
+        let count: Int
+        if stamp.size > 1024 * 1024,
+           let lastLine = readTailHistoryLines(at: url, fileSize: stamp.size, maxLines: 1, maxScanBytes: 8 * 1024 * 1024).last,
+           let meta = extractTopLevelHistoryMeta(from: lastLine),
+           let seq = (meta["seq"] as? NSNumber)?.intValue, seq > 0 {
+            count = seq
+        } else {
+            count = countNewlinesStreaming(at: url)
+        }
+        cacheHistoryCount(count, for: url)
+        return count
+    }
+
+    private static func appendHistoryLine(_ record: [String: Any], to url: URL, newCount: Int) throws {
         let data = try JSONSerialization.data(withJSONObject: record, options: [.sortedKeys])
         var line = data
         line.append(0x0A)
         let fm = FileManager.default
         if !fm.fileExists(atPath: url.path) {
             try line.write(to: url, options: .atomic)
+            cacheHistoryCount(newCount, for: url)
             return
         }
-        // Prefer atomic read-append-write so cloud-synced folders (Google Drive / iCloud)
-        // never suffer partial FileHandle writes or lock errors; fall back only for huge logs.
+        // Use atomic read-append-write only for small logs (<= 1 MB); for larger logs,
+        // append directly so edits stay O(lineSize) instead of rewriting multi-MB history.
         let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
-        if size <= 20 * 1024 * 1024, var existing = try? Data(contentsOf: url) {
+        if size <= 1 * 1024 * 1024, var existing = try? Data(contentsOf: url) {
             if !existing.isEmpty && existing.last != 0x0A {
                 existing.append(0x0A)
             }
             existing.append(line)
             try existing.write(to: url, options: .atomic)
+            cacheHistoryCount(newCount, for: url)
             return
         }
-        let handle = try FileHandle(forWritingTo: url)
+        let handle = try FileHandle(forUpdating: url)
         defer { try? handle.close() }
-        try handle.seekToEnd()
+        if size > 0 {
+            try handle.seek(toFileOffset: UInt64(size - 1))
+            if let last = try? handle.read(upToCount: 1), !last.isEmpty, last[0] != 0x0A {
+                try handle.seekToEnd()
+                try handle.write(contentsOf: Data([0x0A]))
+            } else {
+                try handle.seekToEnd()
+            }
+        } else {
+            try handle.seekToEnd()
+        }
         try handle.write(contentsOf: line)
+        try? handle.close()
+        cacheHistoryCount(newCount, for: url)
     }
 
     private static let minSampleDuration = 1.0 / 48_000.0
@@ -863,26 +1068,31 @@ enum ProjectStore {
 
     /// Reads recent history metadata from history.jsonl without JSON-parsing multi-MB `state` snapshots.
     private static func loadRecentHistory(at url: URL, limit: Int = 60) -> (entries: [[String: Any]], count: Int) {
-        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return ([], 0) }
-        var lineRanges = [Range<Int>]()
-        data.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
-            let n = rawBuf.count
-            var start = 0
-            for i in 0..<n {
-                if base[i] == 0x0A {
-                    if i > start { lineRanges.append(start..<i) }
-                    start = i + 1
+        guard let stamp = fileStamp(at: url), stamp.size > 0 else { return ([], 0) }
+        let slices: [Data]
+        var total = 0
+        if stamp.size <= 8 * 1024 * 1024, let data = try? Data(contentsOf: url), !data.isEmpty {
+            var lineRanges = [Range<Int>]()
+            data.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+                let n = rawBuf.count
+                var start = 0
+                for i in 0..<n {
+                    if base[i] == 0x0A {
+                        if i > start { lineRanges.append(start..<i) }
+                        start = i + 1
+                    }
                 }
+                if start < n { lineRanges.append(start..<n) }
             }
-            if start < n { lineRanges.append(start..<n) }
+            total = lineRanges.count
+            slices = lineRanges.suffix(limit).map { data.subdata(in: $0) }
+        } else {
+            slices = readTailHistoryLines(at: url, fileSize: stamp.size, maxLines: limit)
         }
-        let total = lineRanges.count
         var entries = [[String: Any]]()
-        let tail = lineRanges.suffix(limit)
-        entries.reserveCapacity(tail.count)
-        for range in tail {
-            let slice = data.subdata(in: range)
+        entries.reserveCapacity(slices.count)
+        for slice in slices {
             if slice.count <= 8192 {
                 if let obj = try? JSONSerialization.jsonObject(with: slice) as? [String: Any] {
                     entries.append([
@@ -903,6 +1113,14 @@ enum ProjectStore {
                 ])
             }
         }
+        if total == 0 {
+            if let lastSeq = (entries.last?["seq"] as? NSNumber)?.intValue, lastSeq >= entries.count {
+                total = lastSeq
+            } else {
+                total = countNewlinesStreaming(at: url)
+            }
+        }
+        cacheHistoryCount(total, for: url)
         return (entries, total)
     }
 

@@ -367,11 +367,48 @@ final class AudioEngine {
                 "peaks": peaks.map { Double($0) }]
     }
 
+    private struct CachedAudioAsset {
+        let size: Int64
+        let mtime: TimeInterval
+        let asset: AVURLAsset
+        let track: AVAssetTrack
+        let duration: Double
+    }
+    private static let assetCacheLock = NSLock()
+    private static var assetCache = [String: CachedAudioAsset]()
+
+    private static func cachedAudioAsset(at path: String) throws -> (asset: AVURLAsset, track: AVAssetTrack, duration: Double) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: path) else { throw StudioError.message("Audio file not found: \(path)") }
+        let attrs = try? fm.attributesOfItem(atPath: path)
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? -1
+        let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? -1
+        let key = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+        assetCacheLock.lock()
+        if let hit = assetCache[key], hit.size == size, hit.mtime == mtime {
+            assetCacheLock.unlock()
+            return (hit.asset, hit.track, hit.duration)
+        }
+        assetCacheLock.unlock()
+        let asset = AVURLAsset(url: URL(fileURLWithPath: path))
+        guard let audioTrack = asset.tracks(withMediaType: .audio).first else {
+            throw StudioError.message("Cannot read audio in \(URL(fileURLWithPath: path).lastPathComponent).")
+        }
+        let duration = CMTimeGetSeconds(asset.duration)
+        if size >= 0 {
+            assetCacheLock.lock()
+            if assetCache.count > 64 { assetCache.removeAll() }
+            assetCache[key] = CachedAudioAsset(size: size, mtime: mtime, asset: asset, track: audioTrack, duration: duration)
+            assetCacheLock.unlock()
+        }
+        return (asset, audioTrack, duration)
+    }
+
     static func composition(payload: [String: Any]) throws -> AVMutableComposition {
         try render(payload: payload).composition
     }
 
-    static func render(payload: [String: Any]) throws -> StudioRender {
+    static func render(payload: [String: Any], buildMix: Bool = true) throws -> StudioRender {
         let sources = try (payload["sources"] as? [[String: Any]] ?? []).map { try StudioSource($0) }
         let clips = try (payload["clips"] as? [[String: Any]] ?? []).map { try StudioClip($0) }.sorted { $0.start < $1.start }
         let parsedTrackVolumes = try (payload["tracks"] as? [[String: Any]] ?? []).map { try StudioTrackVolume($0) }
@@ -380,11 +417,11 @@ final class AudioEngine {
         guard !clips.isEmpty else { throw StudioError.message("Add some audio to the timeline first.") }
         var sourceMap = [String: StudioSource]()
         for source in sources { sourceMap[source.id] = source }
-        var assets = [String: AVURLAsset]()
-        var tracks = [String: AVAssetTrack]()
+        var assets = [String: (asset: AVURLAsset, track: AVAssetTrack, duration: Double)]()
         let composition = AVMutableComposition()
         var lanes = [(track: Int, end: Double, compositionTrack: AVMutableCompositionTrack, previous: Int?)]()
         var envelopes = [StudioRender.Envelope]()
+        envelopes.reserveCapacity(clips.count)
         for var clip in clips {
             let sourceTrack: AVAssetTrack
             let actualDuration: Double
@@ -393,17 +430,16 @@ final class AudioEngine {
                 actualDuration = clip.duration
             } else {
                 guard let source = sourceMap[clip.sourceID] else { throw StudioError.message("A clip's source file is missing from the project.") }
-                if assets[source.id] == nil {
-                    let chosenPath = source.effectivePath
-                    guard FileManager.default.fileExists(atPath: chosenPath) else { throw StudioError.message("Audio file not found: \(chosenPath)") }
-                    let asset = AVURLAsset(url: URL(fileURLWithPath: chosenPath))
-                    guard let audioTrack = asset.tracks(withMediaType: .audio).first else { throw StudioError.message("Cannot read audio in \(URL(fileURLWithPath: chosenPath).lastPathComponent).") }
-                    assets[source.id] = asset; tracks[source.id] = audioTrack
+                let loaded: (asset: AVURLAsset, track: AVAssetTrack, duration: Double)
+                if let existing = assets[source.id] {
+                    loaded = existing
+                } else {
+                    loaded = try cachedAudioAsset(at: source.effectivePath)
+                    assets[source.id] = loaded
                 }
-                guard let audioTrack = tracks[source.id], let asset = assets[source.id] else { continue }
-                let assetDuration = CMTimeGetSeconds(asset.duration)
+                let assetDuration = loaded.duration
                 guard clip.sourceStart < assetDuration else { throw StudioError.message("A clip begins past the end of its source audio.") }
-                sourceTrack = audioTrack
+                sourceTrack = loaded.track
                 actualDuration = min(clip.duration, assetDuration - clip.sourceStart)
             }
             let index: Int
@@ -445,7 +481,7 @@ final class AudioEngine {
             envelopes.append((clip, actualDuration, lanes[index].compositionTrack))
             lanes[index].end = clip.start + actualDuration
         }
-        let audioMix = try mixStarting(at: 0, envelopes: envelopes, trackVolumes: trackVolumeMap)
+        let audioMix = buildMix ? try mixStarting(at: 0, envelopes: envelopes, trackVolumes: trackVolumeMap) : AVMutableAudioMix()
         return StudioRender(composition: composition, audioMix: audioMix, envelopes: envelopes, trackVolumes: trackVolumeMap)
     }
 
@@ -457,10 +493,11 @@ final class AudioEngine {
         var parameters = [CMPersistentTrackID: AVMutableAudioMixInputParameters]()
         var laneLogicalTrack = [CMPersistentTrackID: Int]()
         var laneBoosts = [CMPersistentTrackID: [TrackVolumeTapContext.ClipBoost]]()
+        var laneLastVolume = [CMPersistentTrackID: Float]()
         for envelope in envelopes where envelope.clip.start + envelope.duration > position {
             let id = envelope.track.trackID
             let initialize = parameters[id] == nil
-            if parameters[id] == nil {
+            if initialize {
                 parameters[id] = AVMutableAudioMixInputParameters(track: envelope.track)
                 laneLogicalTrack[id] = envelope.clip.track
             }
@@ -471,7 +508,14 @@ final class AudioEngine {
                     boost: envelope.clip.gain
                 ))
             }
-            applyEnvelope(clip: envelope.clip, duration: envelope.duration, parameters: parameters[id]!, startingAt: position, initialize: initialize)
+            laneLastVolume[id] = applyEnvelope(
+                clip: envelope.clip,
+                duration: envelope.duration,
+                parameters: parameters[id]!,
+                startingAt: position,
+                initialize: initialize,
+                previousVolume: laneLastVolume[id]
+            )
         }
         for (compTrackID, params) in parameters {
             let logicalTrack = laneLogicalTrack[compTrackID]
@@ -487,28 +531,54 @@ final class AudioEngine {
         return mix
     }
 
-    private static func applyEnvelope(clip: StudioClip, duration: Double, parameters: AVMutableAudioMixInputParameters, startingAt position: Double = 0, initialize: Bool = false) {
+    @discardableResult
+    private static func applyEnvelope(
+        clip: StudioClip,
+        duration: Double,
+        parameters: AVMutableAudioMixInputParameters,
+        startingAt position: Double = 0,
+        initialize: Bool = false,
+        previousVolume: Float? = nil
+    ) -> Float {
         let scale = min(1, duration / max(duration, clip.fadeIn + clip.fadeOut))
         let fadeIn = clip.fadeIn * scale, fadeOut = clip.fadeOut * scale
         func time(_ offset: Double) -> CMTime { CMTime(seconds: clip.start + offset, preferredTimescale: 48_000) }
         let gain = Float(min(1.0, clip.gain))
         let offset = max(0, position - clip.start)
+        let hasFadeIn = fadeIn > offset
+        let hasFadeOut = fadeOut > 0 && offset < duration
         func volume(_ localTime: Double) -> Float {
             let incoming = fadeIn > 0 ? min(1, localTime / fadeIn) : 1
             let outgoing = fadeOut > 0 ? min(1, max(0, duration - localTime) / fadeOut) : 1
             return gain * Float(min(incoming, outgoing))
         }
+        let startVol = volume(offset)
+        // Skip redundant flat-volume keyframes on fragmented timelines: AVFoundation's
+        // sorted volume ramp array scales superlinearly with thousands of no-op points.
+        if !initialize && !hasFadeIn && !hasFadeOut, let prev = previousVolume, abs(startVol - prev) < 1e-6 {
+            return prev
+        }
         // AVFoundation can restart a ramp when its playback/read range begins
         // inside it. Anchor its interpolated level explicitly at each seek.
-        if initialize { parameters.setVolume(volume(offset), at: .zero) }
-        parameters.setVolume(volume(offset), at: time(offset))
-        if fadeIn > offset {
-            parameters.setVolumeRamp(fromStartVolume: volume(offset), toEndVolume: gain, timeRange: CMTimeRange(start: time(offset), end: time(fadeIn)))
+        if initialize {
+            parameters.setVolume(startVol, at: .zero)
+            if hasFadeIn || hasFadeOut {
+                parameters.setVolume(startVol, at: time(offset))
+            }
+        } else if previousVolume == nil || abs(startVol - previousVolume!) >= 1e-6 {
+            parameters.setVolume(startVol, at: time(offset))
         }
-        if fadeOut > 0, offset < duration {
+        var endVol = startVol
+        if hasFadeIn {
+            parameters.setVolumeRamp(fromStartVolume: startVol, toEndVolume: gain, timeRange: CMTimeRange(start: time(offset), end: time(fadeIn)))
+            endVol = gain
+        }
+        if hasFadeOut {
             let beginning = max(offset, duration - fadeOut)
             parameters.setVolumeRamp(fromStartVolume: volume(beginning), toEndVolume: 0, timeRange: CMTimeRange(start: time(beginning), end: time(duration)))
+            endVol = 0
         }
+        return endVol
     }
 
     private func startPlaybackTimer(for player: AVPlayer, generation: UUID, playbackID: String) {
@@ -535,7 +605,7 @@ final class AudioEngine {
     }
 
     func play(payload: [String: Any]) throws -> [String: Any] {
-        let rendered = try Self.render(payload: payload)
+        let rendered = try Self.render(payload: payload, buildMix: false)
         let composition = rendered.composition
         pause()
         let generation = UUID()

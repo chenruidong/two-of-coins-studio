@@ -19,10 +19,45 @@
     return {...evidence,ok:true,code:'activity-present',reason:'Speech activity is present. Listen to verify the word and its boundaries.'};
   }
   // Project words use edited timeline seconds; PCM windows use source seconds.
+  const clipByIdCache=new WeakMap(),sourceByIdCache=new WeakMap();
+  function lookupClip(clips,clipId,track){
+    let map=clipByIdCache.get(clips);
+    if(map===undefined){
+      if(Object.isFrozen(clips)){
+        map=new Map();
+        for(let i=0;i<clips.length;i++)map.set(clips[i].id,clips[i]);
+      }else{
+        map=null;
+      }
+      clipByIdCache.set(clips,map);
+    }
+    if(map){
+      const hit=map.get(clipId);
+      if(hit&&hit.track===track)return hit;
+    }
+    return clips.find(c=>c.id===clipId&&c.track===track);
+  }
+  function lookupSource(sources,sourceId){
+    let map=sourceByIdCache.get(sources);
+    if(map===undefined){
+      if(Object.isFrozen(sources)){
+        map=new Map();
+        for(let i=0;i<sources.length;i++)map.set(sources[i].id,sources[i]);
+      }else{
+        map=null;
+      }
+      sourceByIdCache.set(sources,map);
+    }
+    if(map){
+      const hit=map.get(sourceId);
+      if(hit)return hit;
+    }
+    return sources.find(s=>s.id===sourceId);
+  }
   function sourceRange(project,range) {
-    const clip=project.clips.find(c=>c.id===range.clipId&&c.track===range.track);
+    const clip=lookupClip(project.clips,range.clipId,range.track);
     if(!clip||clip.kind==='silence'||range.start<clip.start-.000001||range.end>clip.start+clip.duration+.000001)return null;
-    const source=project.sources.find(s=>s.id===clip.sourceId);
+    const source=lookupSource(project.sources,clip.sourceId);
     if(!source)return null;
     return {source,start:clip.sourceStart+range.start-clip.start,end:clip.sourceStart+range.end-clip.start};
   }

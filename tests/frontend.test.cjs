@@ -1215,7 +1215,7 @@ test('waveform maxima include edge samples and exclude louder peaks outside the 
   ranges.forEach(([a,b],i)=>assert.ok(Math.abs(actual[i]-Math.max(...peaks.slice(a,b).map(Math.abs)))<1e-6));
 });
 
-test('autosave omits only previously cached peaks and preserves transcripts and explicit saves', async () => {
+test('autosave omits previously cached peaks and unchanged transcripts while preserving edits and explicit saves', async () => {
   const p=fixture();
   p.version=3;
   p.sources[0].processedPeaks=[.1,.2];
@@ -1225,14 +1225,20 @@ test('autosave omits only previously cached peaks and preserves transcripts and 
     await new Promise(resolve=>setImmediate(resolve));
     return ui.nativeCalls.filter(c=>c.action==='autoSaveProject').at(-1).payload.project.sources[0];
   }
-  assert.deepEqual(await flush(),p.sources[0],'standalone import seeds both caches');
-  const {peaks,processedPeaks,...metadata}=p.sources[0];
-  assert.deepEqual(await flush(),metadata);
-  assert.deepEqual(await flush(true),p.sources[0]);
+  assert.deepEqual(await flush(),p.sources[0],'standalone import seeds peak and transcript caches');
+  const {peaks,processedPeaks,words,...metadata}=p.sources[0];
+  assert.deepEqual(await flush(),metadata,'routine autosave omits cached peaks and unchanged words');
+  assert.deepEqual(await flush(true),p.sources[0],'forced autosave sends full peaks and words');
+  // Changing words (e.g. locking a word) sends updated words while still omitting unchanged peaks
+  ui.read(`(project={...project,sources:project.sources.map((s,i)=>i===0?{...s,words:s.words.map((w,j)=>j===0?{...w,locked:true}:w)}:s)}, true)`);
+  const afterWordEdit=await flush();
+  assert.equal(afterWordEdit.peaks,undefined,'unchanged peaks remain omitted after word lock');
+  assert.equal(afterWordEdit.words[0].locked,true,'modified words are sent on autosave');
+  // Reload from v3 directory hydrates caches
   ui.load({directory:'/tmp/other-directory',project:p});
-  assert.deepEqual(await flush(),metadata,'v3 directory load already hydrated both peak caches');
+  assert.deepEqual(await flush(),metadata,'v3 directory load already hydrated peak and transcript caches');
   ui.load({directory:'/tmp/test-directory',project:p,missingProcessedCache:true});
-  assert.deepEqual(await flush(),p.sources[0]);
+  assert.deepEqual(await flush(),p.sources[0],'missing processed cache forces full resend');
   await ui.click('saveAs');
   assert.deepEqual(ui.nativeCalls.find(c=>c.action==='saveProject').payload.project,p);
 });

@@ -55,7 +55,9 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var pendingProject: URL?
     private var pendingOperations = 0
     private var documentTitle: String?
-    private var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.8.4" }
+    private let saveQueue = DispatchQueue(label: "com.twoofcoins.studio.save", qos: .utility)
+    private var saveGeneration: UInt64 = 0
+    private var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.8.5" }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
@@ -116,6 +118,7 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         if dirty && !confirmDiscard() { return .terminateCancel }
         audio.pause()
         _ = transcriber.handle(action: "cancelTranscription", payload: [:], completion: { _, _ in })
+        saveQueue.sync {}
         return .terminateNow
     }
 
@@ -314,7 +317,9 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 if let path = payload["path"] as? String { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
                 resolve(id: id, result: [:])
             case "dirtyState":
-                dirty = payload["dirty"] as? Bool ?? false
+                let nextDirty = payload["dirty"] as? Bool ?? false
+                if nextDirty { saveGeneration &+= 1 }
+                dirty = nextDirty
                 window.isDocumentEdited = dirty
                 if let title = payload["title"] as? String { documentTitle = title; window.title = "\(title) — \(StudioLanguage.appName)" }
                 resolve(id: id, result: [:])
@@ -440,20 +445,38 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             let dir = projectDirectoryURL!
             let historyEntry = payload["historyEntry"] as? [String: Any]
             let syncDetails = payload["syncDetails"] as? [String: Any]
+            let uiState = payload["uiState"] as? [String: Any]
             let forceTranscripts = payload["forceWriteTranscripts"] as? Bool ?? false
-            let result = try ProjectStore.save(
-                project: project,
-                to: dir,
-                historyEntry: historyEntry,
-                syncDetails: syncDetails,
-                uiState: payload["uiState"] as? [String: Any],
-                forceWriteTranscripts: forceTranscripts
-            )
-            projectURL = dir.appendingPathComponent("project.podcaststudio")
-            dirty = false
-            window.isDocumentEdited = false
-            window.representedURL = dir
-            resolve(id: id, result: result)
+            saveGeneration &+= 1
+            let gen = saveGeneration
+            saveQueue.async { [weak self] in
+                do {
+                    let result = try ProjectStore.save(
+                        project: project,
+                        to: dir,
+                        historyEntry: historyEntry,
+                        syncDetails: syncDetails,
+                        uiState: uiState,
+                        forceWriteTranscripts: forceTranscripts
+                    )
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        if self.projectDirectoryURL == dir {
+                            self.projectURL = dir.appendingPathComponent("project.podcaststudio")
+                            self.window.representedURL = dir
+                            if self.saveGeneration == gen {
+                                self.dirty = false
+                                self.window.isDocumentEdited = false
+                            }
+                        }
+                        self.resolve(id: id, result: result)
+                    }
+                } catch {
+                    DispatchQueue.main.async {
+                        self?.resolve(id: id, error: error)
+                    }
+                }
+            }
         } catch {
             resolve(id: id, error: error)
         }
@@ -495,22 +518,38 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         let saveAs = (payload["saveAs"] as? Bool) ?? false
         if !saveAs, let dir = projectDirectoryURL {
-            do {
-                let result = try ProjectStore.save(
-                    project: project,
-                    to: dir,
-                    historyEntry: payload["historyEntry"] as? [String: Any],
-                    syncDetails: payload["syncDetails"] as? [String: Any],
-                    uiState: payload["uiState"] as? [String: Any],
-                    forceWriteTranscripts: true
-                )
-                projectURL = dir.appendingPathComponent("project.podcaststudio")
-                dirty = false
-                window.isDocumentEdited = false
-                window.representedURL = dir
-                resolve(id: id, result: result)
-            } catch {
-                resolve(id: id, error: error)
+            let historyEntry = payload["historyEntry"] as? [String: Any]
+            let syncDetails = payload["syncDetails"] as? [String: Any]
+            let uiState = payload["uiState"] as? [String: Any]
+            saveGeneration &+= 1
+            let gen = saveGeneration
+            saveQueue.async { [weak self] in
+                do {
+                    let result = try ProjectStore.save(
+                        project: project,
+                        to: dir,
+                        historyEntry: historyEntry,
+                        syncDetails: syncDetails,
+                        uiState: uiState,
+                        forceWriteTranscripts: true
+                    )
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        if self.projectDirectoryURL == dir {
+                            self.projectURL = dir.appendingPathComponent("project.podcaststudio")
+                            self.window.representedURL = dir
+                            if self.saveGeneration == gen {
+                                self.dirty = false
+                                self.window.isDocumentEdited = false
+                            }
+                        }
+                        self.resolve(id: id, result: result)
+                    }
+                } catch {
+                    DispatchQueue.main.async {
+                        self?.resolve(id: id, error: error)
+                    }
+                }
             }
             return
         }

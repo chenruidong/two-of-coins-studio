@@ -356,6 +356,34 @@ import Foundation
         let droppedCorrupt = ProjectStore.sanitizeSubSampleSlivers(in: &corruptProjDict)
         assert(droppedCorrupt == 0 && (corruptProjDict["clips"] as! [[String: Any]]).count == 1, "Zero-duration clips must remain for strict validation rejection")
 
-        print("PASS: ProjectStore directory structure, renamed manifests, relative/parent path resolution, relinking, Save As safety, cloud transcript warnings, stale processedPath self-healing, sub-sample sliver sanitization, recent list, and legacy load.")
+        // 9. Fragmented timeline (>500 clips) writes compact routine history entries & keeps large-log tail/seq fast
+        let fragDir = root.appendingPathComponent("frag-history", isDirectory: true)
+        try ProjectStore.ensureSubdirectories(in: fragDir)
+        let fragClips: [[String: Any]] = (0..<600).map { i in
+            ["id": "fc\(i)", "sourceId": "sp0", "sourceStart": 0.0, "duration": 0.01, "start": Double(i) * 0.02, "track": 0]
+        }
+        let fragProj: [String: Any] = [
+            "version": 3, "name": "Frag", "mode": "single",
+            "sources": [["id": "sp0", "name": "Alice.wav", "path": sp0URL.path, "duration": 1.5]],
+            "clips": fragClips
+        ]
+        // First save (seq=1) keeps full state; second save (routine move_segment) writes compact metadata; milestone keeps full state
+        let f1 = try ProjectStore.save(project: fragProj, to: fragDir, historyEntry: ["action": "import", "summary": "Imported"])
+        assert((f1["historyCount"] as? Int) == 1)
+        let f2 = try ProjectStore.save(project: fragProj, to: fragDir, historyEntry: ["action": "move_segment", "summary": "Moved"])
+        assert((f2["historyCount"] as? Int) == 2)
+        let f3 = try ProjectStore.save(project: fragProj, to: fragDir, historyEntry: ["action": "remove_silence_in_place", "summary": "Removed silence"])
+        assert((f3["historyCount"] as? Int) == 3)
+        let fragHistLines = try String(contentsOf: fragDir.appendingPathComponent("history.jsonl"), encoding: .utf8)
+            .split(separator: "\n", omittingEmptySubsequences: true)
+        assert(fragHistLines.count == 3)
+        let line2Obj = try JSONSerialization.jsonObject(with: Data(fragHistLines[1].utf8)) as! [String: Any]
+        assert(line2Obj["state"] == nil && (line2Obj["clipCount"] as? Int) == 600, "Routine edit on >500-clip project should omit full clip dump")
+        let line3Obj = try JSONSerialization.jsonObject(with: Data(fragHistLines[2].utf8)) as! [String: Any]
+        assert(line3Obj["state"] != nil, "Milestone edit should retain full state snapshot")
+        let fragLoaded = try ProjectStore.load(url: fragDir)
+        assert((fragLoaded["historyCount"] as? Int) == 3 && (fragLoaded["history"] as? [[String: Any]])?.count == 3)
+
+        print("PASS: ProjectStore directory structure, renamed manifests, relative/parent path resolution, relinking, Save As safety, cloud transcript warnings, stale processedPath self-healing, sub-sample sliver sanitization, fragmented history compaction, recent list, and legacy load.")
     }
 }

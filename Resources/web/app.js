@@ -93,42 +93,54 @@ function scheduleAutoSave(immediate=false){
   if(immediate)return flushAutoSave();
   autoSaveTimer=setTimeout(()=>{flushAutoSave();},450);
 }
-// ProjectStore caches both peak arrays per source in the project directory.
-// Acknowledge only successful writes. Keep the full payload on the first save,
-// a new destination, changed media, preprocessing and explicit saves.
+// ProjectStore caches waveform peaks and per-source transcripts in the project
+// directory. Acknowledge only successful writes. Keep the full payload on the
+// first save, a new destination, changed media/transcripts, preprocessing,
+// word-lock/transcription edits and explicit saves.
 let savedMedia=null,saveEpoch=0;
-function rememberSavedMedia(current,directory){
-  savedMedia={directory,sources:new Map(current.sources.map(s=>[s.id,s]))};
+function rememberSavedMedia(current,directory,{excludePeaksIds=null,excludeWordsIds=null}={}){
+  savedMedia={
+    directory,
+    sources:new Map(current.sources.map(s=>[s.id,{
+      source:s,
+      peaksCached:!excludePeaksIds?.has(s.id),
+      wordsCached:!excludeWordsIds?.has(s.id)
+    }]))
+  };
 }
 function normalizePeaksForSave(peaks){
   return ArrayBuffer.isView(peaks)?Array.from(peaks):peaks;
 }
-function serializableProjectPayload(current,{omitCachedPeaks=false}={}){
-  const canOmit=omitCachedPeaks&&projectDir&&savedMedia?.directory===projectDir;
+function serializableProjectPayload(current,{omitCachedPeaks=false,omitCachedWords=false}={}){
+  const hasCache=(omitCachedPeaks||omitCachedWords)&&projectDir&&savedMedia?.directory===projectDir;
   let changed=false;
   const sources=current.sources.map(source=>{
-    const prev=canOmit?savedMedia.sources.get(source.id):null;
-    if(prev&&prev.path===source.path&&prev.peaks===source.peaks&&
-       prev.processedPath===source.processedPath&&prev.processedPeaks===source.processedPeaks){
-      changed=true;
-      const {peaks,processedPeaks,...metadata}=source;
-      return metadata;
-    }
-    const needPeaks=ArrayBuffer.isView(source.peaks);
-    const needProc=ArrayBuffer.isView(source.processedPeaks);
-    if(!needPeaks&&!needProc)return source;
+    const rec=hasCache?savedMedia.sources.get(source.id):null;
+    const prev=rec?.source;
+    const dropPeaks=Boolean(omitCachedPeaks&&rec?.peaksCached&&prev&&
+      prev.path===source.path&&prev.peaks===source.peaks&&
+      prev.processedPath===source.processedPath&&prev.processedPeaks===source.processedPeaks);
+    const dropWords=Boolean(omitCachedWords&&rec?.wordsCached&&prev&&
+      prev.words===source.words&&prev.transcriptionModel===source.transcriptionModel);
+    const needPeaks=!dropPeaks&&ArrayBuffer.isView(source.peaks);
+    const needProc=!dropPeaks&&ArrayBuffer.isView(source.processedPeaks);
+    if(!dropPeaks&&!dropWords&&!needPeaks&&!needProc)return source;
     changed=true;
-    return {
-      ...source,
-      ...(needPeaks?{peaks:normalizePeaksForSave(source.peaks)}:{}),
-      ...(needProc?{processedPeaks:normalizePeaksForSave(source.processedPeaks)}:{})
-    };
+    const next={...source};
+    if(dropPeaks){delete next.peaks;delete next.processedPeaks;}
+    else{
+      if(needPeaks)next.peaks=normalizePeaksForSave(source.peaks);
+      if(needProc)next.processedPeaks=normalizePeaksForSave(source.processedPeaks);
+    }
+    if(dropWords)delete next.words;
+    return next;
   });
   return changed?{...current,sources}:current;
 }
 function autoSavePayload(current,entry,force){
-  const omitCached=!force&&entry?.action!=='preprocess'&&entry?.action!=='magic_edit';
-  return serializableProjectPayload(current,{omitCachedPeaks:omitCached});
+  const omitCachedPeaks=!force&&entry?.action!=='preprocess'&&entry?.action!=='magic_edit';
+  const omitCachedWords=!force&&!['transcribe','magic_edit','lock_words','unlock_words'].includes(entry?.action);
+  return serializableProjectPayload(current,{omitCachedPeaks,omitCachedWords});
 }
 async function flushAutoSave(forceTranscripts=false){
   if(!isNative||(!project.sources.length&&!project.clips.length))return null;
@@ -139,7 +151,9 @@ async function flushAutoSave(forceTranscripts=false){
   try{
     const current=project,epoch=++saveEpoch;
     const payload=autoSavePayload(current,entry,forceTranscripts);
-    savedMedia=null;
+    if(payload.sources.some(s=>s.peaks!==undefined||s.processedPeaks!==undefined||s.words!==undefined)){
+      savedMedia=null;
+    }
     const res=await native('autoSaveProject',{project:payload,uiState:currentUiState(),historyEntry:entry,syncDetails:syncDet,forceWriteTranscripts:forceTranscripts});
     if(epoch!==saveEpoch)return res;
     if(res&&(res.path||res.directory||res.savedAt)){
@@ -2563,18 +2577,6 @@ function loadProject(r){
     clearTimeout(autoSaveTimer);saveEpoch++;savedMedia=null;
     pendingHistoryEntry=null;lastSyncDetails=null;
     project=loaded;projectDir=r.directory||null;
-    // ProjectStore.load hydrates directory manifests from cache/peaks, or
-    // regenerates missing entries. Standalone files must seed a new cache.
-    if(r.project&&projectDir&&loaded.version===3&&!r.missingFiles?.length&&!r.missingProcessedCache){
-      rememberSavedMedia(loaded,projectDir);
-    }
-    lastSavedAt=loaded.updatedAt?formatClock(loaded.updatedAt):'';
-    localVol=null;selectedReviewId=null;sidebarMode=project.review?'review':'transcript';
-    const state=loaded.uiState||{};
-    speakerFilter=state.speakerFilter||'all';
-    filterLabels=Array.isArray(state.filterLabels)?new Set(state.filterLabels):new Set();
-    if($('search'))$('search').value='';
-    autoSaveErrorNotified=false;
     if(Array.isArray(r.missingSourceIds)){
       missingSourceIds=new Set(r.missingSourceIds);
     }else if(Array.isArray(r.missingFiles)&&r.missingFiles.length){
@@ -2583,6 +2585,20 @@ function loadProject(r){
     }else{
       missingSourceIds=new Set();
     }
+    // ProjectStore.load hydrates directory manifests from cache/peaks and transcripts/,
+    // or regenerates missing entries. Standalone files must seed a new cache.
+    if(r.project&&projectDir&&loaded.version===3&&!r.missingProcessedCache){
+      const missingTranscriptNames=new Set(Array.isArray(r.missingTranscripts)?r.missingTranscripts:[]);
+      const excludeWordsIds=new Set(loaded.sources.filter(s=>missingTranscriptNames.has(s.name)||missingTranscriptNames.has(s.id)).map(s=>s.id));
+      rememberSavedMedia(loaded,projectDir,{excludePeaksIds:missingSourceIds,excludeWordsIds});
+    }
+    lastSavedAt=loaded.updatedAt?formatClock(loaded.updatedAt):'';
+    localVol=null;selectedReviewId=null;sidebarMode=project.review?'review':'transcript';
+    const state=loaded.uiState||{};
+    speakerFilter=state.speakerFilter||'all';
+    filterLabels=Array.isArray(state.filterLabels)?new Set(state.filterLabels):new Set();
+    if($('search'))$('search').value='';
+    autoSaveErrorNotified=false;
     undoStack=[];redoStack=[];clearSelection();
     clipGainSnapshot=null;trackGainSnapshot=null;
     time=Number.isFinite(state.time)?state.time:0;
