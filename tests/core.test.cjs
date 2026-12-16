@@ -295,3 +295,20 @@ test('locked words survive clip splits and ripple cuts, protect single and multi
   assert.equal(unlocked.changed,1);
   assert.equal(Object.hasOwn(unlocked.project.sources[0].words[1],'locked'),false);
 });
+
+test('transcript caching is opt-in and never hides changes to mutable validation inputs',()=>{
+  const words=[{text:'hello',start:0,end:1}];
+  const p={version:3,sources:[{id:'s',path:'test.wav',duration:1,words}],clips:[]};
+  C.validate(p);
+  words[0].end=-1;
+  assert.throws(()=>C.validate(p),/Invalid transcript/);
+  words[0].end=1;
+  C.prepareTranscript(words);
+  assert.ok(Object.isFrozen(words)&&Object.isFrozen(words[0]));
+  assert.equal(C.validate(p),p);
+  const next=C.setWordsLocked(p,[{sourceId:'s',_index:0}],true).project;
+  assert.equal(next.sources[0].words[0].locked,true);
+  assert.equal(words[0].locked,undefined);
+  next.sources[0].words[0].locked='bad';
+  assert.throws(()=>C.validate(next),/Invalid transcript/);
+});

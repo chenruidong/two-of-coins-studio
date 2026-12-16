@@ -11,7 +11,9 @@
     return {...clip,fadeIn,fadeOut,gain:Math.min(4,Math.max(0,Number.isFinite(clip.gain)?clip.gain:1))};
   }
   function clipGain(clip, relativeTime) {
-    const c=normalizeClip(clip);
+    return normalizedClipGain(normalizeClip(clip),relativeTime);
+  }
+  function normalizedClipGain(c,relativeTime) {
     if(relativeTime<0||relativeTime>c.duration)return 0;
     return c.gain*Math.min(c.fadeIn?Math.max(0,relativeTime/c.fadeIn):1,c.fadeOut?Math.max(0,(c.duration-relativeTime)/c.fadeOut):1,1);
   }
@@ -142,8 +144,16 @@
       { id: 1, name: 'Music', role: 'music', color: '#9b98bc', muted: false, solo: false, gain: 1, includeInExport: true }
     ];
   }
+  // Helpers that mutate a working arrangement own its objects, but share
+  // the immutable recordings, waveform data and transcript word arrays.
+  function copyArrangement(project) {
+    const next = {...project, sources:project.sources.slice(), clips:project.clips.map(c=>({...c}))};
+    if (project.tracks) next.tracks = project.tracks.map(t=>({...t}));
+    if (project.sync) next.sync = {...project.sync};
+    return next;
+  }
   function ensureProjectTracks(project) {
-    const next = JSON.parse(JSON.stringify(project));
+    const next = copyArrangement(project);
     if (!Array.isArray(next.tracks) || !next.tracks.length) {
       next.tracks = projectTracks(next);
     }
@@ -327,7 +337,7 @@
     if (isSourceInUse(project, sourceId)) {
       throw Error('This resource is currently used in a track and cannot be deleted.');
     }
-    const next = JSON.parse(JSON.stringify(project));
+    const next = copyArrangement(project);
     next.sources = next.sources.filter(s => s.id !== sourceId);
     if (Array.isArray(next.tracks)) {
       for (const t of next.tracks) {
@@ -337,6 +347,7 @@
       }
     }
     if (next.audioProcessing?.perSource && Object.prototype.hasOwnProperty.call(next.audioProcessing.perSource, sourceId)) {
+      next.audioProcessing = {...next.audioProcessing, perSource:{...next.audioProcessing.perSource}};
       delete next.audioProcessing.perSource[sourceId];
       if (!Object.keys(next.audioProcessing.perSource).length) {
         delete next.audioProcessing;
@@ -363,7 +374,7 @@
     }
     const next = ensureProjectTracks(project);
     if (source && !next.sources.some(s => s.id === source.id)) {
-      next.sources.push(JSON.parse(JSON.stringify(source)));
+      next.sources.push(source);
     }
     const resolvedSourceId = source ? source.id : sourceId;
     const resolvedSource = resolvedSourceId ? next.sources.find(s => s.id === resolvedSourceId) : null;
@@ -439,10 +450,10 @@
     if (!Number.isFinite(rawOffset)) throw Error('Invalid track sync offset.');
     const next = ensureProjectTracks(project);
     if (!next.sources.some(s => s.id === source.id)) {
-      next.sources.push(JSON.parse(JSON.stringify(source)));
+      next.sources.push(source);
     }
     if (referenceSource && !next.sources.some(s => s.id === referenceSource.id)) {
-      next.sources.push(JSON.parse(JSON.stringify(referenceSource)));
+      next.sources.push(referenceSource);
     }
     const cleanName = String(name || '').trim() || source.name.replace(/\.[^.]+$/, '') || 'Voice';
 
@@ -771,12 +782,12 @@
   function trimSyncedPreRoll(project) {
     const tracks = projectTracks(project);
     const speakers = tracks.filter(t => t.role === 'speaker' && Number.isFinite(t.syncOffset));
-    if (!speakers.length) return JSON.parse(JSON.stringify(project));
+    if (!speakers.length) return copyArrangement(project);
     const commonStart = Math.max(...speakers.map(t => t.syncOffset));
-    if (!(commonStart > EPS)) return JSON.parse(JSON.stringify(project));
+    if (!(commonStart > EPS)) return copyArrangement(project);
     const syncedIds = new Set(tracks.filter(t => t.role === 'speaker' || t.role === 'reference').map(t => t.id));
     const cutTimeline = masterToTimeline(project.sync, commonStart);
-    const next = JSON.parse(JSON.stringify(project));
+    const next = copyArrangement(project);
     if (Array.isArray(next.sync?.collapsedRanges) && next.sync.collapsedRanges.length) {
       next.sync.collapsedRanges = next.sync.collapsedRanges
         .map(r => ({ start: Math.max(0, r.start - commonStart), end: Math.max(0, r.end - commonStart) }))
@@ -851,8 +862,8 @@
   function collapseSyncedRanges(project, timelineSpans) {
     if (!isSyncLocked(project)) throw Error('Collapse synced ranges requires sync-locked multi-speaker mode.');
     const spans = mergeRanges((timelineSpans || []).filter(r => r.end - r.start >= 0.01));
-    if (!spans.length) return JSON.parse(JSON.stringify(project));
-    const next = JSON.parse(JSON.stringify(project));
+    if (!spans.length) return copyArrangement(project);
+    const next = copyArrangement(project);
     const existing = Array.isArray(next.sync?.collapsedRanges) ? next.sync.collapsedRanges : [];
     const existingGaps = Array.isArray(next.sync?.insertedGaps) ? next.sync.insertedGaps : [];
     const openings = syncedOpeningRanges(next.sync);
@@ -1504,11 +1515,11 @@
     if (project?.review) throw Error('Finish review before removing silence.');
     const cuts = findSingleTrackSilences(project, { thresholdDb, keepGap });
     if (!cuts.length) {
-      return { project: JSON.parse(JSON.stringify(project)), count: 0, removedSeconds: 0, cuts: [] };
+      return { project: copyArrangement(project), count: 0, removedSeconds: 0, cuts: [] };
     }
     const removedSeconds = cuts.reduce((sum, r) => sum + (r.end - r.start), 0);
     const trackId = cuts[0].track;
-    const next = JSON.parse(JSON.stringify(project));
+    const next = copyArrangement(project);
     next.clips = deleteRanges(next.clips, cuts, true);
     if (Array.isArray(next.tracks)) {
       next.tracks = next.tracks.map(t => t.id === trackId && Array.isArray(t.volumeRegions)
@@ -1562,6 +1573,12 @@
       const rr=track.byClip.get(c.id)||track.broad;
       const pieces=[],end=c.start+c.duration;let cursor=c.start,lo=0,hi=rr.length;
       while(lo<hi){const mid=(lo+hi)>>1;if(rr[mid].end<=cursor+EPS)lo=mid+1;else hi=mid;}
+      // Ripple changes the placement of untouched clips, never their media
+      // interval. Avoid introducing rounding drift by slicing them again.
+      if(lo===rr.length||rr[lo].start>=end-EPS){
+        const shift=ripple?removedBefore(track,c.start):0;
+        return [shift?{...c,start:c.start-shift}:c];
+      }
       for(let i=lo;i<rr.length&&rr[i].start<end-EPS;i++){
         const r=rr[i];
         if(r.start>cursor+EPS)pieces.push({start:cursor,end:Math.min(end,r.start)});
@@ -1590,18 +1607,44 @@
     while(lo<hi){const mid=(lo+hi)>>1;if(maxEnds[mid]<=start)lo=mid+1;else hi=mid;}
     for(let i=lo;i<list.length&&list[i].start<=end;i++)if(list[i].end>start)yield list[i];
   }
+  // Only the editor opts source words into immutable storage. Callers of
+  // validate/projectWords with mutable input always see their latest changes.
+  const transcriptIndexes = new WeakMap();
+  function validateWords(words) {
+    if (transcriptIndexes.has(words)) return;
+    if (!Array.isArray(words) || !words.every(w=>w && typeof w.text==='string' &&
+        Number.isFinite(w.start) && Number.isFinite(w.end) && w.end>=w.start &&
+        (w.locked===undefined || typeof w.locked==='boolean'))) throw Error('Invalid transcript timestamps.');
+  }
+  function sourceIndex(words) {
+    return transcriptIndexes.get(words) || wordIndex(words.map((w,i)=>({...w,_index:i})).sort((a,b)=>a.start-b.start));
+  }
+  function prepareTranscript(words) {
+    if (transcriptIndexes.has(words)) return;
+    validateWords(words);
+    const index=sourceIndex(words);
+    for (const word of words) Object.freeze(word);
+    Object.freeze(words);
+    transcriptIndexes.set(words,index);
+  }
+  function projectTranscriptClip(clip,words) {
+    prepareTranscript(words);
+    return projectClipWords(clip,transcriptIndexes.get(words));
+  }
+  function projectClipWords(c,source) {
+    const out=[];
+    for(const w of wordsIn(source,c.sourceStart,c.sourceStart+c.duration)){
+      const a=Math.max(w.start,c.sourceStart),b=Math.min(w.end,c.sourceStart+c.duration);
+      if(b-a>.005)out.push({...w,key:c.id+':'+(w.id??w._index),clipId:c.id,track:c.track,sourceId:c.sourceId,sourceWordStart:a,sourceWordEnd:b,start:c.start+a-c.sourceStart,end:c.start+b-c.sourceStart});
+    }
+    return out;
+  }
   function projectWords(p) {
-    const sources=new Map(p.sources.map(s=>{
-      const list=(s.words||[]).map((w,i)=>({...w,_index:i})).sort((a,b)=>a.start-b.start);
-      return [s.id,wordIndex(list)];
-    }));
+    const sources=new Map(p.sources.map(s=>[s.id,sourceIndex(s.words||[])]));
     const out=[];
     for(const c of p.clips){
-      const source=sources.get(c.sourceId);if(!source)continue;
-      for(const w of wordsIn(source,c.sourceStart,c.sourceStart+c.duration)){
-        const a=Math.max(w.start,c.sourceStart),b=Math.min(w.end,c.sourceStart+c.duration);
-        if(b-a>.005)out.push({...w,key:c.id+':'+(w.id??w._index),clipId:c.id,track:c.track,sourceId:c.sourceId,sourceWordStart:a,sourceWordEnd:b,start:c.start+a-c.sourceStart,end:c.start+b-c.sourceStart});
-      }
+      const source=sources.get(c.sourceId);
+      if(source)for(const w of projectClipWords(c,source))out.push(w);
     }
     return out.sort((a,b)=>a.start-b.start||a.track-b.track);
   }
@@ -1629,16 +1672,25 @@
       previousASCII=/[A-Za-z0-9]/.test(t[t.length-1]);
     }return {text:parts.join(''),spans};
   }
-  function findMatches(words, query) {
-    query=query.trim();if(!query)return [];
-    const out=[],needle=query.toLocaleLowerCase();
-    const needsLeftBoundary=/^[a-z0-9]/i.test(needle),needsRightBoundary=/[a-z0-9]$/i.test(needle);
+  function searchIndex(words) {
     // A phrase must not bridge an edit boundary or another speaker's track.
     const groups=[],byClip=new Map();
     for(const w of words){if(!byClip.has(w.clipId))byClip.set(w.clipId,[]);byClip.get(w.clipId).push(w);}
     for(const clipWords of byClip.values()){let g=[];for(const w of clipWords.sort((a,b)=>a.start-b.start)){if(g.length&&w.start-g[g.length-1].end>1.2){groups.push(g);g=[];}g.push(w);}if(g.length)groups.push(g);}
-    for(const group of groups) {
-      const {text,spans}=searchable(group),hay=text.toLocaleLowerCase();let pos=0;
+    return groups.map(group=>{
+      const {text,spans}=searchable(group);
+      return {hay:text.toLocaleLowerCase(),spans};
+    });
+  }
+  function findMatches(words,query) {
+    return query.trim()?findIndexedMatches(searchIndex(words),query):[];
+  }
+  function findIndexedMatches(groups, query) {
+    query=query.trim();if(!query)return [];
+    const out=[],needle=query.toLocaleLowerCase();
+    const needsLeftBoundary=/^[a-z0-9]/i.test(needle),needsRightBoundary=/[a-z0-9]$/i.test(needle);
+    for(const {hay,spans} of groups) {
+      let pos=0;
       while((pos=hay.indexOf(needle,pos))!==-1) {
         const end=pos+needle.length;
         const left=needsLeftBoundary&&pos>0&&/[a-z0-9]/i.test(hay[pos-1]);
@@ -1809,7 +1861,7 @@
     if(!p||![1,2,3].includes(p.version)||!Array.isArray(p.sources)||!Array.isArray(p.clips))throw Error('This is not a Two Of Coins Studio project.');
     if(p.sources.length>1000||p.clips.length>100000)throw Error('Project exceeds supported size.');
     if(p.mode!==undefined&&!['single','multispeaker'].includes(p.mode))throw Error('Invalid project mode.');
-    const ids=new Set();for(const s of p.sources){if(typeof s.id!=='string'||ids.has(s.id)||typeof s.path!=='string'||!Number.isFinite(s.duration)||s.duration<=0)throw Error('Invalid source media.');ids.add(s.id);if(s.words&&!s.words.every(w=>typeof w.text==='string'&&Number.isFinite(w.start)&&Number.isFinite(w.end)&&w.end>=w.start&&(w.locked===undefined||typeof w.locked==='boolean')))throw Error('Invalid transcript timestamps.');}
+    const ids=new Set();for(const s of p.sources){if(typeof s.id!=='string'||ids.has(s.id)||typeof s.path!=='string'||!Number.isFinite(s.duration)||s.duration<=0)throw Error('Invalid source media.');ids.add(s.id);if(s.words)validateWords(s.words);}
     const sources=new Map(p.sources.map(s=>[s.id,s]));
     if(p.tracks!==undefined){
       if(!Array.isArray(p.tracks)||p.tracks.length<1||p.tracks.length>32)throw Error('Invalid project tracks.');
@@ -1911,6 +1963,6 @@
     }
     return p;
   }
-  const api={uid,DEFAULT_COLORS,DEFAULT_VOLUME_RAMP,magicFillerLabels,collapsedBefore,insertedBefore,masterToTimeline,syncedOpeningRanges,timelineToMasterPoint,regionMultiplierAt,trackGainAt,projectTracks,ensureProjectTracks,remapVolumeRegionsForRemovals,remapVolumeRegionsForGap,isFreeTrack,nextTrackId,ensureMusicTrack,buildSyncedTrackClips,deleteTrack,isSourceInUse,deleteSource,addMusicTrack,addSyncedVoiceTrack,setTrackGain,upsertTrackVolumeRegion,removeTrackVolumeRegion,isMultiSpeaker,isSyncLocked,isSyncedTrack,validTrackIds,assertSyncEditAllowed,trimSyncedPreRoll,collapseSyncedRanges,splitSpeakersAndOpenGap,findFillerOnlySilences,findCollapsibleEditGaps,createMultiSpeakerProject,renderableClips,renderableTracks,deleteProjectRanges,normalizeClip,clipGain,trimClip,placeOnFreeTrack,insertionPoint,moveClip,slideClip,isSingleTrackProject,findSingleTrackSilences,removeSingleTrackSilences,pasteClip,insertSilence,duration,mergeRanges,deleteRanges,split,projectWords,wordIndex,wordsIn,sentences,labels,findMatches,isMatchLocked,filterUnlockedMatches,setWordsLocked,mergeMatchProposals,exportSubtitles,searchable,validate};
+  const api={uid,DEFAULT_COLORS,DEFAULT_VOLUME_RAMP,magicFillerLabels,collapsedBefore,insertedBefore,masterToTimeline,syncedOpeningRanges,timelineToMasterPoint,regionMultiplierAt,trackGainAt,projectTracks,ensureProjectTracks,remapVolumeRegionsForRemovals,remapVolumeRegionsForGap,isFreeTrack,nextTrackId,ensureMusicTrack,buildSyncedTrackClips,deleteTrack,isSourceInUse,deleteSource,addMusicTrack,addSyncedVoiceTrack,setTrackGain,upsertTrackVolumeRegion,removeTrackVolumeRegion,isMultiSpeaker,isSyncLocked,isSyncedTrack,validTrackIds,assertSyncEditAllowed,trimSyncedPreRoll,collapseSyncedRanges,splitSpeakersAndOpenGap,findFillerOnlySilences,findCollapsibleEditGaps,createMultiSpeakerProject,renderableClips,renderableTracks,deleteProjectRanges,normalizeClip,clipGain,normalizedClipGain,trimClip,placeOnFreeTrack,insertionPoint,moveClip,slideClip,isSingleTrackProject,findSingleTrackSilences,removeSingleTrackSilences,pasteClip,insertSilence,duration,mergeRanges,deleteRanges,split,prepareTranscript,projectTranscriptClip,projectWords,wordIndex,wordsIn,sentences,labels,searchIndex,findIndexedMatches,findMatches,isMatchLocked,filterUnlockedMatches,setWordsLocked,mergeMatchProposals,exportSubtitles,searchable,validate};
   if(typeof module!=='undefined')module.exports=api;else root.StudioCore=api;
 })(typeof window!=='undefined'?window:this);

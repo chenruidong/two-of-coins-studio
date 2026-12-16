@@ -473,3 +473,8 @@ button.danger:hover:enabled{background:#a6443b;color:#fff}
   .playback-buttons button{height:36px;font-size:30px}
   .library{padding:12px 12px}
 }
+
+/* The transcript window compensates for measured changes above the viewport. */
+.transcript{overflow-anchor:none}
+/* Avoid a rounded canvas mask for each tiny slice during dense zooms. */
+.lane .clip.narrow:not(.selected){border-radius:0}

@@ -1148,3 +1148,102 @@ test('differentiates filler labels, verified bulk-removal candidates, and auto-k
   assert.match(ui.element('wordContextMenu').innerHTML,/音频偏静/);
   assert.match(ui.element('wordContextMenu').innerHTML,/无需锁定/);
 });
+
+test('clip edits share source data, locking copies one word, and redo restores the same project', async () => {
+  const p = fixture();
+  p.sources[0].processedPeaks = [.4, .6];
+  const ui = editor(p);
+  ui.ruler(1.5);
+  ui.key('x');
+  assert.equal(ui.read('undoStack[0].sources === project.sources'), true);
+  assert.equal(ui.read('undoStack[0].clips[1] === project.clips[2]'), true);
+  assert.equal(ui.read('words.filter(w=>w.track===0 && w.id==="one").length'), 2);
+  ui.contextMenuWord('a:one');
+  ui.contextMenuAction('lock');
+  assert.equal(ui.read(`(() => {
+    const a=undoStack.at(-1).sources[0],b=project.sources[0];
+    return a.peaks===b.peaks && a.processedPeaks===b.processedPeaks &&
+      a.words!==b.words && !a.words[0].locked && b.words[0].locked && a.words[1]===b.words[1];
+  })()`),true);
+  const locked = ui.project();
+  await ui.click('undo');
+  assert.equal(ui.read('words.some(w=>w.locked)'),false);
+  await ui.click('undo');
+  assert.deepEqual(ui.project(),p);
+  await ui.click('redo');
+  await ui.click('redo');
+  assert.deepEqual(ui.project(),locked);
+});
+
+test('cached projections agree with fresh projection and phrase search across splits and ripple edits', async () => {
+  const p=fixture();
+  p.sources[0].words=[
+    {text:'嗯',start:21,end:21.5},
+    {text:'you',start:1,end:1.35},
+    {text:'know',start:1.6,end:2},
+    {text:'嗯',start:11,end:11.7}
+  ];
+  const ui=editor(p);
+  const verify=()=>{
+    const expected=core.projectWords(ui.project());
+    assert.deepEqual(ui.read('chronologicalIndex().list'),expected);
+    const unlocked=core.labels.flatMap(l=>core.filterUnlockedMatches(core.findMatches(expected,l)));
+    assert.equal(Number(ui.element('fillerCount').textContent),unlocked.length);
+    assert.deepEqual(ui.read('matches'),core.findMatches(expected,ui.element('search').value));
+  };
+  ui.search('you know');verify();
+  ui.ruler(1.5);ui.key('x');verify();
+  assert.equal(ui.read('matches.length'),1,'only the unsplit copy matches');
+  ui.search('嗯');
+  ui.select('b');ui.key('z');verify();
+  ui.selectWaveform(9.8,11.25);
+  await ui.click('delete');verify();
+  await ui.click('undo');verify();
+  await ui.click('redo');verify();
+});
+
+test('waveform maxima include edge samples and exclude louder peaks outside the interval', () => {
+  const p=fixture();
+  const peaks=p.sources[0].peaks=Array.from({length:513},(_,i)=>Math.sin(i*7.53)*.6);
+  peaks[15]=-1;peaks[480]=.99;
+  const ui=editor(p);
+  const ranges=[[0,1],[0,513],[15,32],[16,480],[17,480],[32,65],[97,112],[110,401],[477,481],[512,513]];
+  const actual=ui.read(`${JSON.stringify(ranges)}.map(([a,b])=>peakMax(project.sources[0].peaks,a,b))`);
+  ranges.forEach(([a,b],i)=>assert.ok(Math.abs(actual[i]-Math.max(...peaks.slice(a,b).map(Math.abs)))<1e-6));
+});
+
+test('autosave omits only previously cached peaks and preserves transcripts and explicit saves', async () => {
+  const p=fixture();
+  p.version=3;
+  p.sources[0].processedPeaks=[.1,.2];
+  const ui=editor(p,{nativeReply:()=>({result:{directory:'/tmp/test-directory'}})});
+  async function flush(force=false){
+    ui.read(`flushAutoSave(${force})`);
+    await new Promise(resolve=>setImmediate(resolve));
+    return ui.nativeCalls.filter(c=>c.action==='autoSaveProject').at(-1).payload.project.sources[0];
+  }
+  assert.deepEqual(await flush(),p.sources[0],'standalone import seeds both caches');
+  const {peaks,processedPeaks,...metadata}=p.sources[0];
+  assert.deepEqual(await flush(),metadata);
+  assert.deepEqual(await flush(true),p.sources[0]);
+  ui.load({directory:'/tmp/other-directory',project:p});
+  assert.deepEqual(await flush(),metadata,'v3 directory load already hydrated both peak caches');
+  ui.load({directory:'/tmp/test-directory',project:p,missingProcessedCache:true});
+  assert.deepEqual(await flush(),p.sources[0]);
+  await ui.click('saveAs');
+  assert.deepEqual(ui.nativeCalls.find(c=>c.action==='saveProject').payload.project,p);
+});
+
+test('late mirrored scrollbar events cannot cancel newer input on either surface',()=>{
+  const ui=editor(fixture()),timeline=ui.element('timelineScroll'),bar=ui.element('timelineHScroll');
+  ui.zoom(75);
+  for(const [origin,mirror] of [[timeline,bar],[bar,timeline]]){
+    origin.scrollLeft=100;origin.onscroll();
+    assert.equal(mirror.scrollLeft,100);
+    origin.scrollLeft=200;
+    mirror.onscroll();
+    assert.equal(origin.scrollLeft,200);
+    origin.onscroll();
+    assert.equal(mirror.scrollLeft,200);
+  }
+});

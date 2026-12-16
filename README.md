@@ -35,11 +35,11 @@ Open the app, click **Model** in the right sidebar, and download a speech model.
 - **Single track**: click **Import audio** (WAV, MP3, M4A, AIFF, or FLAC).
 - **Multi-speaker**: click **Multi-speaker sync** to add each speaker's track (plus an optional combined Zoom recording for alignment, and optional music tracks). Sync by a shared clap or the Zoom track.
 - **Add / replace tracks**: click **＋ Add track** to add a new voice track (synced automatically via Zoom while keeping other tracks' edits intact) or an unlocked music track at any placement time. Click a track's delete button to remove it with confirmation.
-- **Music**: click **Import music** anytime to add intro, outro, or background tracks.
+- **Music**: click **Import music** anytime to add intro, outro, or background tracks. Right-click any unused resource in the library to delete it.
 
 ### 2. Clean up audio (optional)
-- Click **Preprocess** to reduce background noise and balance speaking volume across tracks.
-- Click **Processed** on the toolbar anytime to compare with the original audio.
+- Use **Edit → Audio Preprocessing…** to reduce background noise and balance speaking volume across tracks, and toggle **Processed** anytime to compare with the original audio.
+- For single-track postprocessing, use **Detect & remove silence** in the left sidebar with editable threshold (dB) and remaining gap (s).
 
 ### 3. Edit by text
 - Click **Transcribe audio** to generate a word-linked transcript.
@@ -48,14 +48,14 @@ Open the app, click **Model** in the right sidebar, and download a speech model.
 - Click **Review matches** (or **Review selected audio**) to listen to **Original** vs. **Edited** and **Approve** or **Restore** each cut individually.
 
 ### 4. Edit on the timeline
-- **Cut**: drag across a waveform and press **Delete**. In multi-speaker mode, speaker tracks stay sync-locked so cuts don't push speakers out of sync.
-- **Arrange**: drag a segment's title to move it, press **X** to split the selected track at the playhead, or press **Z** to delete a selected segment. Use **W / S** to switch tracks and **A / D** to nudge the playhead. Music tracks always move freely.
+- **Cut**: drag across a waveform and press **Delete**. Double-click anywhere in the editor to move the playhead without changing selection. In multi-speaker mode, speaker tracks stay sync-locked so cuts don't push speakers out of sync; use **Collapse dead air** in the left sidebar to close all-silent edit gaps.
+- **Arrange**: select a segment and drag its top-center bar to slide it in time (even on sync-locked tracks), press **X** to split the selected track at the playhead, or press **Z** to delete a selected segment. Use **W / S** to switch tracks, **A / D** to nudge the playhead, **Q / E** (or the speed slider) to adjust playback speed in 0.1× steps, and **T** to hide/show the transcript panel. Music tracks always move freely.
 - **Mix**: select a segment to set volume or drag its yellow handles to fade in/out. Use each track's **M** (mute), **🎧** (playback-only monitor solo), volume control, and **◫** (local volume) to adjust levels.
 
 ### 5. Export
 - Use **File → Export Audio…** (`⌘E`) to save a **WAV** or **M4A** episode.
-- Click **Export subtitles** at the bottom of the transcript panel for **SRT** or **VTT**.
-- Switch between English and Chinese anytime from the **Window** menu.
+- Click **Export subtitles** at the bottom of the transcript panel for **TXT** (default), **SRT**, or **VTT**.
+- Open **Help → Show Cheatsheet** (`⇧⌘/`) anytime for all keyboard shortcuts, and switch between English and Chinese from the **Window** menu.
 - Original recordings are never modified; keep them in place so projects can reopen cleanly. Projects auto-save in `~/two-of-coins-studio/projects/`.
 
 ## Shortcuts
@@ -63,6 +63,9 @@ Open the app, click **Model** in the right sidebar, and download a speech model.
 | Action | Shortcut |
 | --- | --- |
 | Play / pause | `Space` |
+| Playback speed slower / faster (±0.1×) | `Q` / `E` |
+| Hide / show transcript panel | `T` |
+| Show shortcuts cheatsheet | `⇧⌘/` |
 | Delete selection | `Delete` |
 | Delete selected segment | `Z` |
 | Split selected track at playhead | `X` |

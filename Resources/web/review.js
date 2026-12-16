@@ -3,7 +3,15 @@
   'use strict';
   const C = typeof module !== 'undefined' ? require('./core.js') : root.StudioCore;
   const EPS = 0.000001;
-  const copy = value => JSON.parse(JSON.stringify(value));
+  // Review only changes clip arrangements and the review record.
+  function copy(project) {
+    const result = {...project,clips:project.clips.map(c=>({...c}))};
+    if(project.review){
+      const cuts=project.review.cuts.map(cut=>({...cut,ranges:cut.ranges.map(r=>({...r}))}));
+      result.review={...project.review,cuts};
+    }
+    return result;
+  }
   const statuses = new Set(['pending', 'approved', 'restored']);
   const fail = message => { throw Error(message); };
   const withoutReview = project => { const value = {...project}; delete value.review; return value; };
@@ -163,7 +171,7 @@
     validate(project);
     if(project.review!==undefined)fail('This project already has a cut review. Add a cut to the existing review.');
     const cuts=anchorProposals(project,proposals),result=copy(project);
-    result.review={version:1,baselineClips:copy(project.clips),cuts};
+    result.review={version:1,baselineClips:project.clips.map(c=>({...c})),cuts};
     return rebuild(result);
   }
   function add(project,proposals) {
@@ -223,7 +231,7 @@
   function clear(project) {
     validate(project);
     const result=copy(project);
-    if(result.review!==undefined) { result.clips=copy(result.review.baselineClips);delete result.review; }
+    if(result.review!==undefined) { result.clips=result.review.baselineClips.map(c=>({...c}));delete result.review; }
     return result;
   }
   function baselineTime(project,range) {

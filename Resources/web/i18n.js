@@ -7,10 +7,20 @@ const patterns=Object.entries(translations).filter(([key])=>key.includes('{')).s
  const parts=key.split(/(\{\w+\})/),names=[];
  return {regex:new RegExp('^'+parts.map(part=>{if(/^\{\w+\}$/.test(part)){names.push(part.slice(1,-1));return '(.*?)';}return escapeRegex(part);}).join('')+'$','s'),names,value};
 });
+const dynamicText=new Map();
 function text(value){const s=String(value??'');if(language!=='zh')return s;
  if(Object.hasOwn(translations,s))return translations[s];
- for(const pattern of patterns){const match=s.match(pattern.regex);if(match)return pattern.value.replace(/\{(\w+)\}/g,(_,name)=>match[pattern.names.indexOf(name)+1]??'');}
- return s;
+ if(dynamicText.has(s))return dynamicText.get(s);
+ let result=s;
+ for(const pattern of patterns){
+   const match=s.match(pattern.regex);
+   if(match){result=pattern.value.replace(/\{(\w+)\}/g,(_,name)=>match[pattern.names.indexOf(name)+1]??'');break;}
+ }
+ if(s.length<=512){
+   if(dynamicText.size>=1024)dynamicText.delete(dynamicText.keys().next().value);
+   dynamicText.set(s,result);
+ }
+ return result;
 }
 function setLanguage(value){language=value==='zh'?'zh':'en';return language;}
 function apply(doc){if(!doc?.querySelectorAll)return;

@@ -1,7 +1,7 @@
 'use strict';
 const I=StudioI18n, L=value=>I.text(value);
 const C=StudioCore, R=StudioReview, T=StudioCutTiming, $=id=>document.getElementById(id), isNative=!!window.webkit?.messageHandlers?.studio;
-let project={version:3,name:L('Untitled episode'),sources:[],clips:[]},undoStack=[],redoStack=[],selected=new Set(),selectedClip=null,range=null,anchor=null,time=0,playing=false,scale=12,tool='select',filterLabels=new Set(),showFillers=false,words=[],matches=[],fillerMatches=[],allFillerMatches=[],lockedMatchCount=0,dirty=false,busy=false,activeSource=null,pendingTranscribe=null;
+let project={version:3,name:L('Untitled episode'),sources:[],clips:[]},undoStack=[],redoStack=[],selected=new Set(),selectedClip=null,range=null,anchor=null,time=0,playing=false,scale=12,tool='select',filterLabels=new Set(),showFillers=false,words=[],matches=[],lockedMatchCount=0,dirty=false,busy=false,activeSource=null,pendingTranscribe=null;
 let modelStatus=null,modelChoice=null,modelError='';
 let displayLanguage='en',languageChanging=false;
 let copiedClip=null,activeTrack=0,selectedReviewId=null,sidebarMode='transcript',previewPlayback=null,activePlaybackId=null;
@@ -12,7 +12,7 @@ let monitorState=new Map();
 let collapsedTracks=new Set();
 let transcriptHidden=false,sourceMenuId=null,pendingLaneClick=null;
 let projectDir=null,localVol=null,autoSaveTimer=null,pendingHistoryEntry=null,lastSyncDetails=null,recentProjects=[],lastSavedAt='',syncingHScroll=false,clipGainSnapshot=null;
-let requestId=0,pending=new Map(),toastTimer,renderQueued=false,playbackEpoch=0,playPending=false,wantsPlayback=false,transcriptRevision=0,fillerCacheRevision=-1;
+let requestId=0,pending=new Map(),toastTimer,renderQueued=false,playbackEpoch=0,playPending=false,wantsPlayback=false,transcriptRevision=0;
 function native(action,payload={}) {if(!isNative)return Promise.reject(Error(L('Open the macOS app to use audio, transcription, and project files.')));return new Promise((resolve,reject)=>{const id=String(++requestId);pending.set(id,{resolve,reject});window.webkit.messageHandlers.studio.postMessage({id,action,payload});});}
 window.nativeResult=(id,result,error)=>{const p=pending.get(String(id));if(!p)return;pending.delete(String(id));if(error)p.reject(Error(typeof error==='string'?error:error.message||JSON.stringify(error)));else p.resolve(result);};
 window.nativeEvent=(name,data)=>{
@@ -53,7 +53,11 @@ window.nativeEvent=(name,data)=>{
 };
 function escape(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function fmt(t,precise=false){t=Math.max(0,t||0);const ticks=precise?Math.round(t*100):Math.floor(t)*100,min=Math.floor(ticks/6000),sec=Math.floor(ticks/100)%60;return String(min).padStart(2,'0')+':'+String(sec).padStart(2,'0')+(precise?'.'+String(ticks%100).padStart(2,'0'):'');}
-function ui(element,value){element.dataset.uiText=String(value??'');element.textContent=L(value);}
+function ui(element,value){
+  const raw=String(value??''),text=L(raw);
+  if(element.dataset.uiText!==raw)element.dataset.uiText=raw;
+  if(element.textContent!==text)element.textContent=text;
+}
 function toast(message,persistent=false){clearTimeout(toastTimer);ui($('toast'),message);$('toast').classList.toggle('error',!!persistent);$('toast').hidden=false;if(!persistent)toastTimer=setTimeout(()=>$('toast').hidden=true,6000);}
 function isCancelled(e){const m=String(e?.message||'').trim();return m==='Cancelled.'||m===L('Cancelled.');}
 function fail(e,persistent=false){if(!isCancelled(e))toast(e.message,persistent);}
@@ -69,7 +73,9 @@ function setDirty(value=true){
   updateSaveBadge();
   if(isNative)native('dirtyState',{dirty,title:project.name}).catch(()=>{});
 }
-function snapshot(){return JSON.parse(JSON.stringify(project));}
+// Project roots are persistent. Edit by replacing the root and the changed
+// records only. Media arrays are never edited in place, including on restore.
+function snapshot(){return project;}
 function checkpoint(action='edit',summary='',details=null){
   undoStack.push(snapshot());
   if(undoStack.length>60)undoStack.shift();
@@ -86,6 +92,24 @@ function scheduleAutoSave(immediate=false){
   if(immediate)return flushAutoSave();
   autoSaveTimer=setTimeout(()=>{flushAutoSave();},450);
 }
+// ProjectStore caches both peak arrays per source in the project directory.
+// Acknowledge only successful writes. Keep the full payload on the first save,
+// a new destination, changed media, preprocessing and explicit saves.
+let savedMedia=null,saveEpoch=0;
+function rememberSavedMedia(current,directory){
+  savedMedia={directory,sources:new Map(current.sources.map(s=>[s.id,s]))};
+}
+function autoSavePayload(current,entry,force){
+  if(force||!projectDir||savedMedia?.directory!==projectDir||
+     entry?.action==='preprocess'||entry?.action==='magic_edit')return current;
+  return {...current,sources:current.sources.map(source=>{
+    const prev=savedMedia.sources.get(source.id);
+    if(!prev||prev.path!==source.path||prev.peaks!==source.peaks||
+       prev.processedPath!==source.processedPath||prev.processedPeaks!==source.processedPeaks)return source;
+    const {peaks,processedPeaks,...metadata}=source;
+    return metadata;
+  })};
+}
 async function flushAutoSave(forceTranscripts=false){
   if(!isNative||(!project.sources.length&&!project.clips.length))return null;
   const entry=pendingHistoryEntry;
@@ -93,11 +117,18 @@ async function flushAutoSave(forceTranscripts=false){
   pendingHistoryEntry=null;
   lastSyncDetails=null;
   try{
-    const res=await native('autoSaveProject',{project,uiState:currentUiState(),historyEntry:entry,syncDetails:syncDet,forceWriteTranscripts:forceTranscripts});
+    const current=project,epoch=++saveEpoch;
+    const payload=autoSavePayload(current,entry,forceTranscripts);
+    savedMedia=null;
+    const res=await native('autoSaveProject',{project:payload,uiState:currentUiState(),historyEntry:entry,syncDetails:syncDet,forceWriteTranscripts:forceTranscripts});
+    if(epoch!==saveEpoch)return res;
     if(res&&(res.path||res.directory||res.savedAt)){
-      if(res.directory)projectDir=res.directory;
+      if(res.directory){
+        projectDir=res.directory;
+        rememberSavedMedia(current,projectDir);
+      }
       lastSavedAt=formatClock(res.savedAt)||lastSavedAt;
-      setDirty(false);
+      if(project===current)setDirty(false);
     }
     return res;
   }catch(_){return null;}
@@ -121,19 +152,67 @@ function refreshRecentProjects(){
   if(!isNative)return;
   native('listRecentProjects').then(r=>{recentProjects=r?.projects||[];renderRecentProjects();}).catch(()=>{});
 }
-function changed(autoSaveImmediate=false){
+function changed(autoSaveImmediate=false,{clipsOnly=false}={}){
   setDirty();
   time=Math.min(time,C.duration(project));
   clearSelection();
-  render();
+  if(clipsOnly){
+    indexTimeline();
+    const sc=$('timelineScroll'),viewport=sc.clientWidth,scroll=sc.scrollLeft;
+    renderTranscript({edit:true});
+    renderTimeline({layout:false,viewport,scroll});
+  }else render();
   scheduleAutoSave(autoSaveImmediate);
 }
 function clearSelection(){if(previewPlayback)stop();selected.clear();selectedClip=null;range=null;anchor=null;}
-function restore(snapshot){closeWordContextMenu();closeSourceContextMenu();cancelPendingLaneClick();stop();timingIssues=[];renderTimingNotice();const reviewing=!!project.review;project=JSON.parse(JSON.stringify(snapshot));if(reviewing!==!!project.review)sidebarMode=project.review?'review':'transcript';localVol=null;clearSelection();setDirty();time=Math.min(time,C.duration(project));render();scheduleAutoSave(false);}
+function restore(saved){
+  closeWordContextMenu();closeSourceContextMenu();cancelPendingLaneClick();stop();
+  timingIssues=[];renderTimingNotice();
+  const reviewing=!!project.review;
+  project=saved;
+  if(reviewing!==!!project.review)sidebarMode=project.review?'review':'transcript';
+  localVol=null;clearSelection();setDirty();
+  time=Math.min(time,C.duration(project));
+  render();scheduleAutoSave(false);
+}
 function history(back){const from=back?undoStack:redoStack,to=back?redoStack:undoStack;if(!from.length||busy)return;to.push(snapshot());restore(from.pop());}
 function work(title,cancellable=false){stop();clearTimeout(toastTimer);$('toast').hidden=true;busy=true;ui($('progressTitle'),title);ui($('progressDetail'),'Working locally on your Mac…');$('progressValue').removeAttribute('value');$('cancelWork').hidden=!cancellable;$('progress').hidden=false;renderControls();}
 function finished(){busy=false;$('progress').hidden=true;renderControls();}
-async function importAudio(){if(busy||arrangementBlocked())return;work('Importing audio');try{const r=await native('importAudio');const sources=Array.isArray(r)?r:r.sources||[];if(sources.length){await ensureProjectDirForSources();checkpoint('import','Imported '+sources.map(s=>s.name).join(', '),{sources:sources.map(s=>s.name)});if(C.isSyncLocked(project)){for(const s of sources)project.sources.push(s);activeSource=sources[0].id;changed(true);toast(sources.length===1?'Imported to library. Add to an unlocked Music track if needed.':sources.length+' recordings imported to library.');}else{const ensured=C.ensureProjectTracks(project);let voiceTrack=ensured.tracks.find(t=>t.role==='speaker');if(!voiceTrack){const vid=C.nextTrackId(ensured.tracks);voiceTrack={id:vid,name:'Voice',role:'speaker',color:C.DEFAULT_COLORS[0],muted:false,solo:false,gain:1,includeInExport:true};ensured.tracks.unshift(voiceTrack);project=ensured;renderedTracksSignature='';renderedLabelsSignature='';}for(const s of sources){project.sources.push(s);project.clips.push({id:C.uid(),sourceId:s.id,sourceStart:0,duration:s.duration,start:Math.max(0,...project.clips.filter(c=>c.track===voiceTrack.id).map(c=>c.start+c.duration)),track:voiceTrack.id});}activeSource=sources[0].id;activeTrack=voiceTrack.id;changed(true);fit();toast(sources.length===1?'Recording imported. Ready to transcribe.':sources.length+' recordings imported.');}}}catch(e){fail(e);}finally{finished();}}
+async function importAudio(){
+  if(busy||arrangementBlocked())return;
+  work('Importing audio');
+  try{
+    const r=await native('importAudio');
+    const sources=Array.isArray(r)?r:r.sources||[];
+    if(!sources.length)return;
+    await ensureProjectDirForSources();
+    checkpoint('import','Imported '+sources.map(s=>s.name).join(', '),{sources:sources.map(s=>s.name)});
+    activeSource=sources[0].id;
+    const library=project.sources.concat(sources);
+    if(C.isSyncLocked(project)){
+      project={...project,sources:library};
+      changed(true);
+      toast(sources.length===1?'Imported to library. Add to an unlocked Music track if needed.':sources.length+' recordings imported to library.');
+      return;
+    }
+    const tracks=tracksList();
+    let voice=tracks.find(t=>t.role==='speaker');
+    if(!voice){
+      voice={id:C.nextTrackId(tracks),name:'Voice',role:'speaker',color:C.DEFAULT_COLORS[0],muted:false,solo:false,gain:1,includeInExport:true};
+      project={...project,tracks:[voice,...tracks]};
+      renderedTracksSignature='';renderedLabelsSignature='';
+    }
+    const clips=project.clips.slice();
+    let start=clips.reduce((end,c)=>c.track===voice.id?Math.max(end,c.start+c.duration):end,0);
+    for(const source of sources){
+      clips.push({id:C.uid(),sourceId:source.id,sourceStart:0,duration:source.duration,start,track:voice.id});
+      start+=source.duration;
+    }
+    project={...project,sources:library,clips};activeTrack=voice.id;
+    setFitScale();changed(true);
+    toast(sources.length===1?'Recording imported. Ready to transcribe.':sources.length+' recordings imported.');
+  }catch(e){fail(e);}finally{finished();}
+}
 function musicStartFor(trackId,duration,preferred=time){
   const existing=project.clips.filter(c=>c.track===trackId);
   const start=Math.max(0,Number.isFinite(preferred)?preferred:0);
@@ -151,17 +230,17 @@ async function importMusic(){
       checkpoint('import_music','Imported music: '+sources.map(s=>s.name).join(', '),{sources:sources.map(s=>s.name)});
       const prevTrackCount=tracksList().length;
       const ensured=C.ensureMusicTrack(project);
-      project=ensured.project;
-      const musicTrackId=ensured.trackId;
+      const next=ensured.project,musicTrackId=ensured.trackId;
       let firstClipId=null,cursor=null;
       for(const s of sources){
-        project.sources.push(s);
+        next.sources.push(s);
         const start=cursor==null?musicStartFor(musicTrackId,s.duration,time):cursor;
         const clip={id:C.uid(),sourceId:s.id,sourceStart:0,duration:s.duration,start,track:musicTrackId};
-        project.clips=C.placeOnFreeTrack(project.clips,clip,start,musicTrackId);
+        next.clips=C.placeOnFreeTrack(next.clips,clip,start,musicTrackId);
         if(!firstClipId)firstClipId=clip.id;
         cursor=start+s.duration;
       }
+      project=next;
       activeSource=sources[0].id;
       activeTrack=musicTrackId;
       if(tracksList().length!==prevTrackCount){renderedTracksSignature='';renderedLabelsSignature='';}
@@ -203,8 +282,7 @@ function addSource(id,track){
   const free=C.isFreeTrack(project,targetTrack);
   const start=free?musicStartFor(targetTrack,s.duration,time):Math.max(0,...project.clips.filter(c=>c.track===targetTrack).map(c=>c.start+c.duration));
   const clip={id:C.uid(),sourceId:id,sourceStart:0,duration:s.duration,start,track:targetTrack};
-  if(free)project.clips=C.placeOnFreeTrack(project.clips,clip,start,targetTrack);
-  else project.clips.push(clip);
+  project={...project,clips:free?C.placeOnFreeTrack(project.clips,clip,start,targetTrack):[...project.clips,clip]};
   if(addedTrack){renderedTracksSignature='';renderedLabelsSignature='';}
   activeTrack=targetTrack;
   changed();
@@ -423,8 +501,9 @@ function renderSources(){
   $('sources').innerHTML=project.sources.map(s=>`<div class="source ${activeSource===s.id?'selected':''}" data-source="${escape(s.id)}"><div class="source-top"><span class="source-symbol">≋</span><div class="source-name"><b title="${escape(s.name)}">${escape(s.name)}</b><small>${fmt(s.duration)} · ${L(s.channels===1?'Mono':'Stereo')}</small></div></div><div class="source-controls">${multi?`<button data-add="${musicTrack?musicTrack.id:'music'}">${L('＋ Music')}</button>`:`<button data-add="${voiceTrack?voiceTrack.id:'voice'}">${L('＋ Voice')}</button><button data-add="${musicTrack?musicTrack.id:'music'}">${L('＋ Music')}</button>`}<button data-transcribe title="${escape(L('Transcribe this recording'))}">文</button></div>${s.words?.length?'<div class="source-transcribed">'+L('✓ Transcript ready')+'</div>':''}</div>`).join('');
 }
 function laneY(track){return laneMetrics(track).top;}
-function timelineWidth(){return Math.max($('timelineScroll').clientWidth,Math.ceil((C.duration({clips:drag?.preview||project.clips})+Math.max(2,30/scale))*scale));}
-let wordByKey,wordsByClip,allWords,matchKeys,fillerKeys,displayMatchKeys=new Set(),wordMenuKeys=[];
+function timelineWidth(viewport=$('timelineScroll').clientWidth){return Math.max(viewport,Math.ceil((C.duration({clips:drag?.preview||project.clips})+Math.max(2,30/scale))*scale));}
+const wordByKey=new Map(),fillerKeys=new Set(),fillerCounts=new Map();
+let wordsByClip=new Map(),allWords,displayMatchKeys=new Set(),wordMenuKeys=[];
 let bulkCandidateKeys=new Set(),keptMatchKeys=new Set(),keptMatchReasons=new Map(),bulkCandidateCount=0,keptMatchCount=0;
 let cutActivityCache=new Map(),pendingActivityJobs=[],candidateCheckScheduled=false,candidateCheckEpoch=0;
 const transcriptNodes=new Map(),captionNodes=new Map(),captionBands=new Map();
@@ -466,19 +545,99 @@ function markWord(key,state,on){
   transcriptNodes.get(key)?.classList.toggle(state,on);
   captionNodes.get(key)?.classList.toggle(state,on);
 }
-function indexTimeline(){
-  words=C.projectWords(project);
-  allWords=C.wordIndex(words);
-  wordByKey=new Map();
-  wordsByClip=new Map();
-  const starts=new Map(project.clips.map(c=>[c.id,c.start]));
-  for(const w of words){
-    wordByKey.set(w.key,w);
-    if(!wordsByClip.has(w.clipId))wordsByClip.set(w.clipId,[]);
-    wordsByClip.get(w.clipId).push(w);
+// A clip projection owns its occurrences, sentences and searchable text.
+// Edit boundaries can split a token or a phrase, so only reuse whole,
+// unchanged projections (including their source word-array identity).
+function projectClip(clip,sourceWords){
+  const list=C.projectTranscriptClip(clip,sourceWords);
+  const search=C.searchIndex(list),fillers=new Map();
+  for(const label of C.labels){
+    const found=C.findIndexedMatches(search,label);
+    if(found.length)fillers.set(label,found);
   }
-  for(const [id,list] of wordsByClip)wordsByClip.set(id,{...C.wordIndex(list),origin:starts.get(id)});
+  return {...C.wordIndex(list),clip,sourceWords,origin:clip.start,search,fillers,sentences:C.sentences(list)};
+}
+function sameSourceInterval(index,c,sourceWords){
+  const prev=index?.clip;
+  return prev&&index.sourceWords===sourceWords&&prev.sourceId===c.sourceId&&prev.track===c.track&&
+    prev.sourceStart===c.sourceStart&&prev.duration===c.duration;
+}
+// These are private UI projections, never the source words in history.
+// Recompute from source timestamps so repeated ripple edits cannot drift.
+function repositionProjection(index,clip){
+  const {list,maxEnds}=index;
+  let max=-Infinity;
+  for(let i=0;i<list.length;i++){
+    const w=list[i];
+    w.start=clip.start+w.sourceWordStart-clip.sourceStart;
+    w.end=clip.start+w.sourceWordEnd-clip.sourceStart;
+    maxEnds[i]=max=Math.max(max,w.end);
+  }
+  for(const s of index.sentences){
+    s.start=s.words[0].start;s.end=s.words.at(-1).end;
+  }
+  for(const found of index.fillers.values())for(const m of found){
+    m.start=m.words[0].start;
+    m.end=m.words.reduce((end,w)=>Math.max(end,w.end),-Infinity);
+  }
+  index.origin=clip.start;
+  index.clip=clip;
+}
+function indexTimeline(){
+  const sources=new Map(project.sources.map(s=>[s.id,s.words]));
+  const next=new Map(),added=[],removed=[];
+  let moved=false;
+  for(const clip of project.clips){
+    const sourceWords=sources.get(clip.sourceId);
+    if(!sourceWords?.length)continue;
+    let index=wordsByClip.get(clip.id);
+    if(!sameSourceInterval(index,clip,sourceWords)){
+      index=projectClip(clip,sourceWords);
+      added.push(index);
+    }else if(index.origin!==clip.start){
+      repositionProjection(index,clip);
+      moved=true;
+    }
+    next.set(clip.id,index);
+  }
+  for(const [id,index] of wordsByClip)if(index!==next.get(id))removed.push(index);
+  wordsByClip=next;
+  if(!added.length&&!removed.length&&!moved)return;
+  // Update key lookup and label counts in proportion to the edited clips.
+  for(const index of removed.concat(added)){
+    if(!index.list.length)continue;
+    const adding=next.get(index.clip.id)===index;
+    for(const w of index.list){
+      if(adding)wordByKey.set(w.key,w);
+      else {wordByKey.delete(w.key);fillerKeys.delete(w.key);}
+    }
+    for(const [label,found] of index.fillers){
+      let count=fillerCounts.get(label)||0;
+      for(const match of found)if(!C.isMatchLocked(match)){
+        count+=adding?1:-1;
+        if(adding)for(const w of match.words)fillerKeys.add(w.key);
+      }
+      fillerCounts.set(label,count);
+    }
+  }
+  // Keep occurrences in project clip order. Only playback, range selection
+  // and export need a merged chronological view across all speakers.
+  if(added.length||removed.length){
+    const lists=[...next.values()].map(index=>index.list);
+    // Bound the argument count on projects with thousands of segments.
+    words=lists.length<10000?[].concat(...lists):lists.flat();
+  }
+  allWords=null;
   transcriptRevision++;
+}
+function chronologicalIndex(){
+  return allWords??=C.wordIndex(words.slice().sort((a,b)=>a.start-b.start||a.track-b.track));
+}
+function orderedClipsWithWords(){
+  // Match Core.sentences and Core.findMatches: ties follow the first
+  // occurrence of each clip in the merged transcript.
+  return [...wordsByClip.values()].filter(idx=>idx.list.length)
+    .sort((a,b)=>a.list[0].start-b.list[0].start||a.clip.track-b.clip.track);
 }
 function wordClasses(w){
   const active=playing&&!previewPlayback&&time>=w.start&&time<w.end;
@@ -515,7 +674,7 @@ function truncateCaptionText(str,maxPx){
 function captionLane(clip,scroll,viewport){
   if(trackOf(clip.track)?.role!=='speaker')return '';
   const index=wordsByClip.get(clip.id);
-  if(!index)return '<div class="clip-caption">'+L(clip.kind==='silence'?'Pause':'Transcribe to see words here')+'</div>';
+  if(!index?.list.length)return '<div class="clip-caption">'+L(clip.kind==='silence'?'Pause':'Transcribe to see words here')+'</div>';
   // Move previews share the index with the saved occurrence.
   const shift=clip.start-index.origin;
   const visStart=Math.max(clip.start,scroll/scale-.5),visEnd=Math.min(clip.start+clip.duration,(scroll+viewport)/scale+.5);
@@ -547,7 +706,7 @@ function captionLane(clip,scroll,viewport){
     }
     // Zoomed out / dense run: pack the first few consecutive words cleanly then append "…"
     let nextPauseLeft=clipEndPx;
-    for(let k=i+1;k<visWords.length;k++){
+    for(let k=i+1;k<visWords.length&&(visWords[k].start-w.start)*scale<=CHUNK_MAX_PX+4;k++){
       if(visWords[k].start-visWords[k-1].end>0.45){
         nextPauseLeft=(visWords[k].start-index.origin)*scale-4;
         break;
@@ -591,60 +750,142 @@ function captionLane(clip,scroll,viewport){
   }
   return '<div class="clip-caption">'+buttons.join('')+'</div>';
 }
-function syncHorizontalScrollbar(width=timelineWidth()){
+function syncHorizontalScrollbar(width=timelineWidth(),left=$('timelineScroll').scrollLeft){
   const wrap=$('timelineHScrollWrap'),hScroll=$('timelineHScroll'),inner=$('timelineHScrollInner'),sc=$('timelineScroll');
   if(wrap)wrap.hidden=!$('empty').hidden;
   if(inner)inner.style.width=width+'px';
-  if(hScroll&&sc&&!syncingHScroll){
+  if(hScroll&&sc&&!syncingHScroll&&left!==syncedLeft){
     syncingHScroll=true;
-    hScroll.scrollLeft=sc.scrollLeft;
+    hScroll.scrollLeft=left;syncedLeft=left;
     syncingHScroll=false;
   }
 }
-function renderTimeline(){
-  renderTracksLayout();
+// Keep live clip elements keyed by occurrence, including their canvas and
+// caption band. Detached canvases are recycled only within the current lane.
+const laneViews=new WeakMap();
+let captionRevision=0,captionSelection=new Set(),lastScroll=0,syncedLeft=null,lastTicks='';
+function beginLane(lane,visible){
+  if(!lane.insertAdjacentHTML){
+    lane.innerHTML='';
+    return ()=>{const el=document.createElement('div');lane.appendChild(el);return el;};
+  }
+  let view=laneViews.get(lane);
+  if(!view){
+    view={nodes:new Map(),pool:[]};
+    laneViews.set(lane,view);
+  }
+  for(const [key,el] of view.nodes)if(!visible.has(key)){
+    el.remove();view.nodes.delete(key);
+    if(el.dataset.clip&&view.pool.length<4)view.pool.push(el);
+  }
+  let cursor=lane.firstElementChild;
+  return (key,recycle=false)=>{
+    let el=view.nodes.get(key);
+    if(!el){
+      el=(recycle&&view.pool.pop())||document.createElement('div');
+      view.nodes.set(key,el);
+    }
+    if(el!==cursor)lane.insertBefore(el,cursor);
+    cursor=el.nextElementSibling;
+    return el;
+  };
+}
+function renderClipContent(el,clip,source,header,controls,scroll,viewport){
+  if(!el.insertAdjacentHTML){
+    el.innerHTML=header+controls+(source?'<canvas></canvas>':'')+captionLane(clip,scroll,viewport);
+    if(source)drawWave(el.querySelector('canvas'),source,clip,scroll,viewport);
+    return;
+  }
+  let view=el.clipView;
+  if(!view||!!source!==!!view.canvas){
+    el.innerHTML='<div class="clip-header"></div>'+(source?'<canvas></canvas>':'')+'<div class="clip-tools"></div>';
+    view=el.clipView={canvas:el.querySelector('canvas'),tools:el.querySelector('.clip-tools')};
+  }
+  if(view.header!==header){
+    el.firstElementChild.outerHTML=header;
+    view.header=header;
+  }
+  if(view.controls!==controls){view.tools.innerHTML=controls;view.controls=controls;}
+  const index=wordsByClip.get(clip.id);
+  const left=clip.start*scale,right=left+clip.duration*scale;
+  const start=Math.max(left,Math.floor((scroll-48)/96)*96);
+  const end=Math.min(right,Math.ceil((scroll+viewport+48)/96)*96);
+  const key=[clip.id,clip.track,clip.kind,left,right,start,end,scale,captionRevision,displayLanguage];
+  if(view.index!==index||!view.key||key.some((v,i)=>v!==view.key[i])){
+    const html=captionLane(clip,start,Math.max(0,end-start));
+    if(html!==view.caption||view.revision!==captionRevision){
+      view.band?.remove();
+      if(html)el.insertAdjacentHTML('beforeend',html);
+      view.band=html?el.lastElementChild:null;
+      view.caption=html;view.revision=captionRevision;
+    }
+    view.index=index;view.key=key;
+  }
+  if(view.band){
+    captionBands.set(clip.id,view.band);
+    for(const button of view.band.querySelectorAll('[data-word-key]'))captionNodes.set(button.dataset.wordKey,button);
+  }
+  if(source)drawWave(view.canvas,source,clip,scroll,viewport);
+}
+function renderTimeline({layout=true,scrollOnly=false,viewport,scroll}={}){
+  if(layout)renderTracksLayout();
+  const sc=$('timelineScroll');
+  viewport??=sc.clientWidth;
+  scroll??=sc.scrollLeft;
+  const width=timelineWidth(viewport);
+  lastScroll=scroll;
+  if(selected.size!==captionSelection.size||[...selected].some(k=>!captionSelection.has(k))){
+    captionSelection=new Set(selected);captionRevision++;
+  }
   captionNodes.clear();captionBands.clear();
-  const width=timelineWidth(),scroll=$('timelineScroll').scrollLeft,viewport=$('timelineScroll').clientWidth;
   $('timeline').style.width=width+'px';
   const step=[.1,.25,.5,1,2,5,10,15,30,60,120,300,600,1800,3600].find(s=>s*scale>=70)||3600;
   const first=Math.max(0,Math.floor(scroll/(step*scale))*step),last=Math.min(width/scale,(scroll+viewport)/scale+step);
-  let ticks='';for(let t=first;t<=last;t+=step)ticks+=`<span class="tick" style="left:${t*scale}px">${fmt(t,step<1)}</span>`;$('ruler').innerHTML=ticks;
+  let ticks='';for(let t=first;t<=last;t+=step)ticks+=`<span class="tick" style="left:${t*scale}px">${fmt(t,step<1)}</span>`;
+  if(ticks!==lastTicks){$('ruler').innerHTML=ticks;lastTicks=ticks;}
   const syncOpenings=C.isSyncLocked(project)?C.syncedOpeningRanges(project.sync):[];
   for(const lane of document.querySelectorAll('.lane')){
     const track=Number(lane.dataset.track),tMeta=trackOf(track),clips=(drag?.preview||project.clips).filter(c=>c.track===track);
     lane.classList?.toggle?.('active-track',track===activeTrack);
-    const placeholder=tMeta?.role==='reference'?L('Combined reference track (excluded from export)'):tMeta?.role==='music'?L('Add a resource to the music track'):L('Import an audio file to start your episode');
-    lane.innerHTML=clips.length?'':`<div class="lane-placeholder">${placeholder}</div>`;
-    if(syncOpenings.length&&(tMeta?.role==='speaker'||tMeta?.role==='reference')){
-      for(const gap of syncOpenings){
-        if(gap.end*scale<scroll-50||gap.start*scale>scroll+viewport+50)continue;
-        const gapEl=document.createElement('div');
-        gapEl.className='sync-gap-band';
-        gapEl.style.left=(gap.start*scale)+'px';
-        gapEl.style.width=Math.max(2,(gap.end-gap.start)*scale)+'px';
-        gapEl.innerHTML=`<span>♫ ${gap.duration.toFixed(1)}s</span>`;
-        lane.appendChild(gapEl);
-      }
+    const inView=(a,b)=>b*scale>=scroll-100&&a*scale<=scroll+viewport+100;
+    const gaps=tMeta?.role==='speaker'||tMeta?.role==='reference'?syncOpenings.filter(g=>inView(g.start,g.end)):[];
+    const regions=(tMeta?.volumeRegions||[]).filter(r=>inView(r.start,r.end)&&!(localVol?.trackId===track&&localVol.regionId===r.id));
+    const visible=clips.filter(c=>inView(c.start,c.start+c.duration));
+    const keys=new Set(visible.map(c=>'clip:'+c.id));
+    if(!clips.length)keys.add('placeholder');
+    for(const gap of gaps)keys.add('gap:'+gap.start);
+    for(const reg of regions)keys.add('volume:'+reg.id);
+    const node=beginLane(lane,keys);
+    if(!clips.length){
+      const el=node('placeholder');
+      el.className='lane-placeholder';
+      ui(el,tMeta?.role==='reference'?'Combined reference track (excluded from export)':tMeta?.role==='music'?'Add a resource to the music track':'Import an audio file to start your episode');
     }
-    if(Array.isArray(tMeta?.volumeRegions)){
-      for(const reg of tMeta.volumeRegions){
-        if(reg.end*scale<scroll-50||reg.start*scale>scroll+viewport+50)continue;
-        if(localVol&&localVol.trackId===track&&localVol.regionId===reg.id)continue;
-        const band=document.createElement('div');
-        band.className='volume-region-band';
-        band.dataset.volRegion=reg.id;
-        band.dataset.volTrack=String(track);
-        band.style.left=(reg.start*scale)+'px';
-        band.style.width=Math.max(4,(reg.end-reg.start)*scale)+'px';
-        band.title=`${gainLabel(reg.gain)} (${gainDbLabel(reg.gain)}) · ${fmt(reg.start,true)}–${fmt(reg.end,true)}`;
-        band.innerHTML=`<span>${escape(gainDbLabel(reg.gain))}</span>`;
-        lane.appendChild(band);
-      }
+    for(const gap of gaps){
+      const el=node('gap:'+gap.start);
+      el.className='sync-gap-band';
+      el.style.left=gap.start*scale+'px';
+      el.style.width=Math.max(2,(gap.end-gap.start)*scale)+'px';
+      const html=`<span>♫ ${gap.duration.toFixed(1)}s</span>`;
+      if(el.innerHTML!==html)el.innerHTML=html;
     }
-    for(const clip of clips){
-      if(clip.start*scale>scroll+viewport+100||(clip.start+clip.duration)*scale<scroll-100)continue;
+    for(const reg of regions){
+      const el=node('volume:'+reg.id);
+      el.className='volume-region-band';
+      el.dataset.volRegion=reg.id;el.dataset.volTrack=String(track);
+      el.style.left=reg.start*scale+'px';
+      el.style.width=Math.max(4,(reg.end-reg.start)*scale)+'px';
+      el.title=`${gainLabel(reg.gain)} (${gainDbLabel(reg.gain)}) · ${fmt(reg.start,true)}–${fmt(reg.end,true)}`;
+      const html=`<span>${escape(gainDbLabel(reg.gain))}</span>`;
+      if(el.innerHTML!==html)el.innerHTML=html;
+    }
+    for(const clip of visible){
       const source=project.sources.find(s=>s.id===clip.sourceId);if(!source&&clip.kind!=='silence')continue;
-      const el=document.createElement('div');el.className='clip'+(selectedClip===clip.id?' selected':'')+(clip.kind==='silence'?' silence':'')+((drag?.kind==='move'||drag?.kind==='slide')&&drag.moved&&drag.id===clip.id?' dragging':'');el.dataset.clip=clip.id;el.style.left=clip.start*scale+'px';el.style.width=clip.duration*scale+'px';
+      const el=node('clip:'+clip.id,true);
+      const cls='clip'+(clip.duration*scale<20?' narrow':'')+(selectedClip===clip.id?' selected':'')+(clip.kind==='silence'?' silence':'')+((drag?.kind==='move'||drag?.kind==='slide')&&drag.moved&&drag.id===clip.id?' dragging':'');
+      if(el.className!==cls)el.className=cls;
+      if(el.dataset.clip!==clip.id)el.dataset.clip=clip.id;
+      el.style.left=clip.start*scale+'px';el.style.width=clip.duration*scale+'px';
       if(C.isMultiSpeaker(project)&&tMeta?.color)el.style.borderColor=tMeta.color;
       const name=source?.name||L('Silence'),effect=C.normalizeClip(clip),clipWidth=clip.duration*scale;
       let moveBarHtml='';
@@ -660,29 +901,100 @@ function renderTimeline(){
       }
       const handles=!project.review&&selectedClip===clip.id&&source?`<div class="fade-region in" style="width:${effect.fadeIn*scale}px"></div><div class="fade-region out" style="width:${effect.fadeOut*scale}px"></div><button class="fade-handle in" data-fade="fadeIn" aria-label="Drag fade in" title="Fade in: ${effect.fadeIn.toFixed(2)} s" style="left:${Math.max(0,Math.min(clipWidth-14,effect.fadeIn*scale-7))}px">Ⅱ</button><button class="fade-handle out" data-fade="fadeOut" aria-label="Drag fade out" title="Fade out: ${effect.fadeOut.toFixed(2)} s" style="right:${Math.max(0,Math.min(clipWidth-14,effect.fadeOut*scale-7))}px">Ⅱ</button><div class="fade-label" style="left:${Math.max(5,scroll-clip.start*scale+5)}px">↗ ${effect.fadeIn.toFixed(1)}s · ↘ ${effect.fadeOut.toFixed(1)}s · ${Math.round(effect.gain*100)}%</div>`:'';
       const headerTitle=C.isSyncedTrack(project,clip.track)?name:C.isFreeTrack(project,clip.track)?L('Drag freely · '+name):L('Drag to insert · '+name);
-      el.innerHTML=`<div class="clip-header" title="${escape(headerTitle)}">${escape(name)} · ${fmt(clip.duration)}</div>${moveBarHtml}${source?'<canvas></canvas>':''}${handles}${captionLane(clip,scroll,viewport)}`;lane.appendChild(el);
-      const band=el.querySelector('.clip-caption');
-      if(band){
-        captionBands.set(clip.id,band);
-        for(const button of band.querySelectorAll('[data-word-key]'))captionNodes.set(button.dataset.wordKey,button);
-      }
-      if(source)drawWave(el.querySelector('canvas'),source,clip,scroll,viewport);
+      const header=`<div class="clip-header" title="${escape(headerTitle)}">${escape(name)} · ${fmt(clip.duration)}</div>`;
+      renderClipContent(el,clip,source,header,moveBarHtml+handles,scroll,viewport);
     }
   }
-  $('empty').hidden=!!project.sources.length||!!project.clips.length;
-  if(!$('empty').hidden)renderRecentProjects();
-  syncHorizontalScrollbar(width);
-  updateSelection();updateLocalVolumeUI();updatePlayback();renderInsertionMarker();
+  if(!scrollOnly){
+    $('empty').hidden=!!project.sources.length||!!project.clips.length;
+    if(!$('empty').hidden)renderRecentProjects();
+    syncHorizontalScrollbar(width,scroll);
+    updateSelection();updateLocalVolumeUI();renderInsertionMarker();
+  }
+  updatePlayback();
 }
+// A sparse table over 16-sample blocks. For any pixel interval, read two
+// overlapping maxima and at most 30 edge samples. Never include peaks beyond
+// a cut, even at fit-to-episode zoom. Keep serializable source arrays intact.
+const peakTables=new WeakMap();
+const peakBlock=16;
+function peakTable(peaks){
+  let levels=peakTables.get(peaks);
+  if(levels)return levels;
+  const blocks=new Float32Array(Math.floor(peaks.length/peakBlock));
+  for(let b=0,i=0;b<blocks.length;b++){
+    let max=0;
+    for(let j=0;j<peakBlock;j++)max=Math.max(max,Math.abs(peaks[i++]||0));
+    blocks[b]=max;
+  }
+  levels=[blocks];
+  for(let step=1;2*step<=blocks.length;step*=2){
+    const prev=levels.at(-1),level=new Float32Array(prev.length-step);
+    for(let i=0;i<level.length;i++)level[i]=Math.max(prev[i],prev[i+step]);
+    levels.push(level);
+  }
+  peakTables.set(peaks,levels);
+  return levels;
+}
+function peakMax(peaks,from,to){
+  let max=0;
+  const a=Math.ceil(from/peakBlock),b=Math.floor(to/peakBlock);
+  if(b>a){
+    const k=31-Math.clz32(b-a),level=peakTable(peaks)[k];
+    max=Math.max(level[a],level[b-(1<<k)]);
+    for(;from<a*peakBlock;from++)max=Math.max(max,Math.abs(peaks[from]||0));
+    from=b*peakBlock;
+  }
+  for(;from<to;from++)max=Math.max(max,Math.abs(peaks[from]||0));
+  return max;
+}
+const waveCache=new WeakMap();
 function drawWave(canvas,source,clip,scroll,viewport){
   const lm=laneMetrics(clip.track),tMeta=trackOf(clip.track);
   const previewTrack=(localVol&&localVol.trackId===clip.track)?{...(tMeta||{id:clip.track,gain:1}),volumeRegions:[...(tMeta?.volumeRegions||[]).filter(r=>r.id!==localVol.regionId),{id:localVol.regionId||'__preview__',start:localVol.start,end:localVol.end,gain:localVol.gain,ramp:localVol.ramp}]}:tMeta;
-  const offset=Math.max(0,scroll-clip.start*scale-10),width=Math.max(1,Math.min(clip.duration*scale-offset,viewport+20)),height=lm.waveHeight,dpr=window.devicePixelRatio||1;
-  canvas.style.left=offset+'px';canvas.style.width=width+'px';canvas.style.height=height+'px';canvas.width=Math.ceil(width*dpr);canvas.height=Math.ceil(height*dpr);
-  const ctx=canvas.getContext('2d');ctx.scale(dpr,dpr);ctx.strokeStyle=tMeta?.color||(tMeta?.role==='music'?'#9b98bc':'#87b9c8');ctx.lineWidth=1;
-  const useProc=Boolean(project.audioProcessing?.enabled);
-  const peaks=(useProc&&Array.isArray(source.processedPeaks)&&source.processedPeaks.length)?source.processedPeaks:(source.peaks||[]),pps=peaks.length/source.duration;
-  ctx.beginPath();for(let x=0;x<width;x+=3){const rel=(offset+x)/scale,t=clip.sourceStart+rel,from=Math.floor(t*pps),to=Math.min(peaks.length,Math.max(from+1,Math.ceil((t+3/scale)*pps)));let v=0;for(let i=from;i<to;i++)v=Math.max(v,Math.abs(peaks[i]||0));const g=C.clipGain(clip,rel)*C.trackGainAt(previewTrack,clip.start+rel);const amp=Math.max(1,Math.min(height*.47,v*height*.48*g));ctx.moveTo(x+.5,height/2-amp);ctx.lineTo(x+.5,height/2+amp);}ctx.stroke();
+  const peaks=project.audioProcessing?.enabled&&source.processedPeaks?.length?source.processedPeaks:source.peaks;
+  const height=lm.waveHeight,dpr=window.devicePixelRatio||1;
+  const color=tMeta?.color||(tMeta?.role==='music'?'#9b98bc':'#87b9c8');
+  // Align the buffer to the 3 px waveform grid. Small scrolls reuse it.
+  const offset=Math.max(0,Math.floor((scroll-clip.start*scale-48)/96)*96);
+  const width=Math.max(1,Math.min(clip.duration*scale-offset,viewport+192));
+  // Below one column the interval is the entire clip at any zoom. Its
+  // parent clips the buffer, so the same raster remains exact.
+  const singleColumn=clip.duration*scale<=3;
+  const regions=tMeta?.volumeRegions?.length?tMeta.volumeRegions:null;
+  const preview=localVol?.trackId===clip.track?localVol:null;
+  const key=[source.duration,clip.sourceStart,clip.duration,singleColumn?0:scale,offset,singleColumn?3:width,height,dpr,color,
+    clip.gain,clip.fadeIn,clip.fadeOut,previewTrack?.gain,regions||preview?clip.start:0,
+    preview?.regionId,preview?.start,preview?.end,preview?.gain,preview?.ramp];
+  const cached=waveCache.get(canvas);
+  if(cached&&cached.peaks===peaks&&cached.regions===regions&&key.every((v,i)=>v===cached.key[i]))return;
+  waveCache.set(canvas,{peaks,regions,key});
+  // Reuse the backing store while small clips change size in a zoom sweep.
+  const bufferWidth=Math.max(24,width);
+  canvas.style.left=offset+'px';canvas.style.width=bufferWidth+'px';canvas.style.height=height+'px';
+  const w=Math.ceil(bufferWidth*dpr),h=Math.ceil(height*dpr);
+  const ctx=canvas.getContext('2d');
+  if(canvas.width!==w||canvas.height!==h||!ctx.setTransform){
+    if(canvas.width!==w)canvas.width=w;
+    if(canvas.height!==h)canvas.height=h;
+    ctx.scale(dpr,dpr);
+  }else{
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+    ctx.clearRect(0,0,w/dpr,h/dpr);
+  }
+  ctx.strokeStyle=color;ctx.lineWidth=1;
+  const pps=(peaks?.length||0)/source.duration,effect=C.normalizeClip(clip);
+  const end=Math.min(peaks?.length||0,Math.ceil((clip.sourceStart+clip.duration)*pps));
+  ctx.beginPath();
+  for(let x=0;x<width;x+=3){
+    const rel=(offset+x)/scale,t=clip.sourceStart+rel;
+    const from=Math.floor(t*pps),to=Math.min(end,Math.max(from+1,Math.ceil((t+3/scale)*pps)));
+    const v=peakMax(peaks,from,to);
+    const g=C.normalizedClipGain(effect,rel)*C.trackGainAt(previewTrack,clip.start+rel);
+    const amp=Math.max(1,Math.min(height*.47,v*height*.48*g));
+    ctx.moveTo(x+.5,height/2-amp);ctx.lineTo(x+.5,height/2+amp);
+  }
+  ctx.stroke();
 }
 function updateSelection(){
   const rr=range||selectionBounds();const overlay=$('rangeOverlay');overlay.hidden=!rr;
@@ -834,38 +1146,159 @@ function formatMatchCount(){
     :matches.length+' match'+(matches.length===1?'':'es');
 }
 function refreshMatches(){
-  if(fillerCacheRevision!==transcriptRevision){
-    allFillerMatches=C.labels.flatMap(label=>C.findMatches(words,label));
-    fillerMatches=C.filterUnlockedMatches(allFillerMatches);
-    fillerCacheRevision=transcriptRevision;
+  const query=$('search').value.trim(),rawMatches=[];
+  if(query||filterLabels.size){
+    const clips=orderedClipsWithWords();
+    if(query){
+      for(const idx of clips)for(const m of C.findIndexedMatches(idx.search,query))rawMatches.push(m);
+    }else{
+      for(const label of C.labels)if(filterLabels.has(label)){
+        for(const idx of clips)for(const m of idx.fillers.get(label)||[])rawMatches.push(m);
+      }
+    }
   }
-  const rawMatches=$('search').value.trim()?C.findMatches(words,$('search').value):allFillerMatches.filter(m=>filterLabels.has(m.label));
   matches=C.filterUnlockedMatches(rawMatches);
   lockedMatchCount=rawMatches.length-matches.length;
   displayMatchKeys=new Set(rawMatches.flatMap(m=>m.words.map(w=>w.key)));
   classifyActiveMatches();
 }
-function renderTranscript(){
-  transcriptNodes.clear();
-  refreshMatches();matchKeys=new Set(matches.flatMap(m=>m.words.map(w=>w.key)));fillerKeys=new Set(fillerMatches.flatMap(m=>m.words.map(w=>w.key)));
-  ui($('fillerCount'),fillerMatches.length);
-  $('fillerChips').innerHTML=C.labels.map(label=>`<button class="chip ${filterLabels.has(label)?'active':''}" data-label="${escape(label)}">${escape(label)}<small>${fillerMatches.filter(m=>m.label===label).length}</small></button>`).join('');
+function renderTranscript({edit=false}={}){
   const filtering=!!$('search').value.trim()||filterLabels.size>0;
+  if(!edit||filtering){refreshMatches();captionRevision++;}
+  ui($('fillerCount'),[...fillerCounts.values()].reduce((sum,n)=>sum+n,0));
+  const chips=C.labels.map(label=>`<button class="chip ${filterLabels.has(label)?'active':''}" data-label="${escape(label)}">${escape(label)}<small>${fillerCounts.get(label)||0}</small></button>`).join('');
+  if(chips!==lastChips){$('fillerChips').innerHTML=chips;lastChips=chips;}
   $('bulkBar').hidden=!filtering;
   const legend=$('bulkLegend');if(legend)legend.hidden=!showFillers&&!filtering;
   ui($('matchCount'),formatMatchCount());
-  if(!words.length){$('transcript').innerHTML=`<div class="transcript-empty"><span>¶</span><h3><span data-i18n="Edit audio through words.">Edit audio through words.</span></h3><p>${project.sources.length?L('Select a recording, then transcribe it.'):L('Transcribe a recording to get sentences<br>with audio-linked words.')}</p><div class="tip"><span data-i18n="Click a word to select it.">Click a word to select it.</span><br><span data-i18n="Shift-click or drag to select more.">Shift-click or drag to select more.</span><br><span data-i18n="Press Delete to remove its audio.">Press Delete to remove its audio.</span><br><span data-i18n="Right-click words to lock them from bulk removal.">Right-click words to lock them from bulk removal.</span></div></div>`;I.apply(document);return;}
-  const multi=C.isMultiSpeaker(project);
-  $('transcript').innerHTML=C.sentences(words).filter(s=>(speakerFilter==='all'||String(s.words[0]?.track)===speakerFilter)&&(!filtering||s.words.some(w=>displayMatchKeys.has(w.key)))).map(s=>{const t=trackOf(s.words[0]?.track);const badge=multi&&t?`<span class="speaker-pill"><i style="background:${escape(t.color||'#87b9c8')}"></i>${escape(t.name)}</span>`:'';return `<section class="sentence" data-first="${escape(s.words[0].key)}"><div class="sentence-meta"><button class="sentence-time" data-time="${s.start}">${fmt(s.start)}</button>${badge}<button class="sentence-select"><span data-i18n="Select sentence">Select sentence</span></button></div><div class="sentence-text">${s.words.map((w,i)=>`${i&&/^[A-Za-z0-9]/.test(w.text.trim())?' ':''}<span class="${wordClasses(w)}" data-key="${escape(w.key)}"${w.locked?' data-locked="true"':''} data-bulk-state="${wordBulkState(w)}" title="${escape(wordTitle(w))}">${escape(w.text.trim())}</span>`).join('')}</div></section>`;}).join('')||'<div class="transcript-empty"><h3><span data-i18n="No matches">No matches</span></h3><p><span data-i18n="Try another word or filler label.">Try another word or filler label.</span></p></div>';
-  for(const el of $('transcript').querySelectorAll('.word'))transcriptNodes.set(el.dataset.key,el);
-  renderControls();I.apply(document);
+  if(!words.length){resetTranscript();$('transcript').innerHTML=`<div class="transcript-empty"><span>¶</span><h3><span data-i18n="Edit audio through words.">Edit audio through words.</span></h3><p>${project.sources.length?L('Select a recording, then transcribe it.'):L('Transcribe a recording to get sentences<br>with audio-linked words.')}</p><div class="tip"><span data-i18n="Click a word to select it.">Click a word to select it.</span><br><span data-i18n="Shift-click or drag to select more.">Shift-click or drag to select more.</span><br><span data-i18n="Press Delete to remove its audio.">Press Delete to remove its audio.</span><br><span data-i18n="Right-click words to lock them from bulk removal.">Right-click words to lock them from bulk removal.</span></div></div>`;I.apply($('transcript'));return;}
+  const rows=[];
+  for(const index of orderedClipsWithWords()){
+    if(speakerFilter!=='all'&&String(index.clip.track)!==speakerFilter)continue;
+    for(const s of index.sentences)if(!filtering||s.words.some(w=>displayMatchKeys.has(w.key)))rows.push(s);
+  }
+  rows.sort((a,b)=>a.start-b.start);
+  showSentences(rows,edit&&!filtering);
+  if(!edit)renderControls();
+}
+function sentenceMarkup(s){
+  const t=trackOf(s.words[0].track);
+  const badge=C.isMultiSpeaker(project)&&t?`<span class="speaker-pill"><i style="background:${escape(t.color||'#87b9c8')}"></i>${escape(t.name)}</span>`:'';
+  const content=s.words.map((w,i)=>`${i&&/^[A-Za-z0-9]/.test(w.text.trim())?' ':''}<span class="${wordClasses(w)}" data-key="${escape(w.key)}"${w.locked?' data-locked="true"':''} data-bulk-state="${wordBulkState(w)}" title="${escape(wordTitle(w))}">${escape(w.text.trim())}</span>`).join('');
+  return `<section class="sentence" data-first="${escape(s.words[0].key)}"><div class="sentence-meta"><button class="sentence-time" data-time="${s.start}">${fmt(s.start)}</button>${badge}<button class="sentence-select">${escape(L('Select sentence'))}</button></div><div class="sentence-text">${content}</div></section>`;
+}
+
+// Use measured row heights for wrapping text. Two spacers preserve the native
+// scroll range while the mounted rows remain selectable browser text.
+let transcriptView=null,lastChips='',selectingText=false;
+const rowHeights=new WeakMap();
+function rowOffsets(rows){
+  const offsets=[0];
+  for(const row of rows)offsets.push(offsets.at(-1)+(rowHeights.get(row)||110));
+  return offsets;
+}
+function rowAt(offsets,y){
+  let lo=0,hi=offsets.length-1;
+  while(lo+1<hi){const mid=(lo+hi)>>1;if(offsets[mid]<=y)lo=mid;else hi=mid;}
+  return lo;
+}
+function resetTranscript(){
+  transcriptView?.observer?.disconnect();
+  transcriptView=null;
+  transcriptNodes.clear();
+}
+function showSentences(rows,reuse){
+  const box=$('transcript');
+  if(!rows.length||typeof box.scrollTop!=='number'||!box.insertAdjacentHTML||(!box.clientHeight&&!transcriptHidden&&!$('transcriptPane').hidden)){
+    resetTranscript();
+    box.innerHTML=rows.map(sentenceMarkup).join('')||`<div class="transcript-empty"><h3>${escape(L('No matches'))}</h3><p>${escape(L('Try another word or filler label.'))}</p></div>`;
+    for(const el of box.querySelectorAll('.word'))transcriptNodes.set(el.dataset.key,el);
+    return;
+  }
+  const top=box.scrollTop;
+  const reset=!transcriptView||!reuse;
+  if(reset){
+    resetTranscript();
+    box.innerHTML='<div aria-hidden="true"></div><div aria-hidden="true"></div>';
+    const view=transcriptView={before:box.firstElementChild,after:box.lastElementChild,mounted:new Map()};
+    if(typeof ResizeObserver==='function'&&typeof requestAnimationFrame==='function'){
+      view.observer=new ResizeObserver(entries=>{
+        if(view!==transcriptView||!box.clientHeight)return;
+        for(const {target} of entries){
+          const row=target.sentence;
+          if(!row||view.mounted.get(row)!==target)continue;
+          const height=target.getBoundingClientRect().height;
+          if(height)rowHeights.set(row,height);
+        }
+        // Mounting rows inside the observation callback can create a resize
+        // loop. Re-anchor using the latest scroll position on the next frame.
+        if(view.queued)return;
+        view.queued=true;
+        requestAnimationFrame(()=>{
+          view.queued=false;
+          if(view!==transcriptView||!box.clientHeight)return;
+          const y=box.scrollTop,anchor=rowAt(view.offsets,y);
+          const prev=view.offsets[anchor];
+          view.offsets=rowOffsets(view.rows);
+          renderSentenceWindow(y+view.offsets[anchor]-prev);
+        });
+      });
+      view.observer.observe(box);
+    }
+  }
+  transcriptView.rows=rows;
+  transcriptView.offsets=rowOffsets(rows);
+  renderSentenceWindow(reset?top:undefined);
+}
+function renderSentenceWindow(targetTop){
+  const view=transcriptView;
+  if(!view)return;
+  const box=$('transcript'),height=box.clientHeight||600;
+  const {rows,offsets,before,after,mounted,observer}=view;
+  const y=Math.min(Math.max(0,targetTop??box.scrollTop),Math.max(0,offsets.at(-1)-height));
+  let first=rowAt(offsets,y-height),end=rowAt(offsets,y+2*height)+1;
+  // While dragging, keep the native selection anchor in the document.
+  if(selectingText&&view.first!=null){
+    first=Math.min(view.first,first);
+    end=Math.min(rows.length,Math.max(view.end,end));
+  }
+  view.first=first;view.end=end;
+  const visible=new Set(rows.slice(first,end));
+  for(const [row,el] of mounted)if(!visible.has(row)||el.rowStart!==row.start){
+    for(const w of row.words)transcriptNodes.delete(w.key);
+    observer?.unobserve(el);
+    mounted.delete(row);el.remove();
+  }
+  let cursor=before;
+  for(const row of visible){
+    let el=mounted.get(row);
+    if(!el){
+      cursor.insertAdjacentHTML('afterend',sentenceMarkup(row));
+      el=cursor.nextElementSibling;
+      el.sentence=row;el.rowStart=row.start;
+      mounted.set(row,el);
+      for(const word of el.querySelectorAll('.word'))transcriptNodes.set(word.dataset.key,word);
+      observer?.observe(el);
+    }else if(cursor.nextElementSibling!==el)box.insertBefore(el,cursor.nextElementSibling);
+    cursor=el;
+  }
+  before.style.height=offsets[first]+'px';
+  after.style.height=(offsets.at(-1)-offsets[end])+'px';
+  if(targetTop!=null&&y!==box.scrollTop)box.scrollTop=y;
+}
+function revealTranscriptWord(w){
+  if(transcriptView&&!transcriptNodes.has(w.key)){
+    const i=transcriptView.rows.findIndex(s=>s.clipId===w.clipId&&s.words.includes(w));
+    if(i>=0)renderSentenceWindow(transcriptView.offsets[i]);
+  }
+  transcriptNodes.get(w.key)?.scrollIntoView?.({block:'nearest'});
 }
 function render(){indexTimeline();renderSources();renderTranscript();renderTimeline();renderReview();renderControls();I.apply(document);}
 function updatePlayback(){
   const timelinePlaying=playing&&!previewPlayback;
   ui($('currentTime'),fmt(time,true));ui($('totalTime'),fmt(C.duration(project),true));$('playhead').style.left=time*scale+'px';ui($('play'),playing?'Ⅱ':'▶');$('play').setAttribute('aria-label',playing?L('Pause'):L('Play'));ui($('transportState'),previewPlayback?(playing?'PREVIEW':'PREVIEW ENDED'):(playing?'PLAYING':'READY'));
   const active=new Set();
-  if(timelinePlaying)for(const w of C.wordsIn(allWords,time,time)){
+  if(timelinePlaying)for(const w of C.wordsIn(chronologicalIndex(),time,time)){
     active.add(w.key);
     // A word skipped at very low zoom still needs a live play marker.
     const band=captionBands.get(w.clipId);
@@ -920,13 +1353,13 @@ async function playReview(mode){
 }
 function seek(t){if(previewPlayback)stop();time=Math.min(C.duration(project),Math.max(0,t));if(playPending){stop();play();}else if(playing)native('seek',{time}).catch(fail);updatePlayback();}
 function selectionRanges(){
-  if(selected.size)return words.filter(w=>selected.has(w.key)).map(w=>({start:w.start,end:w.end,track:w.track,clipId:w.clipId}));
+  if(selected.size)return chronologicalIndex().list.filter(w=>selected.has(w.key)).map(w=>({start:w.start,end:w.end,track:w.track,clipId:w.clipId}));
   if(range)return [range];
   const c=project.clips.find(c=>c.id===selectedClip);return c?[{start:c.start,end:c.start+c.duration,track:c.track,clipId:c.id}]:[];
 }
 function reviewSelection(){
   if(busy)return;const ranges=selectionRanges();if(!ranges.length)return;
-  const text=words.filter(w=>ranges.some(r=>w.track===r.track&&(!r.clipId||r.clipId===w.clipId)&&w.end>r.start&&w.start<r.end)).slice(0,30).map(w=>w.text.trim()).join(' ');
+  const text=chronologicalIndex().list.filter(w=>ranges.some(r=>w.track===r.track&&(!r.clipId||r.clipId===w.clipId)&&w.end>r.start&&w.start<r.end)).slice(0,30).map(w=>w.text.trim()).join(' ');
   const proposals=[{label:text||L('Selected audio'),reason:L('Selected for review. Keep the sentence meaningful and natural.'),ranges}];
   return selected.size?applyTextProposals(proposals):addReviewProposals(proposals);
 }
@@ -936,7 +1369,7 @@ function renderTimingNotice(){
   $('cutTimingNotice').textContent=timingIssues.map(({label,reason})=>label+' · '+L(reason)).join(' ');
 }
 async function checkTextProposalsFor(targetProject,proposals){
-  const isLive=targetProject===project,revision=JSON.stringify(targetProject),jobs=[];
+  const isLive=targetProject===project,jobs=[];
   const rejected=new Map(),groups=new Map();
   for(const [index,proposal] of proposals.entries()){
     if(proposal.partial){rejected.set(index,'This token includes other speech. Select the exact audio in the waveform.');continue;}
@@ -951,7 +1384,7 @@ async function checkTextProposalsFor(targetProject,proposals){
     if(!Array.isArray(result.windows)||result.windows.length!==batch.length)throw Error(L('Could not verify cut timing. No text cuts were applied.'));
     batch.forEach((job,i)=>{const verdict=T.assess(result.windows[i],job.sourceRange.start,job.sourceRange.end);rememberActivityVerdict(job.sourceRange,verdict);if(!verdict.ok)rejected.set(job.index,verdict.reason);});
   }
-  if(isLive&&JSON.stringify(project)!==revision)throw Error(L('The project changed while checking cut timing. Review the selection again.'));
+  if(isLive&&project!==targetProject)throw Error(L('The project changed while checking cut timing. Review the selection again.'));
   timingIssues=[...rejected].map(([index,reason])=>({label:proposals[index].label,reason}));
   renderTimingNotice();
   return proposals.filter((_,i)=>!rejected.has(i));
@@ -1006,13 +1439,13 @@ function addReviewProposals(proposals){
   try{const previousCount=project.review?.cuts.length||0,next=project.review?R.add(project,proposals):R.create(project,proposals);if(next.review.cuts.length===previousCount){toast('No audio in this selection to review.');return;}commitReview(next,next.review.cuts[previousCount]?.id);toast('Cuts added for review. Listen to original and edited audio before approving.');return true;}catch(e){fail(e);}
 }
 function commitReview(next,id=selectedReviewId){
-  if(JSON.stringify(next)===JSON.stringify(project))return;
+  if(JSON.stringify(next.review)===JSON.stringify(project.review)&&JSON.stringify(next.clips)===JSON.stringify(project.clips))return;
   checkpoint('review','Updated cut review');project=next;selectedReviewId=id;sidebarMode=next.review?'review':'transcript';if(next.review&&transcriptHidden)setTranscriptHidden(false);tool='select';changed();
 }
 async function deleteSelection(){if(busy)return;
   if(project.review)return reviewSelection();let ranges=selectionRanges();if(!ranges.length)return;
   if(selected.size){work('Checking cut boundaries');try{const safe=await checkTextProposals([{label:L('Selected words'),ranges}]);if(!safe.length){toast('Transcript timing needs manual boundaries. The audio is retained.');return;}ranges=safe[0].ranges;}catch(e){fail(e);return;}finally{finished();}}
-  try{const next=applyRangeDeletionToProject(project,ranges);checkpoint('delete','Deleted audio selection',{count:ranges.length});project=next;time=Math.min(...ranges.map(r=>r.start));changed();toast('Selection deleted. ⌘Z to undo.');}catch(e){fail(e);}}
+  try{const next=applyRangeDeletionToProject(project,ranges);checkpoint('delete','Deleted audio selection',{count:ranges.length});project=next;time=Math.min(...ranges.map(r=>r.start));changed(false,{clipsOnly:true});toast('Selection deleted. ⌘Z to undo.');}catch(e){fail(e);}}
 function deleteSelectedSegment(){
   if(busy||!selectedClip)return;
   const c=project.clips.find(x=>x.id===selectedClip);
@@ -1021,7 +1454,7 @@ function deleteSelectedSegment(){
   try{
     const next=applyRangeDeletionToProject(project,[{start:c.start,end:c.start+c.duration,track:c.track,clipId:c.id}]);
     checkpoint('delete','Deleted selected segment',{clipId:c.id,track:c.track});
-    project=next;time=Math.min(time,C.duration(project));changed();
+    project=next;changed(false,{clipsOnly:true});
     toast('Segment deleted. ⌘Z to undo.');
   }catch(e){fail(e);}
 }
@@ -1080,8 +1513,8 @@ function split(){
     :project.clips.filter(c=>c.track===activeTrack&&time>c.start+.001&&time<c.start+c.duration-.001);
   if(!clips.length)return;
   checkpoint('split','Split segment at '+fmt(time,true));
-  for(const c of clips)project.clips=C.split(project.clips,c.id,time);
-  changed();
+  project={...project,clips:clips.reduce((list,c)=>C.split(list,c.id,time),project.clips)};
+  changed(false,{clipsOnly:true});
 }
 
 function setSidebar(mode){
@@ -1189,14 +1622,21 @@ $('reviewCommit').onclick=()=>{
 };
 $('reviewClear').onclick=()=>{if(busy||!project.review)return;try{commitReview(R.clear(project),null);toast('All review cuts restored. Your earlier edits are preserved.');}catch(e){fail(e);}};
 
-function fit(){const d=C.duration(project);scale=d?Math.max(.002,($('timelineScroll').clientWidth-20)/d):12;$('zoom').value=Math.min(100,Math.max(0,(Math.log2(scale)+3)/.13));$('timelineScroll').scrollLeft=0;syncHorizontalScrollbar();renderTimeline();}
+function setFitScale(){
+  pendingZoom=null;
+  const duration=C.duration(project),scroll=$('timelineScroll');
+  scale=duration?Math.max(.002,(scroll.clientWidth-20)/duration):12;
+  $('zoom').value=Math.min(100,Math.max(0,(Math.log2(scale)+3)/.13));
+  scroll.scrollLeft=0;
+}
+function fit(){setFitScale();renderTimeline();}
 function zoomAnchorTime(){
   if(range&&Number.isFinite(range.start)&&Number.isFinite(range.end))return (range.start+range.end)/2;
   const bounds=selected.size?selectionBounds():null;
   if(bounds&&Number.isFinite(bounds.start)&&Number.isFinite(bounds.end))return (bounds.start+bounds.end)/2;
   return Math.max(0,Number.isFinite(time)?time:0);
 }
-function zoom(v){
+function applyZoom(v){
   const scroll=$('timelineScroll');
   const oldScale=scale;
   const anchorTime=zoomAnchorTime();
@@ -1206,11 +1646,45 @@ function zoom(v){
   scale=Math.pow(2,Number(v)*.13-3);
   $('timeline').style.width=timelineWidth()+'px';
   scroll.scrollLeft=Math.max(0,anchorTime*scale-targetViewportX);
-  syncHorizontalScrollbar();
-  renderTimeline();
+  renderTimeline({layout:false});
 }
 async function newProject(){if(busy)return;try{const r=await native('newProject');if(r&&!r.cancelled){stop();projectDir=null;lastSavedAt='';localVol=null;loadProject(r);refreshRecentProjects();}}catch(e){fail(e);}}
-function loadProject(r){try{if(!r||r.cancelled)return;closeWordContextMenu();closeSourceContextMenu();cancelPendingLaneClick();monitorState.clear();collapsedTracks.clear();cutActivityCache.clear();candidateCheckEpoch++;timingIssues=[];renderTimingNotice();const loaded=C.validate(r.project||r);stop();const wasMulti=renderedTracksSignature!=='single';project=loaded;projectDir=r.directory||null;lastSavedAt=loaded.updatedAt?formatClock(loaded.updatedAt):'';localVol=null;selectedReviewId=null;sidebarMode=project.review?'review':'transcript';speakerFilter=loaded.uiState?.speakerFilter||'all';if(Array.isArray(loaded.uiState?.filterLabels))filterLabels=new Set(loaded.uiState.filterLabels);undoStack=[];redoStack=[];clearSelection();time=Number.isFinite(loaded.uiState?.time)?loaded.uiState.time:0;activeSource=project.sources[0]?.id;copiedClip=null;activeTrack=Number.isInteger(loaded.uiState?.activeTrack)?loaded.uiState.activeTrack:(C.projectTracks(project)[0]?.id??0);transcriptHidden=Boolean(loaded.uiState?.transcriptHidden);document.querySelector?.('.workspace')?.classList?.toggle?.('transcript-hidden',transcriptHidden);if($('transcriptPanel'))$('transcriptPanel').hidden=transcriptHidden;if($('showTranscript'))$('showTranscript').hidden=!transcriptHidden;if(wasMulti||C.isMultiSpeaker(project))renderedTracksSignature='';renderedLabelsSignature='';setDirty(false);render();fit();if(!project.sources.length&&!project.clips.length)refreshRecentProjects();if(r.missingFiles?.length)toast('Missing source files: '+r.missingFiles.join(', ')+'. Restore them to their original locations.');else if(r.missingProcessedCache)toast('Preprocessed audio cache is missing. Run Preprocess again if needed.');}catch(e){fail(e);}}
+function loadProject(r){
+  if(!r||r.cancelled)return;
+  try{
+    const loaded=C.validate(r.project||r);
+    closeWordContextMenu();closeSourceContextMenu();cancelPendingLaneClick();stop();
+    monitorState.clear();collapsedTracks.clear();cutActivityCache.clear();candidateCheckEpoch++;
+    timingIssues=[];renderTimingNotice();
+    clearTimeout(autoSaveTimer);saveEpoch++;savedMedia=null;
+    pendingHistoryEntry=null;lastSyncDetails=null;
+    project=loaded;projectDir=r.directory||null;
+    // ProjectStore.load hydrates directory manifests from cache/peaks, or
+    // regenerates missing entries. Standalone files must seed a new cache.
+    if(r.project&&projectDir&&loaded.version===3&&!r.missingFiles?.length&&!r.missingProcessedCache){
+      rememberSavedMedia(loaded,projectDir);
+    }
+    lastSavedAt=loaded.updatedAt?formatClock(loaded.updatedAt):'';
+    localVol=null;selectedReviewId=null;sidebarMode=project.review?'review':'transcript';
+    const state=loaded.uiState||{};
+    speakerFilter=state.speakerFilter||'all';
+    if(Array.isArray(state.filterLabels))filterLabels=new Set(state.filterLabels);
+    undoStack=[];redoStack=[];clearSelection();
+    clipGainSnapshot=null;trackGainSnapshot=null;
+    time=Number.isFinite(state.time)?state.time:0;
+    activeSource=project.sources[0]?.id;copiedClip=null;
+    activeTrack=Number.isInteger(state.activeTrack)?state.activeTrack:(tracksList()[0]?.id??0);
+    transcriptHidden=Boolean(state.transcriptHidden);
+    document.querySelector?.('.workspace')?.classList?.toggle?.('transcript-hidden',transcriptHidden);
+    if($('transcriptPanel'))$('transcriptPanel').hidden=transcriptHidden;
+    if($('showTranscript'))$('showTranscript').hidden=!transcriptHidden;
+    renderedTracksSignature='';renderedLabelsSignature='';
+    setDirty(false);setFitScale();render();
+    if(!project.sources.length&&!project.clips.length)refreshRecentProjects();
+    if(r.missingFiles?.length)toast('Missing source files: '+r.missingFiles.join(', ')+'. Restore them to their original locations.');
+    else if(r.missingProcessedCache)toast('Preprocessed audio cache is missing. Run Preprocess again if needed.');
+  }catch(e){fail(e);}
+}
 function modelSize(bytes){return bytes>=1e9?(bytes/1e9).toFixed(2)+' GB':Math.round(bytes/1e6)+' MB';}
 function rememberModelStatus(status){
   if(!Array.isArray(status.models)||!status.models.length)throw Error(L('The model list is unavailable. Reopen the app and try again.'));
@@ -1261,7 +1735,20 @@ async function transcribe(sourceId){
   activeSource=s.id;
   try{const status=await native('modelStatus');rememberModelStatus(status);if(!status.installed){await showModels(s.id,status);return;}await runTranscription(s,status.model);}catch(e){fail(e);}
 }
-async function runTranscription(s,model=modelStatus?.model,suffix=''){work('Transcribing '+s.name+suffix,true);try{const r=await native('transcribe',{model,source:{id:s.id,name:s.name,path:s.path,duration:s.duration}});const ww=r.words||[];if(!ww.length){toast('No speech was detected in this recording.');return;}checkpoint('transcribe','Transcribed '+s.name,{sourceId:s.id,model:r.model,words:ww.length});s.words=ww.map((w,i)=>({...w,id:w.id||String(i)}));s.transcriptionModel=r.model;changed(true);toast('Transcript ready. Listen to the highlighted filler candidates before deleting.');}catch(e){fail(e,true);}finally{finished();}}
+async function runTranscription(s,model=modelStatus?.model,suffix=''){
+  work('Transcribing '+s.name+suffix,true);
+  try{
+    const r=await native('transcribe',{model,source:{id:s.id,name:s.name,path:s.path,duration:s.duration}});
+    const result=r.words||[];
+    if(!result.length){toast('No speech was detected in this recording.');return;}
+    const updated={...s,words:result.map((w,i)=>({...w,id:w.id||String(i)})),transcriptionModel:r.model};
+    C.prepareTranscript(updated.words);
+    checkpoint('transcribe','Transcribed '+s.name,{sourceId:s.id,model:r.model,words:result.length});
+    project={...project,sources:project.sources.map(src=>src===s?updated:src)};
+    changed(true);
+    toast('Transcript ready. Listen to the highlighted filler candidates before deleting.');
+  }catch(e){fail(e,true);}finally{finished();}
+}
 function setPlaybackRate(nextRate){
   const raw=Number(nextRate);
   const clamped=Number.isFinite(raw)?Math.max(0.5,Math.min(2.0,Math.round(raw*10)/10)):1.0;
@@ -1287,10 +1774,11 @@ async function openCurrentProject(){if(busy)return;try{stop();const r=await nati
 async function saveCurrentProject(saveAs=false){
   if(busy)return;
   try{
+    saveEpoch++;savedMedia=null;
     const r=await native('saveProject',{project,uiState:currentUiState(),historyEntry:pendingHistoryEntry,syncDetails:lastSyncDetails,saveAs});
     if(r&&!r.cancelled){
       if(r.directory)projectDir=r.directory;
-      if(r.name){project.name=r.name;}
+      if(r.name){project={...project,name:r.name};}
       lastSavedAt=formatClock(r.savedAt)||lastSavedAt;
       pendingHistoryEntry=null;lastSyncDetails=null;
       setDirty(false);
@@ -1310,7 +1798,7 @@ $('exportSubtitles').onclick=async()=>{
   const format=$('subtitleFormat').value||'txt';
   work('Exporting subtitles');
   try{
-    const text=C.exportSubtitles(words,format,C.isMultiSpeaker(project)?tracksList():null);
+    const text=C.exportSubtitles(chronologicalIndex().list,format,C.isMultiSpeaker(project)?tracksList():null);
     const result=await native('exportSubtitles',{name:project.name,format,text});
     if(result?.path)toast('Export complete: '+result.path);
   }catch(e){fail(e);}finally{finished();}
@@ -1354,7 +1842,7 @@ function commitClips(clips,id=selectedClip,action='clip_edit',summary='Edited se
  if(arrangementBlocked())return false;
  if(JSON.stringify(clips)===JSON.stringify(project.clips))return false;
  try{C.validate({...project,clips});}catch(e){fail(e);return false;}
- checkpoint(action,summary);project.clips=clips;setDirty();time=Math.min(time,C.duration(project));clearSelection();selectedClip=id;render();scheduleAutoSave(false);return true;
+ checkpoint(action,summary);project={...project,clips};setDirty();time=Math.min(time,C.duration(project));clearSelection();selectedClip=id;render();scheduleAutoSave(false);return true;
 }
 function copySegment(){if(busy)return;const c=project.clips.find(c=>c.id===selectedClip);if(!c)return;copiedClip={...c};renderControls();toast('Segment copied. Place the playhead, choose a track, then paste.');}
 function pasteSegment(){if(busy||!copiedClip||arrangementBlocked())return;try{const clips=C.pasteClip(project.clips,copiedClip,time,activeTrack,syncEditOptions()),added=clips.find(c=>!project.clips.some(old=>old.id===c.id));commitClips(clips,added?.id);}catch(e){fail(e);}}
@@ -1571,7 +2059,7 @@ function previewSelectedClipGain(gain){
   if(!clipGainSnapshot)clipGainSnapshot=snapshot();
   const clamped=Math.max(0,Math.min(4,gain));
   const edited=C.normalizeClip({...c,gain:clamped});
-  project.clips=project.clips.map(x=>x.id===c.id?edited:x);
+  project={...project,clips:project.clips.map(x=>x.id===c.id?edited:x)};
   if($('clipGainDb'))$('clipGainDb').textContent=gainDbLabel(clamped);
   renderTimeline();
 }
@@ -1588,7 +2076,7 @@ function commitSelectedClipGain(gain){
     checkpoint('clip_volume','Adjusted segment volume');
   }
   pendingHistoryEntry={action:'clip_volume',summary:'Set segment volume to '+Math.round(clamped*100)+'%',timestamp:new Date().toISOString()};
-  project.clips=project.clips.map(x=>x.id===c.id?edited:x);
+  project={...project,clips:project.clips.map(x=>x.id===c.id?edited:x)};
   setDirty();render();scheduleAutoSave(false);refreshLivePlaybackForMonitor();
 }
 if($('clipGainSlider')){
@@ -1810,7 +2298,7 @@ $('msApply').onclick=async()=>{
     checkpoint('sync','Applied '+msDraft.method+' multi-speaker sync',{method:msDraft.method,speakers:msDraft.speakers.length,trimPreRoll:$('msTrimPreRoll').checked});
     project=next;activeSource=allSources[0]?.id;activeTrack=0;speakerFilter='all';renderedTracksSignature='';renderedLabelsSignature='';
     $('multiSpeakerDialog').close();
-    changed(true);fit();
+    setFitScale();changed(true);
     toast('Multi-speaker tracks synced and locked.');
   }catch(e){fail(e);}
 };
@@ -2087,7 +2575,7 @@ $('ppCancel').onclick=()=>$('preprocessDialog').close();
 $('ppBypass').onclick=()=>{
   if(busy||!project.audioProcessing?.perSource)return;
   checkpoint('toggle_preprocess','Toggled preprocessed audio');
-  project.audioProcessing={...project.audioProcessing,enabled:!project.audioProcessing.enabled};
+  project={...project,audioProcessing:{...project.audioProcessing,enabled:!project.audioProcessing.enabled}};
   $('preprocessDialog').close();
   changed(true);
   toast(project.audioProcessing.enabled?'Preprocessed audio enabled.':'Using original audio.');
@@ -2280,23 +2768,46 @@ $('timeline').onpointermove=e=>{if(!drag)return;const dx=e.clientX-drag.x,dy=e.c
 };
 $('timeline').onpointerup=e=>{if(!drag)return;const ended=drag;drag=null;$('playhead')?.classList?.remove?.('scrubbing');if(ended.kind==='scrub')return;if(ended.kind==='slide'){if(ended.moved&&ended.valid&&ended.preview){commitClips(ended.preview,ended.id,'move_segment','Moved segment in time');}return;}if(ended.moved&&ended.valid&&ended.preview){const moved=ended.preview.find(c=>c.id===ended.id);if(moved)activeTrack=moved.track;commitClips(ended.preview,ended.id);return;}if(!ended.moved&&(ended.kind==='select'||ended.kind==='move'||ended.kind==='fade')){if(ended.isDoubleClickFollowup||ended.detail>=2)return;scheduleLaneClick(()=>{clearSelection();activeTrack=ended.track;selectedClip=ended.clipId||null;renderTimeline();});return;}if(ended.moved)renderTimeline();};
 $('timeline').onpointercancel=cancelDrag;$('timeline').onlostpointercapture=cancelDrag;
-$('timelineScroll').onscroll=()=>{
+// Both native scrollbars and slider input share one paint. Keep the last
+// slider value and calculate the anchor against the last rendered scale.
+let pendingZoom=null;
+function queueTimeline(){
+  if(renderQueued)return;
+  renderQueued=true;
+  const paint=()=>{
+    renderQueued=false;
+    if(pendingZoom!==null){
+      const value=pendingZoom;pendingZoom=null;
+      applyZoom(value);
+    }else{
+      const sc=$('timelineScroll');
+      if(sc.scrollLeft!==lastScroll||!sc.insertAdjacentHTML)renderTimeline({layout:false,scrollOnly:true});
+    }
+  };
+  if(typeof requestAnimationFrame==='function')requestAnimationFrame(paint);
+  else paint();
+}
+function zoom(value){pendingZoom=value;queueTimeline();}
+function onTimelineScroll(fromBar){
+  if(syncingHScroll)return;
+  const sc=$('timelineScroll'),bar=$('timelineHScroll');
+  // Scroll events are asynchronous. An echo from the last mirrored write
+  // may arrive after the user has already scrolled the other surface again.
+  const moved=(fromBar?bar:sc).scrollLeft!==syncedLeft;
+  if(!moved&&bar&&bar.scrollLeft!==sc.scrollLeft)return;
+  syncingHScroll=true;
+  if(bar&&bar.scrollLeft!==sc.scrollLeft){
+    if(fromBar)sc.scrollLeft=bar.scrollLeft;
+    else bar.scrollLeft=sc.scrollLeft;
+  }
+  syncedLeft=sc.scrollLeft;
+  syncingHScroll=false;
   closeWordContextMenu();
   closeSourceContextMenu();
-  syncHorizontalScrollbar();
-  if(!renderQueued){renderQueued=true;requestAnimationFrame(()=>{renderQueued=false;renderTimeline();});}
-};
-if($('timelineHScroll')){
-  $('timelineHScroll').onscroll=()=>{
-    if(syncingHScroll)return;
-    syncingHScroll=true;
-    $('timelineScroll').scrollLeft=$('timelineHScroll').scrollLeft;
-    syncingHScroll=false;
-    closeWordContextMenu();
-    closeSourceContextMenu();
-    if(!renderQueued){renderQueued=true;requestAnimationFrame(()=>{renderQueued=false;renderTimeline();});}
-  };
+  if(moved||syncedLeft!==lastScroll||!sc.insertAdjacentHTML)queueTimeline();
 }
+$('timelineScroll').onscroll=()=>onTimelineScroll(false);
+if($('timelineHScroll'))$('timelineHScroll').onscroll=()=>onTimelineScroll(true);
 function seekAndReveal(t){
   seek(t);
   const sc=$('timelineScroll');
@@ -2485,14 +2996,16 @@ $('transcript').oncontextmenu=e=>{
   const w=wordByKey.get(e.target.closest('[data-key]')?.dataset.key);
   openWordContextMenu(e,w||null);
 };
-$('transcript').onscroll=closeWordContextMenu;
+$('transcript').onscroll=()=>{closeWordContextMenu();renderSentenceWindow();};
 document.addEventListener('pointerdown',e=>{
   if(!$('wordContextMenu').hidden&&!e.target?.closest?.('#wordContextMenu'))closeWordContextMenu();
   if($('sourceContextMenu')&&!$('sourceContextMenu').hidden&&!e.target?.closest?.('#sourceContextMenu'))closeSourceContextMenu();
 });
 let textDragging=false;
-$('transcript').onmousedown=e=>{if(previewPlayback)stop();if(e?.button==null||e.button===0&&!e.ctrlKey)textDragging=false;};
+$('transcript').onmousedown=e=>{if(previewPlayback)stop();if(e?.button==null||e.button===0&&!e.ctrlKey){textDragging=false;selectingText=true;}};
+document.addEventListener('mouseup',()=>{selectingText=false;});
 $('transcript').onmouseup=e=>{
+ selectingText=false;
  if((e?.button!=null&&e.button!==0)||e?.ctrlKey)return;
  const sel=window.getSelection();if(!sel||sel.isCollapsed||!sel.rangeCount)return;
  const domRange=sel.getRangeAt(0),keys=[...$('transcript').querySelectorAll('.word')].filter(el=>domRange.intersectsNode(el)).map(el=>el.dataset.key);
@@ -2509,14 +3022,13 @@ function selectWord(w,extend,fromLane){
  activeTrack=w.track;
  updateActiveTrackClasses();
  if(extend&&wordByKey.has(anchor)){
-   const a=words.indexOf(wordByKey.get(anchor)),b=words.indexOf(w);
-   selected=new Set(words.slice(Math.min(a,b),Math.max(a,b)+1).filter(x=>x.track===w.track).map(x=>x.key));
+   const ordered=chronologicalIndex().list;
+   const a=ordered.indexOf(wordByKey.get(anchor)),b=ordered.indexOf(w);
+   selected=new Set(ordered.slice(Math.min(a,b),Math.max(a,b)+1).filter(x=>x.track===w.track).map(x=>x.key));
  }else{selected=new Set([w.key]);anchor=w.key;}
- if(!fromLane){seekAndReveal(w.start);return;}
- for(const el of document.querySelectorAll('.clip.selected'))el.classList.remove('selected');
- for(const el of document.querySelectorAll('[data-fade],.fade-region,.fade-label,.clip-move-bar'))el.remove();
- updateSelection();
- transcriptNodes.get(w.key)?.scrollIntoView({block:'nearest'});
+ if(!fromLane)seekAndReveal(w.start);
+ renderTimeline({layout:false});
+ if(fromLane)revealTranscriptWord(w);
 }
 document.addEventListener('keydown',e=>{
  if(e.target.matches('input:not([type="range"]):not([type="checkbox"]):not([type="radio"]),textarea,select')||e.target.isContentEditable||e.isComposing||document.querySelector('dialog[open]'))return;
@@ -2563,7 +3075,7 @@ document.addEventListener('keydown',e=>{
  else if(e.key==='Escape'){if(!$('wordContextMenu').hidden||($('sourceContextMenu')&&!$('sourceContextMenu').hidden)){e.preventDefault();closeWordContextMenu();closeSourceContextMenu();return;}cancelPendingLaneClick();stop();cancelDrag();clearSelection();renderTimeline();renderTranscript();}
 });
 window.addEventListener('resize',()=>{closeWordContextMenu();closeSourceContextMenu();renderTimeline();drawReviewWave();});
-window.addEventListener('blur',()=>{closeWordContextMenu();closeSourceContextMenu();});
+window.addEventListener('blur',()=>{selectingText=false;closeWordContextMenu();closeSourceContextMenu();});
 closeWordContextMenu();
 closeSourceContextMenu();
 render();
@@ -2573,7 +3085,7 @@ refreshRecentProjects();
 
 function applyLanguage(language,initial=false){
  closeWordContextMenu();closeSourceContextMenu();displayLanguage=I.setLanguage(language);renderTimingNotice();
- if(initial&&!dirty&&!project.sources.length&&!project.clips.length&&!undoStack.length&&project.name==='Untitled episode')project.name=L('Untitled episode');
+ if(initial&&!dirty&&!project.sources.length&&!project.clips.length&&!undoStack.length&&project.name==='Untitled episode')project={...project,name:L('Untitled episode')};
  I.apply(document);
  if(modelStatus){rememberModelStatus(modelStatus);renderModelChoice();$('modelChoice').innerHTML=modelStatus.models.map(m=>'<option value="'+escape(m.id)+'">'+modelOptionText(m)+'</option>').join('');$('modelChoice').value=modelChoice||modelStatus.model;}
  renderedLabelsSignature='';
