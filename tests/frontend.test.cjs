@@ -526,6 +526,9 @@ test('pending cuts can be saved and auditioned but require approval or restore b
   assert.equal(ui.element('exportConfirm').disabled, false);
   assert.equal(ui.element('exportReviewNotice').hidden, true);
   await ui.click('exportConfirm');
+  assert.equal(ui.element('exportAckDialog').open, true);
+  assert.equal(ui.nativeCalls.some(c => c.action === 'exportAudio'), false);
+  await ui.click('exportAckConfirm');
   const exported = ui.nativeCalls.find(c => c.action === 'exportAudio');
   assert.deepEqual(exported.payload.clips, ui.project().clips);
   assert.deepEqual(exported.payload.sources.map(s => s.path), ['/speech.wav']);

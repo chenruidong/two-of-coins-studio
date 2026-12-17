@@ -377,6 +377,7 @@ test('GUI track global & local volume controls highlight window, apply cosine re
   assert.equal(playCall.payload.tracks[0].volumeRegions.length, 1);
 
   await ui.click('exportConfirm');
+  await ui.click('exportAckConfirm');
   const exportCall = ui.nativeCalls.filter(c => c.action === 'exportAudio').at(-1);
   assert.equal(exportCall.payload.tracks[0].gain, 1.8);
   assert.equal(exportCall.payload.tracks[0].volumeRegions.length, 1);

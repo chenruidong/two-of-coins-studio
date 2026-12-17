@@ -577,3 +577,12 @@ button.danger:hover:enabled{background:#a6443b;color:#fff}
 .multi-clip-actions{display:inline-flex;align-items:center;gap:6px}
 .multi-clip-actions button{font-size:11px;padding:4px 9px;background:#36352e;border:1px solid #776647;color:#f2dfb6;border-radius:5px}
 .multi-clip-actions button:hover:enabled{background:#4d4736;border-color:var(--amber);color:#fff}
+
+/* Export acknowledgement prompt dialog */
+#exportAckDialog{width:420px;max-width:92vw}
+.export-ack-head{display:flex;align-items:center;gap:12px;margin-bottom:12px}
+.export-ack-head h2{margin:0;font-size:19px}
+.export-ack-icon{width:38px;height:38px;border-radius:9px;object-fit:cover;flex-shrink:0;box-shadow:0 4px 12px #0006,inset 0 0 0 1px #ffffff29}
+.export-ack-body{font-size:13px!important;color:#c6dce6!important;line-height:1.7!important;margin:0 0 16px}
+.export-ack-checkbox{font-size:12px;color:#a5becb;margin-top:0}
+.export-ack-checkbox input{accent-color:var(--cyan);cursor:pointer}

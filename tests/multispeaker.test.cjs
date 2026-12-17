@@ -386,6 +386,7 @@ test('GUI enforces sync lock, performs non-ripple filler deletion, speaker filte
   assert.ok(playCall.payload.clips.every(c => c.track === 1 || c.track === 2));
 
   await ui.click('exportConfirm');
+  await ui.click('exportAckConfirm');
   await new Promise(r => setTimeout(r, 10));
   const exportCall = ui.nativeCalls.filter(c => c.action === 'exportAudio').at(-1);
   assert.ok(exportCall.payload.clips.every(c => c.track === 1 || c.track === 2));

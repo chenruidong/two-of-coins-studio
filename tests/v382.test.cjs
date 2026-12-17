@@ -408,6 +408,7 @@ test('v3.8.2 Filler removal segments and mutes matches (reversible), and muted s
   const exportClips = core.renderableClips(after, { forExport: true });
   assert.equal(exportClips.some(c => c.id === aliceClips[1].id), false);
   await ui.el('exportConfirm').onclick();
+  await ui.el('exportAckConfirm').onclick();
   await new Promise(r => setTimeout(r, 10));
   const exportCall = ui.nativeCalls.filter(c => c.action === 'exportAudio').at(-1);
   assert.equal(exportCall.payload.clips.some(c => c.id === aliceClips[1].id), false);

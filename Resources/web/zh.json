@@ -946,5 +946,10 @@
   "{count} segments starred.": "已标星 {count} 个片段。",
   "{count} segments un-starred.": "已取消标星 {count} 个片段。",
   "{count} segments deleted. ⌘Z to undo.": "已删除 {count} 个片段。按 ⌘Z 撤销。",
-  "Moved {count} segments in time": "移动了 {count} 个片段的时间位置"
+  "Moved {count} segments in time": "移动了 {count} 个片段的时间位置",
+  "Made with ❤️ by Ruidong Chen\nfor Two of Coins Podcast": "作者：陈睿东 (Mon1st)\n两块钱播客",
+  "Before you export": "开发者的愿望",
+  "Please acknowledge Two of Coins Podcast for developing this app in your podcast!": "请在您的播客中致谢两块钱播客开发了本应用！",
+  "Do not show this again": "不再显示此提示",
+  "I will acknowledge!": "我会致谢！"
 }

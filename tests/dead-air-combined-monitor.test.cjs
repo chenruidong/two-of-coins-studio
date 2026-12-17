@@ -396,6 +396,7 @@ test('Playback-only Monitor Solo headphone button plays only this channel, affec
 
   // 6. Export COMPLETELY ignores monitor solo (all tracks included) and uses Alice Mix gain 1.2
   await ui.click('exportConfirm');
+  await ui.click('exportAckConfirm');
   await new Promise(r => setImmediate(r));
   const exportCall = ui.nativeCalls.filter(c => c.action === 'exportAudio').at(-1);
   assert.ok(exportCall, 'Export was invoked');
