@@ -577,3 +577,11 @@ button.danger:hover:enabled{background:#a6443b;color:#fff}
 .multi-clip-actions{display:inline-flex;align-items:center;gap:6px}
 .multi-clip-actions button{font-size:11px;padding:4px 9px;background:#36352e;border:1px solid #776647;color:#f2dfb6;border-radius:5px}
 .multi-clip-actions button:hover:enabled{background:#4d4736;border-color:var(--amber);color:#fff}
+
+/* v3.8.7: Persistent segment groups, reduced-saliency unfocused linked visuals, and low-profile boundary boxes */
+.clip.in-group:not(.selected){border-color:rgba(237,193,110,.45)!important;box-shadow:inset 0 0 0 1px rgba(237,193,110,.28)}
+.clip.in-group:not(.selected) .clip-header{background:rgba(237,193,110,.07);color:#d4c5a6;cursor:grab}
+.clip.starred.in-group:not(.selected),.music-lane .clip.starred.in-group:not(.selected){border-color:#eb5e5e!important;box-shadow:inset 0 0 0 1px rgba(237,193,110,.42)}
+.group-boxes{position:absolute;inset:0;pointer-events:none;z-index:3}
+.group-boundary-box{position:absolute;pointer-events:none;border:1px dashed rgba(237,193,110,.34);border-radius:7px;background:transparent;box-sizing:border-box}
+.group-boundary-box.focused{border:1px solid rgba(237,193,110,.62)}

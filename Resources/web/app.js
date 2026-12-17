@@ -646,6 +646,50 @@ function clipById(id){
   }
   return activeClipsById.get(id);
 }
+let groupLookupClips;
+const activeGroupsById=new Map();
+function clipGroupsMap(){
+  if(project.clips!==groupLookupClips){
+    activeGroupsById.clear();
+    const raw=new Map();
+    for(const c of project.clips){
+      if(typeof c.groupId==='string'&&c.groupId){
+        let list=raw.get(c.groupId);
+        if(!list)raw.set(c.groupId,list=[]);
+        list.push(c);
+      }
+    }
+    for(const [gid,list] of raw)if(list.length>=2)activeGroupsById.set(gid,list);
+    groupLookupClips=project.clips;
+  }
+  return activeGroupsById;
+}
+function groupIdOf(clip){
+  if(!clip||typeof clip.groupId!=='string'||!clip.groupId)return null;
+  return clipGroupsMap().has(clip.groupId)?clip.groupId:null;
+}
+function groupMemberIds(groupId){
+  const list=clipGroupsMap().get(groupId);
+  return list?list.map(c=>c.id):[];
+}
+function expandIdsWithGroups(ids){
+  const groups=clipGroupsMap();
+  const out=[],seen=new Set(),seenGroups=new Set();
+  for(const id of ids||[]){
+    const c=clipById(id);
+    if(!c)continue;
+    const gid=groupIdOf(c);
+    if(gid&&!seenGroups.has(gid)){
+      seenGroups.add(gid);
+      for(const m of groups.get(gid)){
+        if(!seen.has(m.id)){seen.add(m.id);out.push(m.id);}
+      }
+    }else if(!seen.has(c.id)){
+      seen.add(c.id);out.push(c.id);
+    }
+  }
+  return out;
+}
 function inWindow(index,track,start,end,changes){
   const lane=index.tracks.get(track);
   if(!lane)return [];
@@ -1179,7 +1223,7 @@ function renderClipContent(el,clip,source,header,controls,scroll,viewport,header
 // Use the full caption layout as soon as there can be a second visible word,
 // an ellipsis, a priority marker, a badge, or a selection.
 function canBatchNarrow(clip){
-  if(clip.duration*scale>=20||clip.starred||isClipSelected(clip.id))return false;
+  if(clip.duration*scale>=20||clip.starred||isClipSelected(clip.id)||groupIdOf(clip))return false;
   const index=wordsByClip.get(clip.id);
   return index?.list.length&&CAPTION_CJK_LETTER_RE.test(index.list[0].text.trim()[0])&&
     !index.list.some(w=>w.locked);
@@ -1490,6 +1534,36 @@ function drawLaneOverview(canvas,spatial,track,tMeta,sourcesById,scroll,viewport
   strokeBars(mutedBars,baseColor,0.38);
   strokeBars(starredBars,'#f07575',1);
 
+  // Pass 2.5: Reduced-saliency amber highlight for unfocused grouped segments in dense overview
+  if(clipGroupsMap().size){
+    let grpStart=-1,grpEnd=-1;
+    const flushGrp=()=>{
+      if(grpStart<0)return;
+      const rx=Math.max(0,grpStart),rw=Math.max(2,Math.min(width,grpEnd)-rx);
+      if(rw>0){
+        ctx.fillStyle='rgba(237,193,110,0.07)';
+        ctx.fillRect(rx,boxTop,rw,boxH);
+        ctx.fillStyle='rgba(237,193,110,0.42)';
+        ctx.fillRect(rx,boxTop,rw,1);
+        ctx.fillRect(rx,boxTop+boxH-1,rw,1);
+      }
+      grpStart=-1;
+    };
+    for(const clip of ordered){
+      if(!groupIdOf(clip)||isClipSelected(clip.id))continue;
+      const x0=Math.floor(clip.start*scale-offset);
+      const x1=Math.ceil((clip.start+clip.duration)*scale-offset);
+      if(x1<=0||x0>=width)continue;
+      if(grpStart>=0&&x0<=grpEnd+1){
+        if(x1>grpEnd)grpEnd=x1;
+      }else{
+        flushGrp();
+        grpStart=x0;grpEnd=Math.max(x0+2,x1);
+      }
+    }
+    flushGrp();
+  }
+
   // Pass 3: Highlight selected segments directly in dense overview canvas (warm amber, no blue shading)
   if(selectedClips.size||selectedClip){
     let selStart=-1,selEnd=-1;
@@ -1675,9 +1749,13 @@ function renderTimeline({layout=true,scrollOnly=false,viewport,scroll}={}){
       el.renderState=strip&&!isSelected?{clip,source,scale,color:tMeta.color,index:wordsByClip.get(clip.id),
         revision:captionRevision,language:displayLanguage,scroll,viewport,
         full:clip.start*scale>=scroll-48&&(clip.start+clip.duration)*scale<=scroll+viewport+48}:null;
-      const cls='clip'+(clip.duration*scale<20?' narrow':'')+(isSelected?' selected':'')+(isSelected&&multiSelected?' group-selected':'')+(clip.kind==='silence'?' silence':'')+(clip.muted?' muted':'')+(clip.starred?' starred':'')+(isDragging?' dragging':'');
+      const clipGroupId=groupIdOf(clip);
+      const inGroup=Boolean(clipGroupId);
+      const cls='clip'+(clip.duration*scale<20?' narrow':'')+(isSelected?' selected':'')+(isSelected&&multiSelected?' group-selected':'')+(inGroup?' in-group':'')+(clip.kind==='silence'?' silence':'')+(clip.muted?' muted':'')+(clip.starred?' starred':'')+(isDragging?' dragging':'');
       if(el.className!==cls)el.className=cls;
       if(el.dataset.clip!==clip.id)el.dataset.clip=clip.id;
+      if(clipGroupId){if(el.dataset.groupId!==clipGroupId)el.dataset.groupId=clipGroupId;}
+      else if(el.dataset.groupId)delete el.dataset.groupId;
       el.style.left=clip.start*scale+'px';el.style.width=clip.duration*scale+'px';
       if(clip.starred)el.style.borderColor='';
       else if(C.isMultiSpeaker(project)&&tMeta?.color)el.style.borderColor=tMeta.color;
@@ -1698,7 +1776,7 @@ function renderTimeline({layout=true,scrollOnly=false,viewport,scroll}={}){
       const fadeOverlay=!project.review&&isSingleSelected&&source?`<div class="fade-region in" style="width:${effect.fadeIn*scale}px"></div><div class="fade-region out" style="width:${effect.fadeOut*scale}px"></div><div class="fade-label" style="left:${Math.max(5,scroll-clip.start*scale+5)}px">↗ ${effect.fadeIn.toFixed(1)}s · ↘ ${effect.fadeOut.toFixed(1)}s · ${Math.round(effect.gain*100)}%</div>`:'';
       const edgeHandles=!project.review&&isSingleSelected?`<button type="button" class="edge-handle left" data-edge="left" aria-label="${escape(L('Drag left boundary'))}" title="${escape(L('Drag left cut boundary'))}">Ⅱ</button><button type="button" class="edge-handle right" data-edge="right" aria-label="${escape(L('Drag right boundary'))}" title="${escape(L('Drag right cut boundary'))}">Ⅱ</button>`:'';
       const handles=fadeOverlay+edgeHandles;
-      const headerTitle=isSelected&&multiSelected?L('Drag to move selected segments together in time'):C.isSyncedTrack(project,clip.track)?name:C.isFreeTrack(project,clip.track)?L('Drag freely · '+name):L('Drag to insert · '+name);
+      const headerTitle=isSelected&&multiSelected?L('Drag to move selected segments together in time'):inGroup?L('Drag to move grouped segments together in time'):C.isSyncedTrack(project,clip.track)?name:C.isFreeTrack(project,clip.track)?L('Drag freely · '+name):L('Drag to insert · '+name);
       const badges=(clip.starred?'<span class="clip-badge star" title="'+escape(L('Starred'))+'">★</span>':'')+(clip.muted?'<span class="clip-badge muted" title="'+escape(L('Muted (excluded from playback & export)'))+'">🔇</span>':'');
       const header=`<div class="clip-header" title="${escape(headerTitle)}">${badges}${escape(name)} · ${fmt(clip.duration)}</div>`;
       const ownWave=!strip||isSelected&&clip.muted;
@@ -1730,6 +1808,7 @@ function renderTimeline({layout=true,scrollOnly=false,viewport,scroll}={}){
       if(el.innerHTML!=='<span></span>')el.innerHTML='<span></span>';
     }
   }
+  renderGroupBoxes(scroll,viewport);
   if(!scrollOnly){
     $('empty').hidden=!!project.sources.length||!!project.clips.length;
     if(!$('empty').hidden)renderRecentProjects();
@@ -1737,6 +1816,58 @@ function renderTimeline({layout=true,scrollOnly=false,viewport,scroll}={}){
     updateSelection();updateLocalVolumeUI();renderInsertionMarker();renderSnapGuide();renderMarqueeBox();
   }
   if(playing||(!scrollOnly&&!drag?.changes))updatePlayback();
+}
+let lastGroupBoxesHtml='';
+function renderGroupBoxes(scroll,viewport){
+  const container=$('groupBoxes');
+  if(!container)return;
+  const groups=clipGroupsMap();
+  if(!groups.size){
+    if(lastGroupBoxesHtml){container.innerHTML='';lastGroupBoxesHtml='';}
+    return;
+  }
+  const lanes=visualLanes();
+  const metricsByTrack=new Map();
+  const multi=C.isMultiSpeaker(project);
+  const gap=multi?12:14;
+  let y=32;
+  for(const l of lanes){
+    metricsByTrack.set(l.id,{top:y,height:l.height,collapsed:l.collapsed});
+    y+=l.height+gap;
+  }
+  const visMin=scroll-120,visMax=scroll+viewport+120;
+  const parts=[];
+  for(const [gid,members] of groups){
+    let minStart=Infinity,maxEnd=-Infinity,minTop=Infinity,maxBottom=-Infinity,allSelected=true,visibleCount=0;
+    for(const raw of members){
+      const c=drag?.changes?.get(raw.id)||raw;
+      const lm=metricsByTrack.get(c.track);
+      if(!lm)continue;
+      visibleCount++;
+      if(!isClipSelected(c.id))allSelected=false;
+      if(c.start<minStart)minStart=c.start;
+      const end=c.start+c.duration;
+      if(end>maxEnd)maxEnd=end;
+      const pad=lm.collapsed?1:2;
+      const t=lm.top+pad,b=lm.top+lm.height-pad;
+      if(t<minTop)minTop=t;
+      if(b>maxBottom)maxBottom=b;
+    }
+    if(visibleCount<2||!Number.isFinite(minStart))continue;
+    const leftPx=minStart*scale,rightPx=maxEnd*scale;
+    if(rightPx<visMin||leftPx>visMax)continue;
+    const inset=Math.min(1.5,Math.max(0,(rightPx-leftPx-4)/2));
+    const boxLeft=leftPx+inset;
+    const boxWidth=Math.max(4,(rightPx-leftPx)-inset*2);
+    const boxHeight=Math.max(8,maxBottom-minTop);
+    const cls='group-boundary-box'+(allSelected?' focused':'');
+    parts.push(`<div class="${cls}" data-group-box="${escape(gid)}" style="left:${boxLeft.toFixed(1)}px;top:${minTop.toFixed(1)}px;width:${boxWidth.toFixed(1)}px;height:${boxHeight.toFixed(1)}px"></div>`);
+  }
+  const html=parts.join('');
+  if(html!==lastGroupBoxesHtml){
+    container.innerHTML=html;
+    lastGroupBoxesHtml=html;
+  }
 }
 // A sparse table over 16-sample blocks. For any pixel interval, read two
 // overlapping maxima and at most 30 edge samples. Never include peaks beyond
@@ -1844,11 +1975,22 @@ function updateSelection(){
     if($('clipGainDb')&&$('clipGainDb').textContent!==gainDbLabel(effect.gain))$('clipGainDb').textContent=gainDbLabel(effect.gain);
   }
   const multiActions=$('multiClipActions');
+  const groupInfo=multiSelected?C.inspectGroupSelection(project,selList.map(x=>x.id)):null;
   if(multiActions){
     multiActions.hidden=!multiSelected||!!project.review;
     if(multiSelected&&!project.review){
       const mutedCount=selList.filter(x=>x.muted).length;
       const unmutedCount=selList.length-mutedCount;
+      const grpBtn=$('multiGroupBtn');
+      if(grpBtn){
+        const act=groupInfo?.action||'group';
+        grpBtn.hidden=act==='none';
+        grpBtn.disabled=busy;
+        const label=act==='ungroup'?'⧓ '+L('Ungroup'):act==='expand'?'⊞ '+L('Expand group'):act==='merge'?'⊞ '+L('Merge groups'):'⊞ '+L('Group');
+        const tip=act==='ungroup'?L('Unlink grouped segments (G)'):act==='expand'?L('Add selected segments to group (G)'):act==='merge'?L('Combine selected segments into one group (G)'):L('Link selected segments to move and mute together (G)');
+        if(grpBtn.textContent!==label)grpBtn.textContent=label;
+        grpBtn.title=tip;
+      }
       if($('multiMuteBtn')){$('multiMuteBtn').hidden=unmutedCount===0;$('multiMuteBtn').disabled=busy;}
       if($('multiUnmuteBtn')){$('multiUnmuteBtn').hidden=mutedCount===0;$('multiUnmuteBtn').disabled=busy;}
     }
@@ -1859,9 +2001,11 @@ function updateSelection(){
   }else if(multiSelected){
     const trackCount=new Set(selList.map(x=>x.track)).size;
     const mutedCount=selList.filter(x=>x.muted).length;
-    infoText=trackCount===1
+    const isGrouped=groupInfo?.action==='ungroup';
+    const baseInfo=trackCount===1
       ?(mutedCount?`${selList.length} segments · 1 track · ${mutedCount} muted`:`${selList.length} segments · 1 track`)
       :(mutedCount?`${selList.length} segments · ${trackCount} tracks · ${mutedCount} muted`:`${selList.length} segments · ${trackCount} tracks`);
+    infoText=isGrouped?`${baseInfo} · Grouped`:baseInfo;
   }else if(effectClip){
     infoText=`Segment · ${fmt(effectClip.duration,true)}`;
   }
@@ -3933,18 +4077,27 @@ $('timeline').onpointerdown=e=>{
  const onHeader=Boolean(e.target.closest?.('.clip-header'));
  const currentIds=selectedClipIds();
  const hadMultiSelection=currentIds.length>1;
- if(!project.review&&c&&hadMultiSelection&&isClipSelected(c.id)&&onHeader&&!edgeHandle){
+ const clickedGroupId=c?groupIdOf(c):null;
+ const wasAlreadySelected=Boolean(c&&isClipSelected(c.id));
+ if(!project.review&&c&&hadMultiSelection&&wasAlreadySelected&&onHeader&&!edgeHandle&&!e.shiftKey){
    const tracks=new Set(selectedClipList().map(x=>x.track));
-   drag={kind:'slide-group',ids:currentIds,tracks,track:clickedTrack,clipId:c.id,hadMultiSelection:true,pointerTime:x,x:e.clientX,y:e.clientY,moved:false,pointer:e.pointerId,valid:true,fromHeader:true,isDoubleClickFollowup:isFollowup,detail:e.detail||0};
+   drag={kind:'slide-group',ids:currentIds,tracks,track:clickedTrack,clipId:c.id,hadMultiSelection:true,wasAlreadySelected:true,pointerTime:x,x:e.clientX,y:e.clientY,moved:false,pointer:e.pointerId,valid:true,fromHeader:true,isDoubleClickFollowup:isFollowup,detail:e.detail||0};
    $('timeline').setPointerCapture(e.pointerId);
    return;
  }
- const canMove=!project.review&&c&&!C.isSyncedTrack(project,c.track)&&onHeader;
+ if(!project.review&&c&&clickedGroupId&&onHeader&&!edgeHandle&&!e.shiftKey){
+   const gIds=groupMemberIds(clickedGroupId);
+   const tracks=new Set(gIds.map(id=>clipById(id)?.track).filter(t=>t!=null));
+   drag={kind:'slide-group',ids:gIds,tracks,track:clickedTrack,clipId:c.id,clickedGroupId,hadMultiSelection,wasAlreadySelected:false,pointerTime:x,x:e.clientX,y:e.clientY,moved:false,pointer:e.pointerId,valid:true,fromHeader:true,isDoubleClickFollowup:isFollowup,detail:e.detail||0};
+   $('timeline').setPointerCapture(e.pointerId);
+   return;
+ }
+ const canMove=!project.review&&c&&!clickedGroupId&&!C.isSyncedTrack(project,c.track)&&onHeader;
  if(!project.review&&c&&(edgeHandle||canMove)){
-   drag={kind:edgeHandle?'edge':'move',edge:edgeHandle?.dataset.edge,id:c.id,track:clickedTrack,clipId:c.id,hadMultiSelection,initial:{...c},pointerTime:x,x:e.clientX,y:e.clientY,moved:false,pointer:e.pointerId,valid:true,isDoubleClickFollowup:isFollowup,detail:e.detail||0};
+   drag={kind:edgeHandle?'edge':'move',edge:edgeHandle?.dataset.edge,id:c.id,track:clickedTrack,clipId:c.id,clickedGroupId,wasAlreadySelected,hadMultiSelection,shiftKey:Boolean(e.shiftKey),baseSelection:e.shiftKey?currentIds:[],initial:{...c},pointerTime:x,x:e.clientX,y:e.clientY,moved:false,pointer:e.pointerId,valid:true,isDoubleClickFollowup:isFollowup,detail:e.detail||0};
  }else{
    const startTop=timelineTop();
-   drag={kind:'select',start:x,startTimelineY:e.clientY-startTop,track:clickedTrack,clipId:c?.id||null,hadMultiSelection,x:e.clientX,y:e.clientY,pointer:e.pointerId,moved:false,isDoubleClickFollowup:isFollowup,detail:e.detail||0};
+   drag={kind:'select',start:x,startTimelineY:e.clientY-startTop,track:clickedTrack,clipId:c?.id||null,clickedGroupId,wasAlreadySelected,hadMultiSelection,shiftKey:Boolean(e.shiftKey),baseSelection:e.shiftKey?currentIds:[],x:e.clientX,y:e.clientY,pointer:e.pointerId,moved:false,isDoubleClickFollowup:isFollowup,detail:e.detail||0};
  }
  $('timeline').setPointerCapture(e.pointerId);
 };
@@ -3969,7 +4122,7 @@ $('timeline').onclick=e=>{
    if(w)selectWord(w,e.shiftKey,true);
  }
 };
-$('timeline').onpointermove=e=>{if(!drag)return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y;if(!drag.moved&&Math.hypot(dx,dy)>3){drag.moved=true;cancelPendingLaneClick();if(drag.kind!=='select'&&drag.kind!=='lvol-edge'&&drag.kind!=='lvol-range'&&drag.kind!=='scrub')stop();if(drag.kind==='scrub')$('playhead')?.classList?.add?.('scrubbing');if(drag.kind==='move'||drag.kind==='edge'){activeTrack=drag.track;selected.clear();range=null;setSingleSelectedClip(drag.id);}}if(!drag.moved)return;
+$('timeline').onpointermove=e=>{if(!drag)return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y;if(!drag.moved&&Math.hypot(dx,dy)>3){drag.moved=true;cancelPendingLaneClick();if(drag.kind!=='select'&&drag.kind!=='lvol-edge'&&drag.kind!=='lvol-range'&&drag.kind!=='scrub')stop();if(drag.kind==='scrub')$('playhead')?.classList?.add?.('scrubbing');if(drag.kind==='move'||drag.kind==='edge'){activeTrack=drag.track;selected.clear();range=null;setSingleSelectedClip(drag.id);}else if(drag.kind==='slide-group'&&drag.wasAlreadySelected===false){if(drag.track!=null)activeTrack=drag.track;selected.clear();range=null;anchor=null;setSelectedClips(drag.ids);}}if(!drag.moved)return;
  const sc=$('timelineScroll'),rect=sc.getBoundingClientRect();
  if(e.clientX<rect.left+25){sc.scrollLeft=Math.max(0,sc.scrollLeft-14);syncHorizontalScrollbar();}
  else if(e.clientX>rect.right-25){sc.scrollLeft+=14;syncHorizontalScrollbar();}
@@ -4073,7 +4226,8 @@ $('timeline').onpointermove=e=>{if(!drag)return;const dx=e.clientX-drag.x,dy=e.c
   const startTime=Math.max(0,Math.min(drag.start,x)),endTime=Math.max(0,Math.max(drag.start,x));
   let trackIds=tracksInClientYRange(startClientY,curClientY);
   if(!trackIds.length&&drag.track!=null)trackIds=[drag.track];
-  const hitIds=segmentsInSelectionBox(startTime,endTime,trackIds);
+  const rawHitIds=segmentsInSelectionBox(startTime,endTime,trackIds);
+  const hitIds=expandIdsWithGroups(drag.shiftKey?[...(drag.baseSelection||[]),...rawHitIds]:rawHitIds);
   if(trackIds.length&&!trackIds.includes(activeTrack))activeTrack=trackIds[0];
   selected.clear();range=null;anchor=null;
   const selectionChanged=setSelectedClips(hitIds);
@@ -4096,7 +4250,12 @@ $('timeline').onpointerup=()=>{
       renderTimeline({layout:false});return;
     }
     if(!ended.moved&&ended.fromHeader&&!ended.isDoubleClickFollowup&&(ended.detail||0)<2){
-      scheduleLaneClick(()=>{clearSelection();if(ended.track!=null)activeTrack=ended.track;renderTimeline({layout:false});});
+      scheduleLaneClick(()=>{
+        clearSelection();
+        if(ended.track!=null)activeTrack=ended.track;
+        if(ended.wasAlreadySelected===false)setSelectedClips(ended.ids);
+        renderTimeline({layout:false});
+      });
     }
     return;
   }
@@ -4122,9 +4281,29 @@ $('timeline').onpointerup=()=>{
     if(ended.wordKey)return;
     if(ended.isDoubleClickFollowup||ended.detail>=2)return;
     scheduleLaneClick(()=>{
+      if(ended.shiftKey&&ended.clipId){
+        const unitIds=ended.clickedGroupId?groupMemberIds(ended.clickedGroupId):[ended.clipId];
+        const cur=new Set(selectedClipIds());
+        const allIn=unitIds.every(id=>cur.has(id));
+        if(allIn)unitIds.forEach(id=>cur.delete(id));
+        else unitIds.forEach(id=>cur.add(id));
+        selected.clear();range=null;anchor=null;
+        if(ended.track!=null)activeTrack=ended.track;
+        setSelectedClips([...cur]);
+        renderTimeline({layout:false});
+        return;
+      }
       clearSelection();
       if(ended.track!=null)activeTrack=ended.track;
-      if(!ended.hadMultiSelection&&ended.clipId)setSingleSelectedClip(ended.clipId);
+      if(ended.clipId){
+        if(ended.hadMultiSelection&&ended.wasAlreadySelected){
+          // Clicking an already-selected member of a multi-selection clears selection.
+        }else if(ended.clickedGroupId){
+          setSelectedClips(groupMemberIds(ended.clickedGroupId));
+        }else{
+          setSingleSelectedClip(ended.clipId);
+        }
+      }
       renderTimeline({layout:false});
     });
     return;
@@ -4326,6 +4505,44 @@ function setSegmentsStarred(clipIds,starred){
   }catch(e){fail(e);}
 }
 function setSegmentStarred(clipId,starred){setSegmentsStarred([clipId],starred);}
+function applyGroupSelectionAction(clipIds=selectedClipIds(),mode='toggle'){
+  if(busy||arrangementBlocked())return false;
+  const ids=Array.isArray(clipIds)?clipIds:selectedClipIds();
+  if(!ids.length)return false;
+  try{
+    let res;
+    if(mode==='ungroup'){
+      res=C.ungroupClips(project,ids);
+      res.action='ungroup';
+    }else if(mode==='group'){
+      const info=C.inspectGroupSelection(project,ids);
+      res=C.groupClips(project,ids);
+      res.action=info.action;
+    }else{
+      res=C.toggleGroupClips(project,ids);
+    }
+    if(!res.changed)return false;
+    const count=res.clipIds.length;
+    const isUngroup=res.action==='ungroup';
+    const actionName=isUngroup?'ungroup_segments':(res.action==='expand'?'expand_group':'group_segments');
+    const summary=isUngroup
+      ?`Ungrouped ${count} segments`
+      :(res.action==='expand'?`Expanded group to ${count} segments`:`Grouped ${count} segments`);
+    checkpoint(actionName,summary,{clipIds:res.clipIds,count,groupId:res.groupId||null});
+    project=res.project;
+    setDirty();
+    const keepIds=isUngroup?ids.filter(id=>clipById(id)):res.clipIds;
+    setSelectedClips(keepIds);
+    indexTimeline();
+    renderTimeline({layout:false});
+    scheduleAutoSave(false);
+    if(isUngroup)toast(`Ungrouped ${count} segments.`);
+    else if(res.action==='expand')toast(`Expanded group to ${count} segments.`);
+    else if(res.action==='merge')toast(`Merged ${count} segments into one group.`);
+    else toast(`Grouped ${count} segments.`);
+    return true;
+  }catch(e){fail(e);return false;}
+}
 function renderMultiSegmentContextMenu(clipIds){
   const list=(clipIds||[]).map(id=>clipById(id)).filter(Boolean);
   const menu=$('segmentContextMenu');
@@ -4336,11 +4553,25 @@ function renderMultiSegmentContextMenu(clipIds){
   const unmutedCount=list.length-mutedCount;
   const starredCount=list.filter(c=>c.starred).length;
   const unstarredCount=list.length-starredCount;
+  const groupInfo=C.inspectGroupSelection(project,list.map(c=>c.id));
   const title=trackCount===1?L(`${list.length} segments · 1 track`):L(`${list.length} segments · ${trackCount} tracks`);
   const detailParts=[];
+  if(groupInfo.action==='ungroup')detailParts.push(L('Grouped'));
   if(mutedCount)detailParts.push(L(`${mutedCount} muted`));
   const items=[];
   items.push(`<div class="word-menu-status ${starredCount===list.length?'status-candidate':'status-normal'}"><strong>${escape(title)}</strong>${detailParts.length?`<small>${escape(detailParts.join(' · '))}</small>`:''}</div>`);
+  if(groupInfo.action==='ungroup'){
+    items.push(`<button type="button" role="menuitem" data-segment-action="ungroup"${reviewing?' disabled':''}><span>⧓ ${escape(L('Ungroup'))}</span><small>${escape(reviewing?L('Finish review to edit segments'):L('Unlink grouped segments (G)'))}</small></button>`);
+  }else if(groupInfo.action==='expand'){
+    items.push(`<button type="button" role="menuitem" data-segment-action="group"${reviewing?' disabled':''}><span>⊞ ${escape(L('Expand group'))}</span><small>${escape(reviewing?L('Finish review to edit segments'):L('Add selected segments to group (G)'))}</small></button>`);
+    items.push(`<button type="button" role="menuitem" data-segment-action="ungroup"${reviewing?' disabled':''}><span>⧓ ${escape(L('Ungroup'))}</span><small>${escape(reviewing?L('Finish review to edit segments'):L('Unlink grouped segments'))}</small></button>`);
+  }else if(groupInfo.action==='merge'){
+    items.push(`<button type="button" role="menuitem" data-segment-action="group"${reviewing?' disabled':''}><span>⊞ ${escape(L('Merge groups'))}</span><small>${escape(reviewing?L('Finish review to edit segments'):L('Combine selected segments into one group (G)'))}</small></button>`);
+    items.push(`<button type="button" role="menuitem" data-segment-action="ungroup"${reviewing?' disabled':''}><span>⧓ ${escape(L('Ungroup'))}</span><small>${escape(reviewing?L('Finish review to edit segments'):L('Unlink grouped segments'))}</small></button>`);
+  }else if(groupInfo.action==='group'){
+    items.push(`<button type="button" role="menuitem" data-segment-action="group"${reviewing?' disabled':''}><span>⊞ ${escape(L('Group segments'))}</span><small>${escape(reviewing?L('Finish review to edit segments'):L('Link selected segments to move and mute together (G)'))}</small></button>`);
+  }
+  items.push('<hr>');
   if(unmutedCount>0){
     items.push(`<button type="button" role="menuitem" data-segment-action="mute"${reviewing?' disabled':''}><span>🔇 ${escape(L('Mute all'))}</span><small>${escape(reviewing?L('Finish review to edit segments'):L('Exclude all selected segments from playback & export (M)'))}</small></button>`);
   }
@@ -4414,9 +4645,17 @@ function openSegmentContextMenu(e,clipId){
   e.preventDefault?.();
   const currentIds=selectedClipIds();
   const inMulti=currentIds.length>1&&isClipSelected(c.id);
+  const clickedGroupId=groupIdOf(c);
   if(inMulti){
     if(activeTrack!==c.track){activeTrack=c.track;updateActiveTrackClasses();}
     if(!renderMultiSegmentContextMenu(currentIds))return;
+  }else if(clickedGroupId){
+    const members=groupMemberIds(clickedGroupId);
+    selected.clear();range=null;anchor=null;
+    setSelectedClips(members);
+    activeTrack=c.track;
+    renderTimeline({layout:false});
+    if(!renderMultiSegmentContextMenu(members))return;
   }else{
     if(selectedClip!==c.id||selectedClips.size>1||selected.size||range){
       selected.clear();range=null;anchor=null;
@@ -4435,6 +4674,7 @@ function openSegmentContextMenu(e,clipId){
   menu.style.left=Math.max(8,Math.min(e.clientX||0,vw-mw-8))+'px';
   menu.style.top=Math.max(8,Math.min(e.clientY||0,vh-mh-8))+'px';
 }
+if($('multiGroupBtn'))$('multiGroupBtn').onclick=()=>applyGroupSelectionAction(selectedClipIds(),'toggle');
 if($('multiMuteBtn'))$('multiMuteBtn').onclick=()=>setSegmentsMuted(selectedClipIds(),true);
 if($('multiUnmuteBtn'))$('multiUnmuteBtn').onclick=()=>setSegmentsMuted(selectedClipIds(),false);
 if($('segmentContextMenu')){
@@ -4445,7 +4685,9 @@ if($('segmentContextMenu')){
     closeSegmentContextMenu();
     const targets=clipIds.length?clipIds:(clipId?[clipId]:[]);
     if(!targets.length)return;
-    if(action==='mute')setSegmentsMuted(targets,true);
+    if(action==='group')applyGroupSelectionAction(targets,'group');
+    else if(action==='ungroup')applyGroupSelectionAction(targets,'ungroup');
+    else if(action==='mute')setSegmentsMuted(targets,true);
     else if(action==='unmute')setSegmentsMuted(targets,false);
     else if(action==='copy'){setSingleSelectedClip(targets[0]);copySegment();}
     else if(action==='paste')pasteSegment();
@@ -4651,6 +4893,14 @@ document.addEventListener('keydown',e=>{
    flushPendingLaneClick();
    const mutedIds=selectedMutedClipIds();
    if(mutedIds.length){e.preventDefault();setSegmentsMuted(mutedIds,false);}
+ }
+ else if(!e.metaKey&&!e.ctrlKey&&!e.altKey&&!e.shiftKey&&key==='g'){
+   flushPendingLaneClick();
+   const ids=selectedClipIds();
+   if(ids.length>=2&&!project.review){
+     const info=C.inspectGroupSelection(project,ids);
+     if(info.action!=='none'){e.preventDefault();applyGroupSelectionAction(ids,'toggle');}
+   }
  }
  else if(!e.metaKey&&!e.ctrlKey&&!e.altKey&&!e.shiftKey&&(key==='q'||key==='e')){
    e.preventDefault();

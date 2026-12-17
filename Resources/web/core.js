@@ -314,7 +314,7 @@
     const idx = next.tracks.findIndex(t => t.id === trackId);
     if (idx < 0) throw Error('Track not found.');
     next.tracks.splice(idx, 1);
-    next.clips = next.clips.filter(c => c.track !== trackId);
+    next.clips = pruneSingletonGroups(next.clips.filter(c => c.track !== trackId));
     if (!next.tracks.length) {
       delete next.tracks;
       delete next.sync;
@@ -1608,6 +1608,160 @@
   function setClipsStarred(project, clipIds, starred) {
     return setClipsFlag(project, clipIds, 'starred', starred);
   }
+  function pruneSingletonGroups(clips, freezeRecords = false) {
+    if (!Array.isArray(clips) || !clips.length) return clips;
+    const counts = new Map();
+    for (const c of clips) {
+      if (typeof c?.groupId === 'string' && c.groupId) {
+        counts.set(c.groupId, (counts.get(c.groupId) || 0) + 1);
+      }
+    }
+    let hasSingleton = false;
+    for (const n of counts.values()) {
+      if (n < 2) { hasSingleton = true; break; }
+    }
+    if (!hasSingleton) return clips;
+    return clips.map(c => {
+      if (typeof c?.groupId === 'string' && c.groupId && (counts.get(c.groupId) || 0) < 2) {
+        const updated = { ...c };
+        delete updated.groupId;
+        return freezeRecords ? immutableClip(updated) : updated;
+      }
+      return c;
+    });
+  }
+  function groupMembers(project, groupId) {
+    if (typeof groupId !== 'string' || !groupId) return [];
+    const list = (project?.clips || []).filter(c => c.groupId === groupId);
+    return list.length >= 2 ? list : [];
+  }
+  function inspectGroupSelection(project, clipIds) {
+    const clips = project?.clips || [];
+    const idSet = new Set(Array.isArray(clipIds) ? clipIds : (clipIds || []));
+    const groupCounts = new Map();
+    for (const c of clips) {
+      if (typeof c?.groupId === 'string' && c.groupId) {
+        groupCounts.set(c.groupId, (groupCounts.get(c.groupId) || 0) + 1);
+      }
+    }
+    const sel = [];
+    const touchedGroups = [];
+    const touchedSet = new Set();
+    let ungroupedCount = 0;
+    for (const c of clips) {
+      if (!idSet.has(c.id)) continue;
+      sel.push(c);
+      if (typeof c.groupId === 'string' && c.groupId && (groupCounts.get(c.groupId) || 0) >= 2) {
+        if (!touchedSet.has(c.groupId)) {
+          touchedSet.add(c.groupId);
+          touchedGroups.push(c.groupId);
+        }
+      } else {
+        ungroupedCount++;
+      }
+    }
+    const expandedSet = new Set(sel.map(c => c.id));
+    if (touchedSet.size) {
+      for (const c of clips) {
+        if (typeof c.groupId === 'string' && touchedSet.has(c.groupId)) expandedSet.add(c.id);
+      }
+    }
+    const expandedIds = clips.filter(c => expandedSet.has(c.id)).map(c => c.id);
+    let action = 'none';
+    if (expandedIds.length >= 2) {
+      if (touchedGroups.length === 0) action = 'group';
+      else if (touchedGroups.length === 1 && ungroupedCount === 0 && sel.length === groupCounts.get(touchedGroups[0])) action = 'ungroup';
+      else if (touchedGroups.length === 1) action = 'expand';
+      else action = 'merge';
+    }
+    return {
+      action,
+      touchedGroups,
+      ungroupedCount,
+      groupId: touchedGroups[0] || null,
+      expandedIds
+    };
+  }
+  function applyGroupUpdate(project, updater) {
+    const clips = project?.clips || [];
+    const proof = isSyncLocked(project) ? checkedGeometry.get(clips) : null;
+    let changed = false;
+    const changedClips = [];
+    const nextClips = clips.map(c => {
+      const nextGroupId = updater(c);
+      const curGroupId = typeof c.groupId === 'string' && c.groupId ? c.groupId : null;
+      if (curGroupId === nextGroupId) return c;
+      changed = true;
+      const updated = { ...c };
+      if (nextGroupId) updated.groupId = nextGroupId;
+      else delete updated.groupId;
+      const rec = proof ? immutableClip(updated) : updated;
+      changedClips.push(rec);
+      return rec;
+    });
+    if (!changed) return { project, changed: false };
+    if (proof) {
+      const frozen = Object.freeze(nextClips);
+      const next = { ...project, clips: frozen };
+      validate({ ...next, clips: changedClips });
+      const rules = geometryRules(next);
+      if (proof.length !== rules.length || rules.some((v, i) => v !== proof[i])) validate(next);
+      checkedGeometry.set(frozen, rules);
+      return { project: next, changed: true };
+    }
+    return { project: validate({ ...project, clips: nextClips }), changed: true };
+  }
+  function groupClips(project, clipIds) {
+    if (project?.review) throw Error('Finish review to edit segments.');
+    const info = inspectGroupSelection(project, clipIds);
+    if (info.expandedIds.length < 2) {
+      return { project, groupId: null, clipIds: [], changed: false };
+    }
+    const targetGroupId = info.groupId || uid();
+    const targetSet = new Set(info.expandedIds);
+    const res = applyGroupUpdate(project, c => {
+      if (targetSet.has(c.id)) return targetGroupId;
+      return typeof c.groupId === 'string' && c.groupId ? c.groupId : null;
+    });
+    return { project: res.project, groupId: targetGroupId, clipIds: info.expandedIds, changed: res.changed };
+  }
+  function ungroupClips(project, clipIds) {
+    if (project?.review) throw Error('Finish review to edit segments.');
+    const clips = project?.clips || [];
+    const idSet = new Set(Array.isArray(clipIds) ? clipIds : (clipIds || []));
+    if (!idSet.size) return { project, clipIds: [], changed: false };
+    const remainingByGroup = new Map();
+    const clearedIds = new Set();
+    for (const c of clips) {
+      if (typeof c.groupId !== 'string' || !c.groupId) continue;
+      if (idSet.has(c.id)) clearedIds.add(c.id);
+      else remainingByGroup.set(c.groupId, (remainingByGroup.get(c.groupId) || 0) + 1);
+    }
+    if (!clearedIds.size) return { project, clipIds: [], changed: false };
+    for (const c of clips) {
+      if (typeof c.groupId === 'string' && c.groupId && !clearedIds.has(c.id) && (remainingByGroup.get(c.groupId) || 0) < 2) {
+        clearedIds.add(c.id);
+      }
+    }
+    const res = applyGroupUpdate(project, c => {
+      if (clearedIds.has(c.id)) return null;
+      return typeof c.groupId === 'string' && c.groupId ? c.groupId : null;
+    });
+    return { project: res.project, clipIds: clips.filter(c => clearedIds.has(c.id)).map(c => c.id), changed: res.changed };
+  }
+  function toggleGroupClips(project, clipIds) {
+    if (project?.review) throw Error('Finish review to edit segments.');
+    const info = inspectGroupSelection(project, clipIds);
+    if (info.action === 'none') {
+      return { project, action: 'none', groupId: null, clipIds: [], changed: false };
+    }
+    if (info.action === 'ungroup') {
+      const res = ungroupClips(project, info.expandedIds);
+      return { ...res, action: 'ungroup', groupId: null };
+    }
+    const res = groupClips(project, info.expandedIds);
+    return { ...res, action: info.action };
+  }
   function deleteClips(project, clipIds) {
     if (project?.review) throw Error('Finish review to edit segments.');
     const idSet = new Set(Array.isArray(clipIds) ? clipIds : (clipIds || []));
@@ -1624,11 +1778,14 @@
     if (!rippleRanges.length && isSyncLocked(project)) {
       const proof = checkedGeometry.get(clips);
       let nextClips = clips.filter(c => !inPlaceIds.has(c.id) && c.duration >= MIN_CLIP_DURATION);
+      const beforePrune = nextClips;
+      nextClips = pruneSingletonGroups(nextClips, Boolean(proof));
+      const changedClips = beforePrune === nextClips ? [] : nextClips.filter((c, i) => c !== beforePrune[i]);
       if (!proof) nextClips = nextClips.map(immutableClip);
       const frozen = Object.freeze(nextClips);
       const next = { ...project, clips: frozen };
       if (proof) {
-        validate({ ...next, clips: [] });
+        validate({ ...next, clips: changedClips });
         const rules = geometryRules(next);
         if (proof.length !== rules.length || rules.some((v, i) => v !== proof[i])) validate(next);
         checkedGeometry.set(frozen, rules);
@@ -1655,6 +1812,7 @@
         );
       }
     }
+    nextClips = pruneSingletonGroups(nextClips);
     return validate({ ...project, clips: nextClips, ...(nextTracks ? { tracks: nextTracks } : {}) });
   }
 
@@ -1699,21 +1857,27 @@
     const flag=action==='mute'||action==='unmute'?'muted':action==='star'||action==='unstar'?'starred':null;
     if(!flag&&!deleting)throw Error('Invalid timeline segment.');
     const proof=checkedGeometry.get(project.clips);
-    let clips;
+    let clips, changedClips = [];
     if(deleting){
       clips=project.clips.filter(c=>c!==original&&c.duration>=MIN_CLIP_DURATION);
+      if(typeof original.groupId==='string'&&original.groupId){
+        const beforePrune=clips;
+        clips=pruneSingletonGroups(clips,Boolean(proof));
+        if(clips!==beforePrune)changedClips=clips.filter((c,i)=>c!==beforePrune[i]);
+      }
     }else{
       clips=project.clips.slice();
       const updated={...original};
       if(action==='mute'||action==='star')updated[flag]=true;
       else delete updated[flag];
       clips[at]=immutableClip(updated);
+      changedClips=[clips[at]];
     }
     if(!proof)clips=clips.map(immutableClip);
     const next={...project,clips:Object.freeze(clips)};
     // Revalidate metadata and the new record, even on a cache hit. Fail
     // closed on changed sources, sync mapping, track roles or offsets.
-    if(proof)validate({...next,clips:deleting?[]:[clips[at]]});
+    if(proof)validate({...next,clips:changedClips});
     else validate(next);
     const rules=geometryRules(next);
     if(proof&&(proof.length!==rules.length||rules.some((v,i)=>v!==proof[i])))validate(next);
@@ -2362,6 +2526,7 @@
     if(options.lockedTracks?.has(track))throw Error('Sync lock is active. Clips cannot be pasted onto synced tracks.');
     if(!copiedClip||!Number.isFinite(copiedClip.duration)||copiedClip.duration<=EPS)return clips.map(c=>({...c}));
     const fresh={...copiedClip,id:uid()};
+    delete fresh.groupId;
     if(options.freeTracks?.has(track))return placeOnFreeTrack(clips,fresh,time,track);
     return insertAt(clips,fresh,insertionPoint(clips,null,time,track,options));
   }
@@ -2757,6 +2922,7 @@
       if(c.manualPosition!==undefined&&typeof c.manualPosition!=='boolean')throw Error('Invalid timeline segment.');
       if(c.muted!==undefined&&typeof c.muted!=='boolean')throw Error('Invalid timeline segment.');
       if(c.starred!==undefined&&typeof c.starred!=='boolean')throw Error('Invalid timeline segment.');
+      if(c.groupId!==undefined&&(typeof c.groupId!=='string'||!c.groupId))throw Error('Invalid timeline segment.');
       if(c.fadeIn!==undefined&&(!Number.isFinite(c.fadeIn)||c.fadeIn<0||c.fadeIn>c.duration+EPS))throw Error('Invalid segment fade.');
       if(c.fadeOut!==undefined&&(!Number.isFinite(c.fadeOut)||c.fadeOut<0||c.fadeOut>c.duration+EPS))throw Error('Invalid segment fade.');
       if((c.fadeIn||0)+(c.fadeOut||0)>c.duration+EPS)throw Error('Segment fades exceed its duration.');
@@ -2831,6 +2997,6 @@
     }
     return p;
   }
-  const api={uid,MIN_CLIP_DURATION,DEFAULT_COLORS,DEFAULT_VOLUME_RAMP,magicFillerLabels,collapsedBefore,insertedBefore,masterToTimeline,syncedOpeningRanges,timelineToMasterPoint,regionMultiplierAt,trackGainAt,projectTracks,ensureProjectTracks,remapVolumeRegionsForRemovals,remapVolumeRegionsForGap,isFreeTrack,nextTrackId,ensureMusicTrack,buildSyncedTrackClips,deleteTrack,isSourceInUse,deleteSource,addMusicTrack,addSyncedVoiceTrack,setTrackGain,upsertTrackVolumeRegion,removeTrackVolumeRegion,isMultiSpeaker,isSyncLocked,isSyncedTrack,validTrackIds,assertSyncEditAllowed,trimSyncedPreRoll,collapseSyncedRanges,splitSpeakersAndOpenGap,findFillerOnlySilences,findCollapsibleEditGaps,createMultiSpeakerProject,renderableClips,renderableTracks,muteProjectRanges,deleteProjectRanges,normalizeClip,clipGain,normalizedClipGain,trimClip,placeOnFreeTrack,insertionPoint,moveClip,collectSegmentBoundaries,prepareScrub,prepareSlideDrag,prepareGroupSlideDrag,snapTimeToBoundaries,snapSegmentStart,setClipMuted,setClipStarred,setClipsMuted,setClipsStarred,deleteClips,prepareEditorProject,editLockedSegment,slideClip,slideClips,clipEdgeContext,prepareEdgeDrag,snapSegmentEdge,resizeClipEdge,isSingleTrackProject,inPlaceSilenceTrackIds,canRemoveSilenceInPlace,findSingleTrackSilences,removeSingleTrackSilences,findInPlaceSilences,removeSilencesInPlace,pasteClip,insertSilence,duration,mergeRanges,deleteRanges,split,prepareTranscript,projectTranscriptClip,projectWords,wordIndex,wordsIn,sentences,labels,searchIndex,findIndexedMatches,findMatches,isMatchLocked,filterUnlockedMatches,setWordsLocked,mergeMatchProposals,exportSubtitles,searchable,validate};
+  const api={uid,MIN_CLIP_DURATION,DEFAULT_COLORS,DEFAULT_VOLUME_RAMP,magicFillerLabels,collapsedBefore,insertedBefore,masterToTimeline,syncedOpeningRanges,timelineToMasterPoint,regionMultiplierAt,trackGainAt,projectTracks,ensureProjectTracks,remapVolumeRegionsForRemovals,remapVolumeRegionsForGap,isFreeTrack,nextTrackId,ensureMusicTrack,buildSyncedTrackClips,deleteTrack,isSourceInUse,deleteSource,addMusicTrack,addSyncedVoiceTrack,setTrackGain,upsertTrackVolumeRegion,removeTrackVolumeRegion,isMultiSpeaker,isSyncLocked,isSyncedTrack,validTrackIds,assertSyncEditAllowed,trimSyncedPreRoll,collapseSyncedRanges,splitSpeakersAndOpenGap,findFillerOnlySilences,findCollapsibleEditGaps,createMultiSpeakerProject,renderableClips,renderableTracks,muteProjectRanges,deleteProjectRanges,normalizeClip,clipGain,normalizedClipGain,trimClip,placeOnFreeTrack,insertionPoint,moveClip,collectSegmentBoundaries,prepareScrub,prepareSlideDrag,prepareGroupSlideDrag,snapTimeToBoundaries,snapSegmentStart,setClipMuted,setClipStarred,setClipsMuted,setClipsStarred,pruneSingletonGroups,groupMembers,inspectGroupSelection,groupClips,ungroupClips,toggleGroupClips,deleteClips,prepareEditorProject,editLockedSegment,slideClip,slideClips,clipEdgeContext,prepareEdgeDrag,snapSegmentEdge,resizeClipEdge,isSingleTrackProject,inPlaceSilenceTrackIds,canRemoveSilenceInPlace,findSingleTrackSilences,removeSingleTrackSilences,findInPlaceSilences,removeSilencesInPlace,pasteClip,insertSilence,duration,mergeRanges,deleteRanges,split,prepareTranscript,projectTranscriptClip,projectWords,wordIndex,wordsIn,sentences,labels,searchIndex,findIndexedMatches,findMatches,isMatchLocked,filterUnlockedMatches,setWordsLocked,mergeMatchProposals,exportSubtitles,searchable,validate};
   if(typeof module!=='undefined')module.exports=api;else root.StudioCore=api;
 })(typeof window!=='undefined'?window:this);
