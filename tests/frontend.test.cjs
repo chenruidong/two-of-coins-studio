@@ -1242,15 +1242,19 @@ test('autosave omits previously cached peaks and unchanged transcripts while pre
 });
 
 test('late mirrored scrollbar events cannot cancel newer input on either surface',()=>{
-  const ui=editor(fixture()),timeline=ui.element('timelineScroll'),bar=ui.element('timelineHScroll');
+  const ui=editor(fixture()),timeline=ui.element('timelineScroll'),bar=ui.element('timelineHScroll'),thumb=ui.element('timelineHScrollThumb');
+  bar.clientWidth=timeline.clientWidth=800;
+  bar.getBoundingClientRect=()=>({left:0,right:800,top:0,bottom:24});
   ui.zoom(75);
-  for(const [origin,mirror] of [[timeline,bar],[bar,timeline]]){
-    origin.scrollLeft=100;origin.onscroll();
-    assert.equal(mirror.scrollLeft,100);
-    origin.scrollLeft=200;
-    mirror.onscroll();
-    assert.equal(origin.scrollLeft,200);
-    origin.onscroll();
-    assert.equal(mirror.scrollLeft,200);
-  }
+  timeline.scrollLeft=100;timeline.onscroll();
+  const thumbAt100=Number(thumb.dataset.thumbLeft);
+  assert.ok(thumbAt100>2);
+  timeline.scrollLeft=200;timeline.onscroll();
+  const thumbAt200=Number(thumb.dataset.thumbLeft);
+  assert.ok(thumbAt200>thumbAt100);
+  assert.equal(bar.scrollLeft,0,'Custom scrollbar container never shifts internal scrollLeft');
+  bar.onpointerdown({button:0,pointerId:1,clientX:thumbAt200+10,target:thumb,preventDefault(){}});
+  bar.onpointermove({pointerId:1,clientX:thumbAt200+110});
+  bar.onpointerup({pointerId:1});
+  assert.ok(timeline.scrollLeft>200);
 });

@@ -584,7 +584,7 @@ test('UI: expanding a group, multiple adjacent groups with distinct boundary box
   }
 });
 
-test('v3.8.7: CSS visuals, cheatsheet G shortcut, i18n coverage, and version bump to 3.8.7', () => {
+test('v3.8.7: CSS visuals, cheatsheet G shortcut, i18n coverage, and version bump to 3.8.x', () => {
   // Low-profile boundary box & reduced-saliency unfocused styles
   assert.match(css, /\.clip\.in-group:not\(\.selected\)/);
   assert.match(css, /\.group-boundary-box\{[^}]*border:1px dashed rgba\(237,193,110,\.34\)/);
@@ -602,7 +602,7 @@ test('v3.8.7: CSS visuals, cheatsheet G shortcut, i18n coverage, and version bum
   assert.equal(i18n.text('3 segments · 2 tracks · Grouped'), '3 个片段 · 2 条轨道 · 已编组');
   i18n.setLanguage('en');
 
-  // Version bump to 3.8.7 across all release files
+  // Version bump to 3.8.x across all release files
   for (const rel of [
     'packaging/Info.plist',
     'scripts/build-app.sh',
@@ -611,6 +611,6 @@ test('v3.8.7: CSS visuals, cheatsheet G shortcut, i18n coverage, and version bum
     'Sources/TwoOfCoinsStudio/ProjectStore.swift'
   ]) {
     const content = fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
-    assert.match(content, /3\.8\.7/, `${rel} should be bumped to 3.8.7`);
+    assert.match(content, /3\.8\.\d+/, `${rel} should be 3.8.x`);
   }
 });

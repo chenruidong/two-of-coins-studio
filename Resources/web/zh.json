@@ -967,5 +967,6 @@
   "{count} segments · {tracks} tracks · Grouped": "{count} 个片段 · {tracks} 条轨道 · 已编组",
   "{count} segments · 1 track · Grouped": "{count} 个片段 · 1 条轨道 · 已编组",
   "{count} segments · {tracks} tracks · {muted} muted · Grouped": "{count} 个片段 · {tracks} 条轨道 · {muted} 个已静音 · 已编组",
-  "{count} segments · 1 track · {muted} muted · Grouped": "{count} 个片段 · 1 条轨道 · {muted} 个已静音 · 已编组"
+  "{count} segments · 1 track · {muted} muted · Grouped": "{count} 个片段 · 1 条轨道 · {muted} 个已静音 · 已编组",
+  "Drag to scroll timeline": "拖动以滚动时间线"
 }

@@ -301,16 +301,27 @@ test('5, 6, 7: Combined track removed, docked horizontal scrollbar syncs bidirec
   const lanes = ui.updateDynamicLanes();
   assert.deepEqual(lanes.map(l => l.dataset.track), ['0', '1', '2']);
 
-  // Docked horizontal scrollbar wrapper is visible and synced in width & scrollLeft
+  // Docked horizontal scrollbar wrapper is visible and synced bidirectionally via always-visible thumb button
   assert.equal(ui.el('timelineHScrollWrap').hidden, false);
   assert.ok(parseInt(ui.el('timelineHScrollInner').style.width, 10) >= 800);
-  ui.el('timelineHScroll').scrollLeft = 240;
-  ui.el('timelineHScroll').onscroll();
-  assert.equal(ui.el('timelineScroll').scrollLeft, 240);
+  ui.el('timelineHScroll').clientWidth = 800;
+  ui.el('timelineHScroll').getBoundingClientRect = () => ({ left: 100, right: 900, top: 0, bottom: 24 });
+  ui.el('timelineScroll').clientWidth = 800;
+  vm.runInContext('scale = 40; renderTimeline();', ui.context);
+  const thumb = ui.el('timelineHScrollThumb');
+  assert.ok(Number(thumb.dataset.thumbWidth) >= 48);
+  // Dragging thumb moves timelineScroll.scrollLeft
+  ui.el('timelineHScroll').onpointerdown({ button: 0, pointerId: 1, clientX: 120, target: thumb, preventDefault() {} });
+  ui.el('timelineHScroll').onpointermove({ pointerId: 1, clientX: 260 });
+  ui.el('timelineHScroll').onpointerup({ pointerId: 1 });
+  assert.ok(ui.el('timelineScroll').scrollLeft > 0);
+  const movedThumbLeft = Number(thumb.dataset.thumbLeft);
+  assert.ok(movedThumbLeft > 2);
 
+  // Scrolling timelineScroll directly updates thumb position
   ui.el('timelineScroll').scrollLeft = 110;
   ui.el('timelineScroll').onscroll();
-  assert.equal(ui.el('timelineHScroll').scrollLeft, 110);
+  assert.ok(Number(thumb.dataset.thumbLeft) < movedThumbLeft);
 
   // Decluttered v3.5.0 multi-speaker waveform height is 58px (taller than v3.4.0's 42px)
   const lm = vm.runInContext('laneMetrics(0)', ui.context);
