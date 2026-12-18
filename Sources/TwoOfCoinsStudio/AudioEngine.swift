@@ -419,15 +419,18 @@ final class AudioEngine {
         for source in sources { sourceMap[source.id] = source }
         var assets = [String: (asset: AVURLAsset, track: AVAssetTrack, duration: Double)]()
         let composition = AVMutableComposition()
-        var lanes = [(track: Int, end: Double, compositionTrack: AVMutableCompositionTrack, previous: Int?)]()
+        var lanes = [(track: Int, sourceKey: String, end: Double, compositionTrack: AVMutableCompositionTrack)]()
+        var trackLastEnvelope = [Int: Int]()
         var envelopes = [StudioRender.Envelope]()
         envelopes.reserveCapacity(clips.count)
         for var clip in clips {
             let sourceTrack: AVAssetTrack
             let actualDuration: Double
+            let sourceKey: String
             if clip.isSilence {
                 sourceTrack = try silenceSource.get().track
                 actualDuration = clip.duration
+                sourceKey = "__silence__"
             } else {
                 guard let source = sourceMap[clip.sourceID] else { throw StudioError.message("A clip's source file is missing from the project.") }
                 let loaded: (asset: AVURLAsset, track: AVAssetTrack, duration: Double)
@@ -441,15 +444,18 @@ final class AudioEngine {
                 guard clip.sourceStart < assetDuration else { throw StudioError.message("A clip begins past the end of its source audio.") }
                 sourceTrack = loaded.track
                 actualDuration = min(clip.duration, assetDuration - clip.sourceStart)
+                sourceKey = source.id
             }
+            // Keep each composition lane homogeneous in source/format so
+            // MTAudioProcessingTap never hits a mid-track codec or sample-rate switch.
             let index: Int
-            if let available = lanes.firstIndex(where: { $0.track == clip.track && $0.end <= clip.start + 0.000001 }) {
+            if let available = lanes.firstIndex(where: { $0.track == clip.track && $0.sourceKey == sourceKey && $0.end <= clip.start + 0.000001 }) {
                 index = available
             } else {
                 guard let newTrack = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
                     throw StudioError.message("Cannot create an audio track.")
                 }
-                lanes.append((clip.track, 0, newTrack, nil)); index = lanes.count - 1
+                lanes.append((clip.track, sourceKey, 0, newTrack)); index = lanes.count - 1
             }
             if clip.isSilence {
                 // A real zero-PCM segment is necessary: AVFoundation drops empty
@@ -467,17 +473,27 @@ final class AudioEngine {
             }
             // De-click discontinuous, abutting edits without moving the splice
             // or changing an explicit fade. Leave continuous source splits alone.
-            if let previous = lanes[index].previous, abs(lanes[index].end - clip.start) < 0.000001,
-               !clip.isSilence, !envelopes[previous].clip.isSilence {
+            if let previous = trackLastEnvelope[clip.track], !clip.isSilence, !envelopes[previous].clip.isSilence {
                 let left = envelopes[previous]
-                let continuous = left.clip.sourceID == clip.sourceID &&
-                    abs(left.clip.sourceStart + left.duration - clip.sourceStart) < 0.000001
-                if !continuous && left.clip.fadeOut == 0 && clip.fadeIn == 0 {
-                    envelopes[previous].clip.fadeOut = max(0, min(0.005, left.duration / 2, left.duration - left.clip.fadeIn))
-                    clip.fadeIn = max(0, min(0.005, actualDuration / 2, actualDuration - clip.fadeOut))
+                if abs(left.clip.start + left.duration - clip.start) < 0.000001 {
+                    let continuous = left.clip.sourceID == clip.sourceID &&
+                        abs(left.clip.sourceStart + left.duration - clip.sourceStart) < 0.000001
+                    if !continuous && left.clip.fadeOut == 0 && clip.fadeIn == 0 {
+                        envelopes[previous].clip.fadeOut = max(0, min(0.005, left.duration / 2, left.duration - left.clip.fadeIn))
+                        clip.fadeIn = max(0, min(0.005, actualDuration / 2, actualDuration - clip.fadeOut))
+                    }
                 }
             }
-            lanes[index].previous = envelopes.count
+            if !clip.isSilence {
+                if let previous = trackLastEnvelope[clip.track] {
+                    let prevEnd = envelopes[previous].clip.start + envelopes[previous].duration
+                    if clip.start + actualDuration >= prevEnd - 0.000001 {
+                        trackLastEnvelope[clip.track] = envelopes.count
+                    }
+                } else {
+                    trackLastEnvelope[clip.track] = envelopes.count
+                }
+            }
             envelopes.append((clip, actualDuration, lanes[index].compositionTrack))
             lanes[index].end = clip.start + actualDuration
         }
@@ -489,11 +505,19 @@ final class AudioEngine {
         try mixStarting(at: position, envelopes: rendered.envelopes, trackVolumes: rendered.trackVolumes)
     }
 
+    private struct LaneEnvelopeState {
+        var volume: Float
+        /// Start time of an open bare `setVolume(_:at:)` point hold (no trailing ramp).
+        /// `AVAssetReaderAudioMixOutput` linearly interpolates out of a bare `setVolume`
+        /// point toward any later different volume unless closed by a constant ramp.
+        var flatStart: CMTime?
+    }
+
     private static func mixStarting(at position: Double, envelopes: [StudioRender.Envelope], trackVolumes: [Int: StudioTrackVolume]) throws -> AVMutableAudioMix {
         var parameters = [CMPersistentTrackID: AVMutableAudioMixInputParameters]()
         var laneLogicalTrack = [CMPersistentTrackID: Int]()
         var laneBoosts = [CMPersistentTrackID: [TrackVolumeTapContext.ClipBoost]]()
-        var laneLastVolume = [CMPersistentTrackID: Float]()
+        var laneState = [CMPersistentTrackID: LaneEnvelopeState]()
         for envelope in envelopes where envelope.clip.start + envelope.duration > position {
             let id = envelope.track.trackID
             let initialize = parameters[id] == nil
@@ -508,13 +532,13 @@ final class AudioEngine {
                     boost: envelope.clip.gain
                 ))
             }
-            laneLastVolume[id] = applyEnvelope(
+            laneState[id] = applyEnvelope(
                 clip: envelope.clip,
                 duration: envelope.duration,
                 parameters: parameters[id]!,
                 startingAt: position,
                 initialize: initialize,
-                previousVolume: laneLastVolume[id]
+                previousState: laneState[id]
             )
         }
         for (compTrackID, params) in parameters {
@@ -538,8 +562,8 @@ final class AudioEngine {
         parameters: AVMutableAudioMixInputParameters,
         startingAt position: Double = 0,
         initialize: Bool = false,
-        previousVolume: Float? = nil
-    ) -> Float {
+        previousState: LaneEnvelopeState? = nil
+    ) -> LaneEnvelopeState {
         let scale = min(1, duration / max(duration, clip.fadeIn + clip.fadeOut))
         let fadeIn = clip.fadeIn * scale, fadeOut = clip.fadeOut * scale
         func time(_ offset: Double) -> CMTime { CMTime(seconds: clip.start + offset, preferredTimescale: 48_000) }
@@ -553,24 +577,44 @@ final class AudioEngine {
             return gain * Float(min(incoming, outgoing))
         }
         let startVol = volume(offset)
+        let startTime = time(offset)
         // Skip redundant flat-volume keyframes on fragmented timelines: AVFoundation's
         // sorted volume ramp array scales superlinearly with thousands of no-op points.
-        if !initialize && !hasFadeIn && !hasFadeOut, let prev = previousVolume, abs(startVol - prev) < 1e-6 {
+        if !initialize && !hasFadeIn && !hasFadeOut, let prev = previousState, abs(startVol - prev.volume) < 1e-6 {
             return prev
+        }
+        // Close any open point-setVolume span with a flat ramp before changing level so
+        // AVAssetReaderAudioMixOutput does not linearly attenuate preceding clips.
+        if let prev = previousState, let flatStart = prev.flatStart,
+           abs(startVol - prev.volume) >= 1e-6,
+           CMTimeCompare(startTime, flatStart) > 0 {
+            parameters.setVolumeRamp(
+                fromStartVolume: prev.volume,
+                toEndVolume: prev.volume,
+                timeRange: CMTimeRange(start: flatStart, end: startTime)
+            )
         }
         // AVFoundation can restart a ramp when its playback/read range begins
         // inside it. Anchor its interpolated level explicitly at each seek.
+        var flatStart: CMTime? = nil
         if initialize {
             parameters.setVolume(startVol, at: .zero)
             if hasFadeIn || hasFadeOut {
-                parameters.setVolume(startVol, at: time(offset))
+                parameters.setVolume(startVol, at: startTime)
+            } else {
+                flatStart = .zero
             }
-        } else if previousVolume == nil || abs(startVol - previousVolume!) >= 1e-6 {
-            parameters.setVolume(startVol, at: time(offset))
+        } else if previousState == nil || abs(startVol - previousState!.volume) >= 1e-6 {
+            parameters.setVolume(startVol, at: startTime)
+            if !hasFadeIn && !hasFadeOut {
+                flatStart = startTime
+            }
+        } else if !hasFadeIn && !hasFadeOut {
+            flatStart = previousState?.flatStart
         }
         var endVol = startVol
         if hasFadeIn {
-            parameters.setVolumeRamp(fromStartVolume: startVol, toEndVolume: gain, timeRange: CMTimeRange(start: time(offset), end: time(fadeIn)))
+            parameters.setVolumeRamp(fromStartVolume: startVol, toEndVolume: gain, timeRange: CMTimeRange(start: startTime, end: time(fadeIn)))
             endVol = gain
         }
         if hasFadeOut {
@@ -578,7 +622,7 @@ final class AudioEngine {
             parameters.setVolumeRamp(fromStartVolume: volume(beginning), toEndVolume: 0, timeRange: CMTimeRange(start: time(beginning), end: time(duration)))
             endVol = 0
         }
-        return endVol
+        return LaneEnvelopeState(volume: endVol, flatStart: flatStart)
     }
 
     private func startPlaybackTimer(for player: AVPlayer, generation: UUID, playbackID: String) {
@@ -1180,6 +1224,78 @@ final class AudioEngine {
         let clipBoostRatio = rms(0.1, 0.4, in: clipBoostBytes) / fullVolume
         guard abs(clipBoostRatio - 2.0) < 0.08 else {
             throw StudioError.message("Self-test: segment gain 200% did not boost clip level (\(clipBoostRatio)).")
+        }
+        print("Testing unfaded clips before/between faded clips on the same lane (WAV + M4A)…")
+        let multiFadePayload: [String: Any] = [
+            "sources": [source],
+            "clips": [
+                ["id": "mf1", "sourceId": id, "sourceStart": 0.0, "duration": 0.6, "start": 0.5, "track": 1, "gain": 1.0],
+                ["id": "mf2", "sourceId": id, "sourceStart": 0.0, "duration": 0.6, "start": 2.0, "track": 1, "gain": 1.0],
+                ["id": "mf3", "sourceId": id, "sourceStart": 0.0, "duration": 0.8, "start": 3.0, "track": 1, "fadeIn": 0.2, "fadeOut": 0.2, "gain": 1.0],
+                ["id": "mf4", "sourceId": id, "sourceStart": 0.0, "duration": 0.6, "start": 4.2, "track": 1, "gain": 0.5],
+                ["id": "mf5", "sourceId": id, "sourceStart": 0.0, "duration": 0.8, "start": 5.2, "track": 1, "fadeIn": 0.2, "fadeOut": 0.2, "gain": 1.0]
+            ]
+        ]
+        let mfRendered = try render(payload: multiFadePayload)
+        let mfWav = directory.appendingPathComponent("multi-fade.wav")
+        try exportWAV(composition: mfRendered.composition, audioMix: mfRendered.audioMix, to: mfWav, progress: { _ in })
+        let mfBytes = try Data(contentsOf: mfWav)
+        guard abs(rms(0.6, 1.0, in: mfBytes) / fullVolume - 1.0) < 0.03,
+              abs(rms(2.1, 2.5, in: mfBytes) / fullVolume - 1.0) < 0.03,
+              abs(rms(3.3, 3.5, in: mfBytes) / fullVolume - 1.0) < 0.03,
+              abs(rms(4.3, 4.7, in: mfBytes) / fullVolume - 0.5) < 0.03,
+              abs(rms(5.5, 5.7, in: mfBytes) / fullVolume - 1.0) < 0.03 else {
+            throw StudioError.message("Self-test: unfaded clips preceding faded clips were attenuated during WAV export.")
+        }
+        let mfM4a = directory.appendingPathComponent("multi-fade.m4a")
+        let mfSem = DispatchSemaphore(value: 0)
+        var mfErr: Error?
+        export(payload: multiFadePayload, to: mfM4a, format: "m4a", progress: { _ in }) { error in mfErr = error; mfSem.signal() }
+        guard mfSem.wait(timeout: .now() + 60) == .success else { throw StudioError.message("Self-test: multi-fade M4A timed out.") }
+        if let mfErr { throw mfErr }
+        let mfM4aSource = try inspect(url: mfM4a)
+        let mfM4aDecoded = try Self.composition(payload: ["sources": [mfM4aSource], "clips": [["sourceId": mfM4aSource["id"]!, "start": 0, "duration": 6.0, "sourceStart": 0, "track": 0]]])
+        let mfM4aWav = directory.appendingPathComponent("multi-fade-m4a.wav")
+        try exportWAV(composition: mfM4aDecoded, to: mfM4aWav, progress: { _ in })
+        let mfM4aBytes = try Data(contentsOf: mfM4aWav)
+        guard abs(rms(0.6, 1.0, in: mfM4aBytes) / fullVolume - 1.0) < 0.06,
+              abs(rms(2.1, 2.5, in: mfM4aBytes) / fullVolume - 1.0) < 0.06,
+              abs(rms(4.3, 4.7, in: mfM4aBytes) / fullVolume - 0.5) < 0.06,
+              abs(rms(5.5, 5.7, in: mfM4aBytes) / fullVolume - 1.0) < 0.06 else {
+            throw StudioError.message("Self-test: unfaded clips preceding faded clips were attenuated during M4A export.")
+        }
+        print("Testing mixed-format/sample-rate clips on one track with volume tap + fades…")
+        let rate44 = 44_100
+        let stereo44URL = directory.appendingPathComponent("tone-44k-stereo.wav")
+        var stereo44Data = wavHeader(dataSize: UInt32(rate44 * 2 * 2), sampleRate: UInt32(rate44), channels: 2)
+        for frame in 0..<rate44 {
+            var value = Int16(sin(Double(frame) / Double(rate44) * 330.0 * 2 * .pi) * 8_000).littleEndian
+            withUnsafeBytes(of: &value) { stereo44Data.append(contentsOf: $0); stereo44Data.append(contentsOf: $0) }
+        }
+        try stereo44Data.write(to: stereo44URL)
+        let stereo44Source = try inspect(url: stereo44URL)
+        let aacSourceURL = directory.appendingPathComponent("tone-aac.m4a")
+        let aacComp = try Self.composition(payload: ["sources": [source], "clips": [["sourceId": id, "start": 0, "duration": 1.0, "sourceStart": 0, "track": 0]]])
+        try exportM4A(composition: aacComp, to: aacSourceURL, progress: { _ in })
+        let aacSource = try inspect(url: aacSourceURL)
+        let mixedTapPayload: [String: Any] = [
+            "sources": [aacSource, source, stereo44Source],
+            "clips": [
+                ["id": "mix1", "sourceId": aacSource["id"]!, "sourceStart": 0.0, "duration": 0.8, "start": 0.2, "track": 1, "gain": 2.0],
+                ["id": "mix2", "sourceId": id, "sourceStart": 0.0, "duration": 0.8, "start": 1.4, "track": 1, "fadeIn": 0.15, "fadeOut": 0.15, "gain": 1.0],
+                ["id": "mix3", "sourceId": stereo44Source["id"]!, "sourceStart": 0.0, "duration": 0.8, "start": 2.6, "track": 1, "fadeIn": 0.15, "fadeOut": 0.15, "gain": 1.0]
+            ],
+            "tracks": [["id": 1, "gain": 1.25]]
+        ]
+        let mixedRendered = try render(payload: mixedTapPayload)
+        let mixedWav = directory.appendingPathComponent("mixed-tap.wav")
+        try exportWAV(composition: mixedRendered.composition, audioMix: mixedRendered.audioMix, to: mixedWav, progress: { _ in })
+        let mixedBytes = try Data(contentsOf: mixedWav)
+        let mix1Ratio = rms(0.35, 0.85, in: mixedBytes) / fullVolume
+        let mix2Ratio = rms(1.65, 1.95, in: mixedBytes) / fullVolume
+        let mix3Ratio = rms(2.85, 3.15, in: mixedBytes) / fullVolume
+        guard mix1Ratio > 1.8, abs(mix2Ratio - 1.25) < 0.08, abs(mix3Ratio - 1.25) < 0.08 else {
+            throw StudioError.message("Self-test: mixed-format track with volume tap dropped or distorted clips (mix1=\(mix1Ratio), mix2=\(mix2Ratio), mix3=\(mix3Ratio)).")
         }
         print("Testing playback speed clock sync (0.5x, 1.2x, 2.0x) and live setRate…")
         let speedEngine = AudioEngine()
