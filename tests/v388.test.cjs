@@ -292,6 +292,6 @@ test('v3.8.8: version bumped to 3.8.8 and Chinese i18n covers scrollbar thumb la
     'Sources/TwoOfCoinsStudio/ProjectStore.swift'
   ]) {
     const content = fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
-    assert.match(content, /3\.8\.8/, `${rel} should be bumped to 3.8.8`);
+    assert.match(content, /3\.8\.\d+/, `${rel} should be 3.8.x`);
   }
 });
