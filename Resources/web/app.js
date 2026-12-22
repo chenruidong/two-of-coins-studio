@@ -3101,8 +3101,17 @@ $('recentProjectsList').onclick=async e=>{
   const btn=e.target.closest('[data-recent-path]');if(!btn||busy)return;
   try{stop();const r=await native('openProjectAtPath',{path:btn.dataset.recentPath});if(r)loadProject(r);}catch(e){fail(e);}
 };
+let hideExportAckPrompt=false;
+let pendingExportPayload=null;
+async function runExportAudio(payload){
+  stop();work('Exporting your episode');
+  try{const r=await native('exportAudio',payload);if(r?.path)toast('Export complete: '+r.path);}
+  catch(e){fail(e);}finally{finished();}
+}
 function openExportDialog(){if(!busy&&project.clips.length){renderControls();$('exportDialog').showModal();}}
-$('exportCancel').onclick=()=>$('exportDialog').close();$('exportConfirm').onclick=async()=>{if(project.review?.cuts.some(c=>c.status==='pending')){toast('Approve or restore pending cuts before exporting.');return;}const exportClips=C.renderableClips(project,{forExport:true});if(!exportClips.length){toast('No unmuted tracks are selected for export.');return;}$('exportDialog').close();stop();work('Exporting your episode');try{const r=await native('exportAudio',{sources:sourcePayloads(),clips:exportClips,tracks:C.renderableTracks(project,{forExport:true}),format:document.querySelector('[name="format"]:checked').value,name:project.name});if(r?.path)toast('Export complete: '+r.path);}catch(e){fail(e);}finally{finished();}};
+$('exportCancel').onclick=()=>$('exportDialog').close();$('exportConfirm').onclick=async()=>{if(project.review?.cuts.some(c=>c.status==='pending')){toast('Approve or restore pending cuts before exporting.');return;}const exportClips=C.renderableClips(project,{forExport:true});if(!exportClips.length){toast('No unmuted tracks are selected for export.');return;}const payload={sources:sourcePayloads(),clips:exportClips,tracks:C.renderableTracks(project,{forExport:true}),format:document.querySelector('[name="format"]:checked').value,name:project.name};$('exportDialog').close();if(!hideExportAckPrompt&&$('exportAckDialog')){pendingExportPayload=payload;if($('exportAckDontShow'))$('exportAckDontShow').checked=false;$('exportAckDialog').showModal();return;}await runExportAudio(payload);};
+if($('exportAckDialog')){$('exportAckDialog').addEventListener?.('cancel',e=>e.preventDefault());$('exportAckDialog').oncancel=e=>{e?.preventDefault?.();return false;};}
+if($('exportAckConfirm'))$('exportAckConfirm').onclick=async()=>{const dontShow=Boolean($('exportAckDontShow')?.checked);if(dontShow){hideExportAckPrompt=true;if(isNative){try{await native('setExportAckHidden',{hidden:true});}catch(_){}}}const payload=pendingExportPayload;pendingExportPayload=null;$('exportAckDialog').close();if(payload)await runExportAudio(payload);};
 $('exportSubtitles').onclick=async()=>{
   if(busy||!words.length)return;
   if(project.review?.cuts.some(c=>c.status==='pending')){toast('Approve or restore pending cuts before exporting.');return;}
@@ -5055,4 +5064,4 @@ async function toggleLanguage(){
  try{const next=displayLanguage==='zh'?'en':'zh';if(isNative)await native('setLanguage',{language:next});applyLanguage(next);}
  catch(e){fail(e);}finally{languageChanging=false;}
 }
-if(isNative)native('appInfo').then(info=>applyLanguage(info.language||'en',true)).catch(()=>applyLanguage('en',true));else applyLanguage('en',true);
+if(isNative)native('appInfo').then(info=>{if(info&&typeof info.hideExportAckPrompt==='boolean')hideExportAckPrompt=info.hideExportAckPrompt;applyLanguage(info.language||'en',true);}).catch(()=>applyLanguage('en',true));else applyLanguage('en',true);

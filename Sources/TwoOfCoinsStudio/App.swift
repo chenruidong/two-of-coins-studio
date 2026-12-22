@@ -58,6 +58,7 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private let saveQueue = DispatchQueue(label: "com.twoofcoins.studio.save", qos: .utility)
     private var saveGeneration: UInt64 = 0
     private var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.8.9" }
+    private static let hideExportAckDefaultsKey = "studio.hideExportAckPrompt"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
@@ -200,9 +201,20 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     @objc private func about() {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        paragraph.lineSpacing = 3
+        let credits = NSAttributedString(
+            string: StudioLanguage.text("Ruidong Chen\nTwo of Coins Podcast"),
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 12),
+                .foregroundColor: NSColor.secondaryLabelColor,
+                .paragraphStyle: paragraph
+            ]
+        )
         NSApp.orderFrontStandardAboutPanel(options: [
             .applicationName: StudioLanguage.appName, .applicationVersion: appVersion,
-            .credits: NSAttributedString(string: StudioLanguage.text("A focused podcast editor with local bilingual transcription.\nAudio stays on your Mac."))
+            .credits: credits, NSApplication.AboutPanelOptionKey(rawValue: "Copyright"): ""
         ])
     }
     @objc private func newCommand() { emit("command", ["command": "new"]) }
@@ -323,7 +335,18 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 window.isDocumentEdited = dirty
                 if let title = payload["title"] as? String { documentTitle = title; window.title = "\(title) — \(StudioLanguage.appName)" }
                 resolve(id: id, result: [:])
-            case "appInfo": resolve(id: id, result: ["name": StudioLanguage.appName, "version": appVersion, "platform": "macOS", "language": StudioLanguage.current])
+            case "appInfo":
+                resolve(id: id, result: [
+                    "name": StudioLanguage.appName,
+                    "version": appVersion,
+                    "platform": "macOS",
+                    "language": StudioLanguage.current,
+                    "hideExportAckPrompt": UserDefaults.standard.bool(forKey: Self.hideExportAckDefaultsKey)
+                ])
+            case "setExportAckHidden":
+                let hidden = payload["hidden"] as? Bool ?? false
+                UserDefaults.standard.set(hidden, forKey: Self.hideExportAckDefaultsKey)
+                resolve(id: id, result: ["hidden": hidden])
             case "setLanguage":
                 guard let language = payload["language"] as? String else { throw StudioError.message("Unsupported interface language.") }
                 try StudioLanguage.set(language)
