@@ -103,9 +103,9 @@ function createExportAckEditor(options = {}) {
 }
 
 test('About panel credits and copyright suppression match requested English and Chinese copy', () => {
-  const enCredits = 'Made with ❤️ by Ruidong Chen\nfor Two of Coins Podcast';
+  const enCredits = 'Ruidong Chen\nTwo of Coins Podcast';
   const zhCredits = '作者：陈睿东 (Mon1st)\n两块钱播客';
-  assert.ok(appSwift.includes('Made with ❤️ by Ruidong Chen\\nfor Two of Coins Podcast'));
+  assert.ok(appSwift.includes('Ruidong Chen\\nTwo of Coins Podcast'));
   assert.ok(appSwift.includes('AboutPanelOptionKey(rawValue: "Copyright"): ""'));
   assert.equal(appSwift.includes('A focused podcast editor with local bilingual transcription'), false);
   assert.equal(zhJson[enCredits], zhCredits);
@@ -118,18 +118,18 @@ test('Export acknowledgement dialog markup has exact copy, single button, option
   const dialogHtml = match[0];
   const buttons = [...dialogHtml.matchAll(/<button\b/g)];
   assert.equal(buttons.length, 1, 'exportAckDialog must have only one button');
-  assert.match(dialogHtml, /Before you export/);
-  assert.match(dialogHtml, /Please acknowledge Two of Coins Podcast for developing this app in your podcast!/);
+  assert.match(dialogHtml, /Message from the developer/);
+  assert.match(dialogHtml, /Please acknowledge Two of Coins Podcast for developing this app!/);
   assert.match(dialogHtml, /id="exportAckDontShow" type="checkbox"/);
   assert.match(dialogHtml, /Do not show this again/);
-  assert.match(dialogHtml, /id="exportAckConfirm"[^>]*>.*I will acknowledge!/);
+  assert.match(dialogHtml, /id="exportAckConfirm"[^>]*>.*Okay!/);
   assert.match(dialogHtml, /src="app-icon\.jpg"/);
   assert.ok(fs.existsSync(path.join(web, 'app-icon.jpg')), 'Bundled app-icon.jpg should exist');
 
-  assert.equal(zhJson['Before you export'], '开发者的愿望');
-  assert.equal(zhJson['Please acknowledge Two of Coins Podcast for developing this app in your podcast!'], '请在您的播客中致谢两块钱播客开发了本应用！');
-  assert.equal(zhJson['Do not show this again'], '不再显示此提示');
-  assert.equal(zhJson['I will acknowledge!'], '我会致谢！');
+  assert.equal(zhJson['Message from the developer'], '开发者的愿望');
+  assert.equal(zhJson['Please acknowledge Two of Coins Podcast for developing this app!'], '请致谢两块钱播客开发了本应用！');
+  assert.equal(zhJson['Do not show this again'], '不再显示');
+  assert.equal(zhJson['Okay!'], '好的！');
 
   assert.ok(appSwift.includes('hideExportAckPrompt'));
   assert.ok(appSwift.includes('case "setExportAckHidden":'));
@@ -148,13 +148,13 @@ test('Export prompt blocks Escape, repeats when checkbox unchecked, and persists
   assert.equal(ui.element('exportAckDontShow').checked, false);
   assert.equal(ui.nativeCalls.some(c => c.action === 'exportAudio'), false);
 
-  // 2. Escape / cancel event is prevented so only clicking "I will acknowledge!" dismisses it
+  // 2. Escape / cancel event is prevented so only clicking "Okay!" dismisses it
   let prevented = false;
   ui.element('exportAckDialog').dispatchEvent({type: 'cancel', preventDefault() {prevented = true;}});
   assert.equal(prevented, true);
   assert.equal(ui.element('exportAckDialog').open, true);
 
-  // 3. Clicking "I will acknowledge!" without checkbox proceeds to export without saving suppression
+  // 3. Clicking "Okay!" without checkbox proceeds to export without saving suppression
   await ui.click('exportAckConfirm');
   await new Promise(r => setImmediate(r));
   assert.equal(ui.element('exportAckDialog').open, false);

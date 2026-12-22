@@ -205,7 +205,7 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         paragraph.alignment = .center
         paragraph.lineSpacing = 3
         let credits = NSAttributedString(
-            string: StudioLanguage.text("Made with ❤️ by Ruidong Chen\nfor Two of Coins Podcast"),
+            string: StudioLanguage.text("Ruidong Chen\nTwo of Coins Podcast"),
             attributes: [
                 .font: NSFont.systemFont(ofSize: 12),
                 .foregroundColor: NSColor.secondaryLabelColor,
