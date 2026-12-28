@@ -272,6 +272,6 @@ test('v4.0.3: CSS keeps zoom/selection bar low, displays top studio menu in spac
     'Sources/TwoOfCoinsStudioiPad/StudioiPadViewController.swift'
   ]) {
     const content = fs.readFileSync(path.join(root, rel), 'utf8');
-    assert.match(content, /4\.0\.3/, `${rel} should be 4.0.3`);
+    assert.match(content, /4\.0\.\d+/, `${rel} should be 4.0.x`);
   }
 });

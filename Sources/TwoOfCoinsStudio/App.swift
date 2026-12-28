@@ -59,7 +59,7 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var documentTitle: String?
     private let saveQueue = DispatchQueue(label: "com.twoofcoins.studio.save", qos: .utility)
     private var saveGeneration: UInt64 = 0
-    private var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.0.3" }
+    private var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.0.4" }
     private static let hideExportAckDefaultsKey = "studio.hideExportAckPrompt"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
