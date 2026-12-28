@@ -4,7 +4,7 @@ import Foundation
 /// ~/two-of-coins-studio/projects/<project_slug>/ without copying raw audio files.
 enum ProjectStore {
     static let schemaVersion = "3.1.0"
-    static let studioVersion = "3.9.0"
+    static let studioVersion = "4.0.0"
 
     static var baseDirectory: URL {
         if let override = ProcessInfo.processInfo.environment["TWOOFCOINS_PROJECTS_DIR"], !override.isEmpty {
@@ -759,6 +759,7 @@ enum ProjectStore {
             "clips": project["clips"] ?? []
         ]
         if let tracks = project["tracks"] { manifest["tracks"] = tracks }
+        if let collapsedGroups = project["collapsedTrackGroups"] { manifest["collapsedTrackGroups"] = collapsedGroups }
         if let sync = project["sync"] { manifest["sync"] = sync }
         if let review = project["review"] { manifest["review"] = review }
         if let ui = uiState ?? (project["uiState"] as? [String: Any]) { manifest["uiState"] = ui }
@@ -787,7 +788,8 @@ enum ProjectStore {
             let clipsArray = (manifest["clips"] as? [Any]) ?? []
             let milestoneActions: Set<String> = [
                 "import", "magic_edit", "sync", "remove_silence", "remove_silence_in_place",
-                "suppress_mic_bleed", "collapse_dead_air", "delete_source", "preprocess", "review", "split_open_gap"
+                "suppress_mic_bleed", "collapse_dead_air", "delete_source", "preprocess", "review", "split_open_gap",
+                "collapse_tracks", "expand_tracks"
             ]
             let includeFullState = clipsArray.count <= 500 || historyCount == 1 || (historyCount % 50 == 0) || milestoneActions.contains(action)
 
@@ -804,6 +806,7 @@ enum ProjectStore {
                     "clips": clipsArray
                 ]
                 if let tracks = manifest["tracks"] { compactState["tracks"] = tracks }
+                if let collapsedGroups = manifest["collapsedTrackGroups"] { compactState["collapsedTrackGroups"] = collapsedGroups }
                 if let sync = manifest["sync"] { compactState["sync"] = sync }
                 if let review = manifest["review"] { compactState["review"] = review }
                 if let ap = manifest["audioProcessing"] { compactState["audioProcessing"] = ap }

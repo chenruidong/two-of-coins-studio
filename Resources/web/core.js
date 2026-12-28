@@ -148,12 +148,39 @@
       { id: 1, name: 'Music', role: 'music', color: '#9b98bc', muted: false, solo: false, gain: 1, includeInExport: true }
     ];
   }
+  function projectCollapsedGroups(p) {
+    return Array.isArray(p?.collapsedTrackGroups) ? p.collapsedTrackGroups : [];
+  }
+  function collapsedGroupById(p, groupId) {
+    if (typeof groupId !== 'string' || !groupId) return null;
+    return projectCollapsedGroups(p).find(g => g.id === groupId) || null;
+  }
+  function collapsedGroupOfTrack(p, trackId) {
+    if (!Number.isInteger(trackId)) return null;
+    for (const g of projectCollapsedGroups(p)) {
+      if (Array.isArray(g.trackIds) && g.trackIds.includes(trackId)) return g;
+    }
+    return null;
+  }
+  function collapsedGroupGainAt(group, time) {
+    return trackGainAt(group, time);
+  }
   // Helpers that mutate a working arrangement own its objects, but share
   // the immutable recordings, waveform data and transcript word arrays.
   function copyArrangement(project) {
     const next = {...project, sources:project.sources.slice(), clips:project.clips.map(c=>({...c}))};
-    if (project.tracks) next.tracks = project.tracks.map(t=>({...t}));
+    if (project.tracks) next.tracks = project.tracks.map(t=>({
+      ...t,
+      ...(Array.isArray(t.volumeRegions) ? { volumeRegions: t.volumeRegions.map(r => ({ ...r })) } : {})
+    }));
     if (project.sync) next.sync = {...project.sync};
+    if (Array.isArray(project.collapsedTrackGroups)) {
+      next.collapsedTrackGroups = project.collapsedTrackGroups.map(g => ({
+        ...g,
+        trackIds: Array.isArray(g.trackIds) ? g.trackIds.slice() : [],
+        ...(Array.isArray(g.volumeRegions) ? { volumeRegions: g.volumeRegions.map(r => ({ ...r })) } : {})
+      }));
+    }
     return next;
   }
   function ensureProjectTracks(project) {
@@ -308,6 +335,58 @@
     }
     return clips;
   }
+  function mergeVolumeRegionsMultiplicative(existing, incoming) {
+    const a = Array.isArray(existing) ? existing.map(r => ({ ...r })) : [];
+    const b = Array.isArray(incoming) ? incoming.map(r => ({ ...r })) : [];
+    if (!b.length) return a;
+    if (!a.length) return b.map(r => ({ ...r, id: uid() }));
+    const pts = [];
+    for (const r of [...a, ...b]) {
+      if (Number.isFinite(r.start) && Number.isFinite(r.end) && r.end > r.start + EPS) {
+        pts.push(r.start, r.end);
+      }
+    }
+    pts.sort((x, y) => x - y);
+    const uniq = [];
+    for (const t of pts) if (!uniq.length || t - uniq[uniq.length - 1] > EPS) uniq.push(t);
+    const out = [];
+    for (let i = 0; i + 1 < uniq.length; i++) {
+      const s = uniq[i], e = uniq[i + 1];
+      if (e - s < 0.01) continue;
+      const mid = (s + e) / 2;
+      const hitA = a.find(r => r.start <= mid && r.end >= mid);
+      const hitB = b.find(r => r.start <= mid && r.end >= mid);
+      if (!hitA && !hitB) continue;
+      const gain = Math.min(4, Math.max(0, (hitA ? hitA.gain : 1) * (hitB ? hitB.gain : 1)));
+      const ramp = Math.min(
+        hitA && Number.isFinite(hitA.ramp) ? hitA.ramp : DEFAULT_VOLUME_RAMP,
+        hitB && Number.isFinite(hitB.ramp) ? hitB.ramp : DEFAULT_VOLUME_RAMP
+      );
+      out.push({ id: uid(), start: s, end: e, gain, ramp: Math.max(0.005, Math.min(1, ramp)) });
+    }
+    return out;
+  }
+  function bakeGroupEffectsOntoTracks(tracks, group, targetTrackIds = null) {
+    const ids = new Set(targetTrackIds || group.trackIds || []);
+    const gGain = Number.isFinite(group.gain) ? group.gain : 1;
+    const hasGain = Math.abs(gGain - 1) > EPS;
+    const hasRegions = Array.isArray(group.volumeRegions) && group.volumeRegions.length > 0;
+    const isMuted = Boolean(group.muted);
+    if (!hasGain && !hasRegions && !isMuted) return tracks;
+    return tracks.map(t => {
+      if (!ids.has(t.id)) return t;
+      const updated = { ...t };
+      if (hasGain) {
+        const base = Number.isFinite(updated.gain) ? updated.gain : 1;
+        updated.gain = Math.min(4, Math.max(0, base * gGain));
+      }
+      if (isMuted) updated.muted = true;
+      if (hasRegions) {
+        updated.volumeRegions = mergeVolumeRegionsMultiplicative(updated.volumeRegions, group.volumeRegions);
+      }
+      return updated;
+    });
+  }
   function deleteTrack(project, trackId) {
     if (project?.review) throw Error('Finish review before deleting a track.');
     const next = ensureProjectTracks(project);
@@ -315,13 +394,603 @@
     if (idx < 0) throw Error('Track not found.');
     next.tracks.splice(idx, 1);
     next.clips = pruneSingletonGroups(next.clips.filter(c => c.track !== trackId));
+    if (Array.isArray(next.collapsedTrackGroups) && next.collapsedTrackGroups.length) {
+      const keptGroups = [];
+      for (const g of next.collapsedTrackGroups) {
+        if (!g.trackIds.includes(trackId)) {
+          keptGroups.push(g);
+          continue;
+        }
+        const rem = g.trackIds.filter(id => id !== trackId);
+        if (rem.length >= 2) {
+          const names = rem.map(id => next.tracks.find(t => t.id === id)?.name).filter(Boolean);
+          keptGroups.push({
+            ...g,
+            trackIds: rem,
+            name: names.length ? names.join(' + ') : g.name
+          });
+        } else if (rem.length === 1) {
+          next.tracks = bakeGroupEffectsOntoTracks(next.tracks, g, rem);
+        }
+      }
+      if (keptGroups.length) next.collapsedTrackGroups = keptGroups;
+      else delete next.collapsedTrackGroups;
+    }
     if (!next.tracks.length) {
       delete next.tracks;
       delete next.sync;
+      delete next.collapsedTrackGroups;
       next.mode = 'single';
       next.clips = [];
     }
     return validate(next);
+  }
+  function collapseTrackGroup(project, rawTrackOrGroupIds, { name = '' } = {}) {
+    if (project?.review) throw Error('Finish review before collapsing tracks.');
+    const next = ensureProjectTracks(project);
+    const tracksById = new Map(next.tracks.map(t => [t.id, t]));
+    const existingGroups = projectCollapsedGroups(next);
+    const groupById = new Map(existingGroups.map(g => [g.id, g]));
+    const expandedSet = new Set();
+    const absorbedGroupIds = new Set();
+    for (const item of rawTrackOrGroupIds || []) {
+      if (typeof item === 'string') {
+        const gid = item.startsWith('group:') ? item.slice(6) : item;
+        const grp = groupById.get(gid);
+        if (grp) {
+          absorbedGroupIds.add(grp.id);
+          for (const tid of grp.trackIds) expandedSet.add(tid);
+          continue;
+        }
+        const parsed = Number(item);
+        if (Number.isInteger(parsed) && tracksById.has(parsed)) expandedSet.add(parsed);
+      } else if (Number.isInteger(item) && tracksById.has(item)) {
+        expandedSet.add(item);
+      }
+    }
+    // Absorb any existing group that shares any track with the selection so groups remain flat and disjoint.
+    for (const grp of existingGroups) {
+      if (grp.trackIds.some(tid => expandedSet.has(tid))) {
+        absorbedGroupIds.add(grp.id);
+        for (const tid of grp.trackIds) expandedSet.add(tid);
+      }
+    }
+    const memberTracks = next.tracks.filter(t => expandedSet.has(t.id) && t.role !== 'reference');
+    if (memberTracks.length < 2) {
+      throw Error('Select at least two tracks to collapse.');
+    }
+    for (const grp of existingGroups) {
+      if (absorbedGroupIds.has(grp.id)) {
+        next.tracks = bakeGroupEffectsOntoTracks(next.tracks, grp);
+      }
+    }
+    const memberIds = memberTracks.map(t => t.id);
+    const trimmedName = String(name || '').trim();
+    const group = {
+      id: 'cg-' + uid(),
+      name: trimmedName || memberTracks.map(t => t.name).join(' + '),
+      trackIds: memberIds,
+      color: memberTracks[0].color || DEFAULT_COLORS[0],
+      muted: false,
+      gain: 1
+    };
+    const remainingGroups = existingGroups.filter(g => !absorbedGroupIds.has(g.id));
+    remainingGroups.push(group);
+    const orderMap = new Map(next.tracks.map((t, i) => [t.id, i]));
+    remainingGroups.sort((a, b) => (orderMap.get(a.trackIds[0]) ?? 0) - (orderMap.get(b.trackIds[0]) ?? 0));
+    next.collapsedTrackGroups = remainingGroups;
+    return { project: validate(next), groupId: group.id, group };
+  }
+  function expandTrackGroup(project, groupId) {
+    if (project?.review) throw Error('Finish review before expanding a collapsed track.');
+    const next = ensureProjectTracks(project);
+    const existingGroups = projectCollapsedGroups(next);
+    const target = existingGroups.find(g => g.id === groupId);
+    if (!target) throw Error('Collapsed track not found.');
+    next.tracks = bakeGroupEffectsOntoTracks(next.tracks, target);
+    const remaining = existingGroups.filter(g => g.id !== groupId);
+    if (remaining.length) next.collapsedTrackGroups = remaining;
+    else delete next.collapsedTrackGroups;
+    return { project: validate(next), trackIds: target.trackIds.slice() };
+  }
+  function setCollapsedGroupMuted(project, groupId, muted) {
+    if (project?.review) throw Error('Finish review to edit segments.');
+    const next = copyArrangement(project);
+    const group = (next.collapsedTrackGroups || []).find(g => g.id === groupId);
+    if (!group) throw Error('Collapsed track not found.');
+    group.muted = Boolean(muted);
+    return validate(next);
+  }
+  function setCollapsedGroupGain(project, groupId, gain) {
+    if (!Number.isFinite(gain) || gain < 0 || gain > 4) throw Error('Track volume must be between 0% and 400%.');
+    const next = copyArrangement(project);
+    const group = (next.collapsedTrackGroups || []).find(g => g.id === groupId);
+    if (!group) throw Error('Collapsed track not found.');
+    group.gain = gain;
+    return validate(next);
+  }
+  function upsertCollapsedGroupVolumeRegion(project, groupId, region) {
+    if (!region || !Number.isFinite(region.start) || !Number.isFinite(region.end) || region.start < 0 || region.end <= region.start + 0.01) {
+      throw Error('Local volume window must have a valid start and end.');
+    }
+    if (!Number.isFinite(region.gain) || region.gain < 0 || region.gain > 4) {
+      throw Error('Local volume must be between 0% and 400%.');
+    }
+    const ramp = region.ramp === undefined ? DEFAULT_VOLUME_RAMP : Number(region.ramp);
+    if (!Number.isFinite(ramp) || ramp < 0.005 || ramp > 1.0) {
+      throw Error('Volume edge crossfade must be between 5 ms and 1000 ms.');
+    }
+    const next = copyArrangement(project);
+    const group = (next.collapsedTrackGroups || []).find(g => g.id === groupId);
+    if (!group) throw Error('Collapsed track not found.');
+    const id = typeof region.id === 'string' && region.id ? region.id : uid();
+    const existing = Array.isArray(group.volumeRegions) ? group.volumeRegions : [];
+    const kept = [];
+    for (const r of existing) {
+      if (r.id === id) continue;
+      if (r.end <= region.start + EPS || r.start >= region.end - EPS) {
+        kept.push({ ...r });
+      } else {
+        if (r.start < region.start - 0.01) kept.push({ ...r, end: region.start });
+        if (r.end > region.end + 0.01) kept.push({ ...r, id: r.start < region.start - 0.01 ? uid() : r.id, start: region.end });
+      }
+    }
+    kept.push({ id, start: region.start, end: region.end, gain: region.gain, ramp });
+    kept.sort((a, b) => a.start - b.start);
+    group.volumeRegions = kept;
+    return validate(next);
+  }
+  function removeCollapsedGroupVolumeRegion(project, groupId, regionId) {
+    const next = copyArrangement(project);
+    const group = (next.collapsedTrackGroups || []).find(g => g.id === groupId);
+    if (!group) return next;
+    if (Array.isArray(group.volumeRegions)) {
+      group.volumeRegions = group.volumeRegions.filter(r => r.id !== regionId);
+      if (!group.volumeRegions.length) delete group.volumeRegions;
+    }
+    return validate(next);
+  }
+  function collapsedGroupSegments(project, groupId) {
+    const group = collapsedGroupById(project, groupId);
+    if (!group) return [];
+    const memberSet = new Set(group.trackIds);
+    const memberClips = (project?.clips || []).filter(c => memberSet.has(c.track) && c.duration > EPS);
+    if (!memberClips.length) return [];
+    const rawPts = [];
+    for (const c of memberClips) rawPts.push(c.start, c.start + c.duration);
+    rawPts.sort((a, b) => a - b);
+    const pts = [];
+    for (const t of rawPts) if (!pts.length || t - pts[pts.length - 1] > EPS) pts.push(t);
+    const sortedClips = memberClips.slice().sort((a, b) => a.start - b.start);
+    const active = [];
+    let ci = 0;
+    const rawSegs = [];
+    for (let i = 0; i + 1 < pts.length; i++) {
+      const a = pts[i], b = pts[i + 1];
+      if (b - a <= EPS) continue;
+      while (ci < sortedClips.length && sortedClips[ci].start <= a + EPS) {
+        active.push(sortedClips[ci++]);
+      }
+      for (let k = active.length - 1; k >= 0; k--) {
+        if (active[k].start + active[k].duration <= a + EPS) active.splice(k, 1);
+      }
+      if (!active.length) continue;
+      let allMuted = true, anyStarred = false, allSilence = true, anyCrossesA = false;
+      for (let k = 0; k < active.length; k++) {
+        const c = active[k];
+        if (!c.muted) allMuted = false;
+        if (c.starred) anyStarred = true;
+        if (c.kind !== 'silence') allSilence = false;
+        if (c.start < a - EPS && c.start + c.duration > a + EPS) anyCrossesA = true;
+      }
+      const prev = rawSegs.length ? rawSegs[rawSegs.length - 1] : null;
+      if (prev && Math.abs(prev.end - a) <= EPS && prev.muted === allMuted && anyCrossesA) {
+        prev.end = b;
+        prev.duration = b - prev.start;
+        if (anyStarred) prev.starred = true;
+        if (!allSilence) prev.allSilence = false;
+        for (let k = 0; k < active.length; k++) prev._ids.add(active[k].id);
+      } else {
+        const ids = new Set();
+        for (let k = 0; k < active.length; k++) ids.add(active[k].id);
+        rawSegs.push({
+          groupId: group.id,
+          start: a,
+          end: b,
+          duration: b - a,
+          muted: allMuted,
+          starred: anyStarred,
+          allSilence,
+          _ids: ids
+        });
+      }
+    }
+    return rawSegs.map(seg => {
+      const clipIds = [...seg._ids];
+      return {
+        id: `cseg:${group.id}:${Number(seg.start.toFixed(6))}:${Number(seg.end.toFixed(6))}`,
+        groupId: seg.groupId,
+        start: seg.start,
+        end: seg.end,
+        duration: seg.duration,
+        muted: seg.muted,
+        starred: seg.starred,
+        allSilence: seg.allSilence,
+        clipIds
+      };
+    });
+  }
+  function splitCollapsedGroupClipsAt(project, groupId, times) {
+    const group = collapsedGroupById(project, groupId);
+    if (!group) throw Error('Collapsed track not found.');
+    const memberSet = new Set(group.trackIds);
+    const sortedTimes = [...new Set((times || []).filter(Number.isFinite))].sort((a, b) => a - b);
+    if (!sortedTimes.length) return { project, splitCount: 0 };
+    let splitCount = 0;
+    const nextClips = [];
+    for (const c of project.clips || []) {
+      if (!memberSet.has(c.track)) {
+        nextClips.push(c);
+        continue;
+      }
+      let pieces = [c];
+      for (const t of sortedTimes) {
+        const last = pieces[pieces.length - 1];
+        if (t >= last.start + MIN_CLIP_DURATION && t <= last.start + last.duration - MIN_CLIP_DURATION) {
+          pieces.pop();
+          pieces.push(
+            sliceClip(last, last.start, t),
+            sliceClip(last, t, last.start + last.duration, { id: uid() })
+          );
+          splitCount++;
+        }
+      }
+      for (const p of pieces) nextClips.push(p);
+    }
+    if (!splitCount) return { project, splitCount: 0 };
+    return { project: validate({ ...project, clips: nextClips }), splitCount };
+  }
+  function splitCollapsedGroupAt(project, groupId, time, { withinSegment = null } = {}) {
+    if (project?.review) throw Error('Finish review to rearrange clips.');
+    if (!Number.isFinite(time) || time < 0) return { project, splitCount: 0 };
+    if (withinSegment && !(time > withinSegment.start + 0.001 && time < withinSegment.end - 0.001)) {
+      return { project, splitCount: 0 };
+    }
+    return splitCollapsedGroupClipsAt(project, groupId, [time]);
+  }
+  function normalizedGroupSpans(segments) {
+    const raw = (segments || [])
+      .filter(s => s && Number.isFinite(s.start) && Number.isFinite(s.end) && s.end > s.start + EPS)
+      .map(s => ({ start: s.start, end: s.end }))
+      .sort((a, b) => a.start - b.start);
+    return raw;
+  }
+  function setCollapsedGroupSegmentsMuted(project, groupId, segments, muted) {
+    if (project?.review) throw Error('Finish review to edit segments.');
+    const group = collapsedGroupById(project, groupId);
+    if (!group) throw Error('Collapsed track not found.');
+    const spans = normalizedGroupSpans(segments);
+    if (!spans.length) return { project, changed: false };
+    if (muted) {
+      const ranges = [];
+      for (const tid of group.trackIds) {
+        for (const s of spans) ranges.push({ track: tid, start: s.start, end: s.end });
+      }
+      const res = muteProjectRanges(project, ranges);
+      return { project: res.project, changed: res.mutedClipIds.length > 0 };
+    }
+    const boundaries = [];
+    for (const s of spans) boundaries.push(s.start, s.end);
+    const sliced = splitCollapsedGroupClipsAt(project, groupId, boundaries).project;
+    const memberSet = new Set(group.trackIds);
+    const targetIds = [];
+    for (const c of sliced.clips) {
+      if (!memberSet.has(c.track) || !c.muted) continue;
+      const mid = c.start + c.duration / 2;
+      if (spans.some(s => mid >= s.start - EPS && mid <= s.end + EPS)) {
+        targetIds.push(c.id);
+      }
+    }
+    if (!targetIds.length) return { project, changed: false };
+    return { project: setClipsMuted(sliced, targetIds, false), changed: true };
+  }
+  function setCollapsedGroupSegmentsStarred(project, groupId, segments, starred) {
+    if (project?.review) throw Error('Finish review to edit segments.');
+    const group = collapsedGroupById(project, groupId);
+    if (!group) throw Error('Collapsed track not found.');
+    const spans = normalizedGroupSpans(segments);
+    if (!spans.length) return { project, changed: false };
+    const boundaries = [];
+    for (const s of spans) boundaries.push(s.start, s.end);
+    const sliced = splitCollapsedGroupClipsAt(project, groupId, boundaries).project;
+    const memberSet = new Set(group.trackIds);
+    const targetIds = [];
+    for (const c of sliced.clips) {
+      if (!memberSet.has(c.track) || Boolean(c.starred) === Boolean(starred)) continue;
+      const mid = c.start + c.duration / 2;
+      if (spans.some(s => mid >= s.start - EPS && mid <= s.end + EPS)) {
+        targetIds.push(c.id);
+      }
+    }
+    if (!targetIds.length) return { project, changed: false };
+    return { project: setClipsStarred(sliced, targetIds, starred), changed: true };
+  }
+  function deleteCollapsedGroupSegments(project, groupId, segments) {
+    if (project?.review) throw Error('Finish review to edit segments.');
+    const group = collapsedGroupById(project, groupId);
+    if (!group) throw Error('Collapsed track not found.');
+    const spans = mergeRanges(normalizedGroupSpans(segments));
+    if (!spans.length) return { project };
+    const ranges = [];
+    for (const tid of group.trackIds) {
+      for (const s of spans) ranges.push({ track: tid, start: s.start, end: s.end });
+    }
+    const next = copyArrangement(project);
+    next.clips = pruneSingletonGroups(deleteProjectRanges(next, ranges));
+    const anySynced = group.trackIds.some(tid => isSyncedTrack(next, tid));
+    if (!anySynced) {
+      if (Array.isArray(next.tracks)) {
+        const memberSet = new Set(group.trackIds);
+        next.tracks = next.tracks.map(t =>
+          memberSet.has(t.id) && Array.isArray(t.volumeRegions)
+            ? { ...t, volumeRegions: remapVolumeRegionsForRemovals(t.volumeRegions, spans) }
+            : t
+        );
+      }
+      if (Array.isArray(next.collapsedTrackGroups)) {
+        next.collapsedTrackGroups = next.collapsedTrackGroups.map(g =>
+          g.id === groupId && Array.isArray(g.volumeRegions)
+            ? { ...g, volumeRegions: remapVolumeRegionsForRemovals(g.volumeRegions, spans) }
+            : g
+        );
+      }
+    }
+    return { project: validate(next) };
+  }
+  function prepareCollapsedGroupSlideDrag(project, groupId, segments, extraClipIds = []) {
+    if (project?.review) return null;
+    const group = collapsedGroupById(project, groupId);
+    if (!group) return null;
+    const spans = normalizedGroupSpans(segments);
+    if (!spans.length) return null;
+    const boundaries = [];
+    for (const s of spans) boundaries.push(s.start, s.end);
+    const slicedRes = splitCollapsedGroupClipsAt(project, groupId, boundaries);
+    const slicedProject = slicedRes.project;
+    const memberSet = new Set(group.trackIds);
+    const underlyingSet = new Set(extraClipIds || []);
+    for (const c of slicedProject.clips) {
+      if (!memberSet.has(c.track)) continue;
+      const mid = c.start + c.duration / 2;
+      if (spans.some(s => mid >= s.start - EPS && mid <= s.end + EPS)) {
+        underlyingSet.add(c.id);
+      }
+    }
+    const underlyingIds = [...underlyingSet];
+    if (!underlyingIds.length) return null;
+    const plan = prepareGroupSlideDrag(slicedProject, underlyingIds);
+    if (!plan) return null;
+    return {
+      slicedProject,
+      didSlice: slicedRes.splitCount > 0,
+      groupId,
+      underlyingIds,
+      tracks: plan.tracks,
+      intervals: plan.intervals,
+      snap(desiredDelta, threshold) { return plan.snap(desiredDelta, threshold); },
+      preview(desiredDelta) { return plan.preview(desiredDelta); },
+      previewClips(desiredDelta) {
+        const changes = plan.preview(desiredDelta);
+        if (!changes.size) return null;
+        return slicedProject.clips.map(c => changes.get(c.id) || c);
+      }
+    };
+  }
+  function slideCollapsedGroupSegments(project, groupId, segments, delta) {
+    if (project?.review) throw Error('Finish review to rearrange clips.');
+    const plan = prepareCollapsedGroupSlideDrag(project, groupId, segments);
+    if (!plan) return project.clips.slice();
+    const moved = plan.previewClips(delta);
+    if (!moved) return project.clips.slice();
+    validate({ ...project, clips: moved });
+    return moved;
+  }
+  function prepareCollapsedGroupEdgeDrag(project, groupId, segment, edge) {
+    if (project?.review) return null;
+    const group = collapsedGroupById(project, groupId);
+    if (!group || !segment) return null;
+    const side = edge === 'left' || edge === 'start' ? 'left' : (edge === 'right' || edge === 'end' ? 'right' : null);
+    if (!side) return null;
+    const allSegs = collapsedGroupSegments(project, groupId);
+    const segIdx = allSegs.findIndex(s => Math.abs(s.start - segment.start) <= ADJACENT_EDGE_EPS && Math.abs(s.end - segment.end) <= ADJACENT_EDGE_EPS);
+    if (segIdx < 0) return null;
+    const seg = allSegs[segIdx];
+    const boundary = side === 'left' ? seg.start : seg.end;
+    const neighborSeg = side === 'left' ? (segIdx > 0 ? allSegs[segIdx - 1] : null) : (segIdx + 1 < allSegs.length ? allSegs[segIdx + 1] : null);
+    const adjacent = Boolean(neighborSeg && Math.abs((side === 'left' ? neighborSeg.end : neighborSeg.start) - boundary) <= ADJACENT_EDGE_EPS);
+    const memberSet = new Set(group.trackIds);
+    const touchingContexts = [];
+    for (const tid of group.trackIds) {
+      const trackClips = project.clips.filter(c => c.track === tid).sort((a, b) => a.start - b.start);
+      const hit = side === 'right'
+        ? trackClips.find(c => Math.abs((c.start + c.duration) - boundary) <= ADJACENT_EDGE_EPS)
+        : trackClips.find(c => Math.abs(c.start - boundary) <= ADJACENT_EDGE_EPS);
+      if (hit) {
+        const ctx = clipEdgeContext(project, hit.id, side);
+        if (ctx) touchingContexts.push(ctx);
+      }
+    }
+    if (!touchingContexts.length) return null;
+    let minT = -Infinity, maxT = Infinity;
+    if (adjacent) {
+      for (const ctx of touchingContexts) {
+        minT = Math.max(minT, ctx.minT);
+        maxT = Math.min(maxT, ctx.maxT);
+      }
+      minT = Math.max(minT, seg.start + MIN_RESIZE_DURATION * (side === 'right' ? 1 : -1e9));
+      if (side === 'right') {
+        minT = Math.max(minT, seg.start + Math.min(seg.duration, MIN_RESIZE_DURATION));
+        maxT = Math.min(maxT, neighborSeg.end - Math.min(neighborSeg.duration, MIN_RESIZE_DURATION));
+      } else {
+        minT = Math.max(minT, neighborSeg.start + Math.min(neighborSeg.duration, MIN_RESIZE_DURATION));
+        maxT = Math.min(maxT, seg.end - Math.min(seg.duration, MIN_RESIZE_DURATION));
+      }
+    } else if (side === 'right') {
+      minT = seg.start + Math.min(seg.duration, MIN_RESIZE_DURATION);
+      maxT = neighborSeg ? neighborSeg.start : Infinity;
+      for (const ctx of touchingContexts) maxT = Math.min(maxT, ctx.maxT);
+    } else {
+      minT = neighborSeg ? neighborSeg.end : 0;
+      for (const ctx of touchingContexts) minT = Math.max(minT, ctx.minT);
+      maxT = seg.end - Math.min(seg.duration, MIN_RESIZE_DURATION);
+    }
+    if (minT > boundary) minT = boundary;
+    if (maxT < boundary) maxT = boundary;
+    let boundaries;
+    return {
+      side, boundary, minT, maxT,
+      snap(time, threshold) {
+        if (!boundaries) {
+          const allB = collectSegmentBoundaries(project);
+          boundaries = allB.filter(b => Math.abs(b - boundary) > ADJACENT_EDGE_EPS && b >= minT - EPS && b <= maxT + EPS);
+        }
+        return snapTimeToBoundaries(time, boundaries, threshold);
+      },
+      previewClips(targetTime) {
+        if (!Number.isFinite(targetTime)) return null;
+        const T = Math.max(minT, Math.min(maxT, targetTime));
+        if (Math.abs(T - boundary) < EPS) return null;
+        if (adjacent || (side === 'right' && T > boundary) || (side === 'left' && T < boundary)) {
+          const updates = new Map();
+          for (const ctx of touchingContexts) {
+            for (const [id, updated] of edgeChanges(ctx, T)) updates.set(id, updated);
+          }
+          if (!updates.size) return null;
+          return project.clips.map(c => updates.get(c.id) || c);
+        }
+        // Inward trim into empty gap: trim or remove any member clips inside the trimmed zone.
+        const trimStart = side === 'right' ? T : seg.start;
+        const trimEnd = side === 'right' ? seg.end : T;
+        const nextClips = [];
+        let changed = false;
+        for (const c of project.clips) {
+          if (!memberSet.has(c.track)) { nextClips.push(c); continue; }
+          const cEnd = c.start + c.duration;
+          if (cEnd <= trimStart + EPS || c.start >= trimEnd - EPS) {
+            nextClips.push(c);
+            continue;
+          }
+          changed = true;
+          if (c.start < trimStart - MIN_CLIP_DURATION) {
+            nextClips.push(sliceClip(c, c.start, trimStart));
+          }
+          if (cEnd > trimEnd + MIN_CLIP_DURATION) {
+            nextClips.push(sliceClip(c, trimEnd, cEnd, { id: c.start < trimStart - MIN_CLIP_DURATION ? uid() : c.id }));
+          }
+        }
+        return changed ? pruneSingletonGroups(nextClips) : null;
+      }
+    };
+  }
+  function resizeCollapsedGroupEdge(project, groupId, segment, edge, targetTime) {
+    if (project?.review) throw Error('Finish review to edit segments.');
+    const plan = prepareCollapsedGroupEdgeDrag(project, groupId, segment, edge);
+    if (!plan) return project.clips.slice();
+    const next = plan.previewClips(targetTime);
+    if (!next) return project.clips.slice();
+    validate({ ...project, clips: next });
+    return next;
+  }
+  function inspectCollapsedGroupMerge(project, groupId, segments) {
+    if (project?.review) return { canMerge: false, reason: 'review_active', groupId, count: 0 };
+    const group = collapsedGroupById(project, groupId);
+    if (!group) return { canMerge: false, reason: 'not_found', groupId, count: 0 };
+    const sorted = normalizedGroupSpans(segments);
+    if (sorted.length < 2) return { canMerge: false, reason: 'too_few', groupId, count: sorted.length };
+    const allSegs = collapsedGroupSegments(project, groupId);
+    const first = sorted[0], last = sorted[sorted.length - 1];
+    for (let i = 1; i < sorted.length; i++) {
+      if (Math.abs(sorted[i - 1].end - sorted[i].start) > ADJACENT_EDGE_EPS) {
+        return { canMerge: false, reason: 'not_contiguous', groupId, count: sorted.length };
+      }
+    }
+    // Reject if an unselected unified segment sits inside (first.start, last.end)
+    for (const u of allSegs) {
+      if (u.end <= first.start + ADJACENT_EDGE_EPS || u.start >= last.end - ADJACENT_EDGE_EPS) continue;
+      const covered = sorted.some(s => Math.abs(s.start - u.start) <= ADJACENT_EDGE_EPS && Math.abs(s.end - u.end) <= ADJACENT_EDGE_EPS);
+      if (!covered) return { canMerge: false, reason: 'not_contiguous', groupId, count: sorted.length };
+    }
+    // For each underlying track, collect contiguous clip chains spanning ONLY the selected interior boundaries
+    // so pre-collapse internal single-channel mutes remain untouched.
+    const interiorBoundaries = [];
+    for (let i = 0; i < sorted.length - 1; i++) interiorBoundaries.push(sorted[i].end);
+    const trackMergeChains = [];
+    let blockedReason = null;
+    for (const tid of group.trackIds) {
+      const trackClips = (project.clips || []).filter(c => c.track === tid).sort((a, b) => a.start - b.start);
+      // Mark adjacent pairs in trackClips whose junction sits on an interior boundary
+      const joinEdge = new Array(Math.max(0, trackClips.length - 1)).fill(false);
+      for (let i = 0; i + 1 < trackClips.length; i++) {
+        const aEnd = trackClips[i].start + trackClips[i].duration;
+        const bStart = trackClips[i + 1].start;
+        if (Math.abs(aEnd - bStart) > ADJACENT_EDGE_EPS) continue;
+        if (interiorBoundaries.some(b => Math.abs(aEnd - b) <= ADJACENT_EDGE_EPS)) {
+          joinEdge[i] = true;
+        }
+      }
+      let i = 0;
+      while (i < trackClips.length) {
+        if (!joinEdge[i]) { i++; continue; }
+        const chain = [trackClips[i]];
+        while (i < joinEdge.length && joinEdge[i]) {
+          chain.push(trackClips[i + 1]);
+          i++;
+        }
+        const check = inspectMergeSelection(project, chain.map(c => c.id));
+        if (!check.canMerge) {
+          blockedReason = blockedReason || check.reason;
+        } else {
+          trackMergeChains.push({ track: tid, clipIds: check.clipIds });
+        }
+        i++;
+      }
+    }
+    if (blockedReason) {
+      return { canMerge: false, reason: blockedReason, groupId, timelineContiguous: true, count: sorted.length };
+    }
+    if (!trackMergeChains.length) {
+      return { canMerge: false, reason: 'source_discontinuity', groupId, timelineContiguous: true, count: sorted.length };
+    }
+    return {
+      canMerge: true,
+      reason: 'ok',
+      groupId,
+      timelineContiguous: true,
+      count: sorted.length,
+      mergedStart: first.start,
+      mergedEnd: last.end,
+      trackMergeChains
+    };
+  }
+  function mergeCollapsedGroupSegments(project, groupId, segments) {
+    const info = inspectCollapsedGroupMerge(project, groupId, segments);
+    if (!info.canMerge) {
+      if (info.reason === 'review_active') throw Error('Finish review to edit segments.');
+      if (info.reason === 'too_few') throw Error('Select two or more contiguous segments on one track to merge.');
+      if (info.reason === 'not_contiguous') throw Error('Selected segments must be contiguous on the timeline to merge.');
+      if (info.reason === 'different_sources') throw Error('Only segments from the same recording can be merged.');
+      throw Error('Cannot merge segments with cut or reordered audio between them.');
+    }
+    let current = project;
+    for (const chain of info.trackMergeChains) {
+      current = mergeClips(current, chain.clipIds).project;
+    }
+    return {
+      project: current,
+      mergedStart: info.mergedStart,
+      mergedEnd: info.mergedEnd,
+      count: info.count
+    };
   }
   function isSourceInUse(project, sourceId) {
     if (!project || typeof sourceId !== 'string' || !sourceId) return false;
@@ -810,6 +1479,12 @@
       }
       return updated;
     });
+    if (Array.isArray(next.collapsedTrackGroups)) {
+      next.collapsedTrackGroups = next.collapsedTrackGroups.map(g => {
+        if (!Array.isArray(g.volumeRegions) || !g.trackIds.some(id => syncedIds.has(id))) return g;
+        return { ...g, volumeRegions: remapVolumeRegionsForRemovals(g.volumeRegions, [{ start: 0, end: cutTimeline }]) };
+      });
+    }
     next.clips = next.clips.flatMap(c => {
       if (!syncedIds.has(c.track)) return [c];
       const end = c.start + c.duration;
@@ -898,6 +1573,12 @@
       if (!syncedIds.has(t.id) || !Array.isArray(t.volumeRegions)) return t;
       return { ...t, volumeRegions: remapVolumeRegionsForRemovals(t.volumeRegions, spans) };
     });
+    if (Array.isArray(next.collapsedTrackGroups)) {
+      next.collapsedTrackGroups = next.collapsedTrackGroups.map(g => {
+        if (!Array.isArray(g.volumeRegions) || !g.trackIds.some(id => syncedIds.has(id))) return g;
+        return { ...g, volumeRegions: remapVolumeRegionsForRemovals(g.volumeRegions, spans) };
+      });
+    }
     return validate(next);
   }
   function applyEdgeFade(clip, field, fadeDuration) {
@@ -984,6 +1665,12 @@
         if (!targetTrackIds.has(t.id) || !Array.isArray(t.volumeRegions)) return t;
         return { ...t, volumeRegions: remapVolumeRegionsForGap(t.volumeRegions, time, gapDuration) };
       });
+      if (Array.isArray(next.collapsedTrackGroups)) {
+        next.collapsedTrackGroups = next.collapsedTrackGroups.map(g => {
+          if (!Array.isArray(g.volumeRegions) || !g.trackIds.some(id => targetTrackIds.has(id))) return g;
+          return { ...g, volumeRegions: remapVolumeRegionsForGap(g.volumeRegions, time, gapDuration) };
+        });
+      }
     }
 
     if (musicSourceId) {
@@ -1247,73 +1934,81 @@
     });
     return trimPreRoll ? trimSyncedPreRoll(project) : project;
   }
-  function monitorEntryFor(monitor, trackId) {
+  function monitorEntryFor(monitor, trackId, groupId = null) {
     if (!monitor) return null;
-    if (monitor instanceof Map) return monitor.get(trackId) || monitor.get(String(trackId)) || null;
-    return monitor[trackId] ?? monitor[String(trackId)] ?? null;
-  }
-  function monitorSoloTrackIds(monitor) {
-    const soloIds = new Set();
-    if (!monitor) return soloIds;
     if (monitor instanceof Map) {
-      for (const [id, entry] of monitor.entries()) {
-        if (entry?.solo) soloIds.add(Number(id));
+      return monitor.get(trackId) || monitor.get(String(trackId)) || (groupId ? monitor.get('group:' + groupId) : null) || null;
+    }
+    return monitor[trackId] ?? monitor[String(trackId)] ?? (groupId ? monitor['group:' + groupId] : null) ?? null;
+  }
+  function monitorSoloInfo(monitor, project = null) {
+    const directTrackIds = new Set();
+    const groupTrackIds = new Set();
+    if (!monitor) return { hasSolo: false, directTrackIds, groupTrackIds };
+    const entries = monitor instanceof Map ? [...monitor.entries()] : Object.entries(monitor);
+    for (const [rawKey, entry] of entries) {
+      if (!entry?.solo) continue;
+      if (typeof rawKey === 'string' && rawKey.startsWith('group:')) {
+        const gid = rawKey.slice(6);
+        const grp = project ? collapsedGroupById(project, gid) : null;
+        if (grp) {
+          for (const tid of grp.trackIds) groupTrackIds.add(tid);
+        }
+      } else {
+        const num = Number(rawKey);
+        if (Number.isInteger(num)) directTrackIds.add(num);
       }
-      return soloIds;
     }
-    for (const [id, entry] of Object.entries(monitor)) {
-      if (entry?.solo) soloIds.add(Number(id));
+    return { hasSolo: directTrackIds.size > 0 || groupTrackIds.size > 0, directTrackIds, groupTrackIds };
+  }
+  function isTrackRenderable(project, track, { forExport = false, hasSolo = false, soloInfo = null, monitor = null } = {}) {
+    if (!track) return true;
+    const group = collapsedGroupOfTrack(project, track.id);
+    if (forExport) {
+      if (track.includeInExport === false) return false;
+      if (track.role === 'reference' && track.includeInExport !== true) return false;
+      if (track.muted || group?.muted) return false;
+      return true;
     }
-    return soloIds;
+    if (soloInfo?.hasSolo) {
+      if (soloInfo.directTrackIds.has(track.id)) return true;
+      if (soloInfo.groupTrackIds.has(track.id)) return !track.muted;
+      return false;
+    }
+    const mon = monitorEntryFor(monitor, track.id, group?.id || null);
+    if (mon?.muted) return false;
+    if (hasSolo) return Boolean(track.solo);
+    return !track.muted && !group?.muted;
   }
   function renderableClips(project, { forExport = false, monitor = null } = {}) {
     const tracks = projectTracks(project);
     const trackMap = new Map(tracks.map(t => [t.id, t]));
     const hasSolo = !forExport && tracks.some(t => t.solo);
-    const monitorSoloIds = forExport ? new Set() : monitorSoloTrackIds(monitor);
+    const soloInfo = forExport ? null : monitorSoloInfo(monitor, project);
     return project.clips.filter(c => {
       if (c.muted) return false;
       const t = trackMap.get(c.track);
-      if (!t) return true;
-      if (forExport) {
-        if (t.includeInExport === false) return false;
-        if (t.role === 'reference' && t.includeInExport !== true) return false;
-        if (t.muted) return false;
-        return true;
-      }
-      if (monitorSoloIds.size > 0) return monitorSoloIds.has(t.id);
-      const mon = monitorEntryFor(monitor, t.id);
-      if (mon?.muted) return false;
-      if (hasSolo) return Boolean(t.solo);
-      return !t.muted;
+      return isTrackRenderable(project, t, { forExport, hasSolo, soloInfo, monitor });
     }).map(c => ({ ...c }));
   }
   function renderableTracks(project, { forExport = false, timeOffset = 0, monitor = null } = {}) {
     const tracks = projectTracks(project);
     const hasSolo = !forExport && tracks.some(t => t.solo);
-    const monitorSoloIds = forExport ? new Set() : monitorSoloTrackIds(monitor);
-    return tracks.filter(t => {
-      if (forExport) {
-        if (t.includeInExport === false) return false;
-        if (t.role === 'reference' && t.includeInExport !== true) return false;
-        if (t.muted) return false;
-        return true;
-      }
-      if (monitorSoloIds.size > 0) return monitorSoloIds.has(t.id);
-      const mon = monitorEntryFor(monitor, t.id);
-      if (mon?.muted) return false;
-      if (hasSolo) return Boolean(t.solo);
-      return !t.muted;
-    }).map(t => {
+    const soloInfo = forExport ? null : monitorSoloInfo(monitor, project);
+    return tracks.filter(t => isTrackRenderable(project, t, { forExport, hasSolo, soloInfo, monitor })).map(t => {
+      const group = collapsedGroupOfTrack(project, t.id);
       const baseGain = Number.isFinite(t.gain) ? t.gain : 1;
-      const mon = forExport ? null : monitorEntryFor(monitor, t.id);
+      const groupGain = group && Number.isFinite(group.gain) ? group.gain : 1;
+      const mon = forExport ? null : monitorEntryFor(monitor, t.id, group?.id || null);
       const monGain = mon && Number.isFinite(mon.gain) ? Math.max(0, Math.min(2, mon.gain)) : 1;
-      const effectiveGain = forExport ? baseGain : Math.min(4, Math.max(0, baseGain * monGain));
+      const effectiveGain = Math.min(4, Math.max(0, baseGain * groupGain * (forExport ? 1 : monGain)));
+      const trackRegions = Array.isArray(t.volumeRegions) ? t.volumeRegions.map(r => ({ ...r })) : [];
+      const groupRegions = Array.isArray(group?.volumeRegions) ? group.volumeRegions.map(r => ({ ...r })) : [];
       return {
         id: t.id,
         gain: effectiveGain,
         timeOffset: Number.isFinite(timeOffset) ? timeOffset : 0,
-        volumeRegions: Array.isArray(t.volumeRegions) ? t.volumeRegions.map(r => ({ ...r })) : []
+        volumeRegions: groupRegions.length ? trackRegions.concat(groupRegions) : trackRegions
       };
     });
   }
@@ -1476,16 +2171,26 @@
     intervals.push([prevEnd, Infinity]);
     return intervals;
   }
-  function collectSegmentBoundaries(project, { excludeClipId = null, excludeClipIds = null, includeHiddenReference = false } = {}) {
+  function collectSegmentBoundaries(project, { excludeClipId = null, excludeClipIds = null, includeHiddenReference = false, includeInternalCollapsed = false } = {}) {
     const hiddenTracks = includeHiddenReference
       ? new Set()
       : new Set(projectTracks(project).filter(t => t.role === 'reference').map(t => t.id));
     const excluded = excludeClipIds ? (excludeClipIds instanceof Set ? excludeClipIds : new Set(excludeClipIds)) : null;
+    const collapsedGroups = includeInternalCollapsed ? [] : projectCollapsedGroups(project);
+    const collapsedTrackSet = new Set();
+    for (const g of collapsedGroups) for (const tid of g.trackIds) collapsedTrackSet.add(tid);
     const raw = [];
     for (const c of project?.clips || []) {
-      if (!c || (excludeClipId != null && c.id === excludeClipId) || (excluded && excluded.has(c.id)) || hiddenTracks.has(c.track)) continue;
+      if (!c || (excludeClipId != null && c.id === excludeClipId) || (excluded && excluded.has(c.id)) || hiddenTracks.has(c.track) || collapsedTrackSet.has(c.track)) continue;
       if (Number.isFinite(c.start)) raw.push(c.start);
       if (Number.isFinite(c.start) && Number.isFinite(c.duration)) raw.push(c.start + c.duration);
+    }
+    for (const g of collapsedGroups) {
+      for (const seg of collapsedGroupSegments(project, g.id)) {
+        if (excluded && seg.clipIds.every(id => excluded.has(id))) continue;
+        if (Number.isFinite(seg.start)) raw.push(seg.start);
+        if (Number.isFinite(seg.end)) raw.push(seg.end);
+      }
     }
     raw.sort((a, b) => a - b);
     const out = [];
@@ -1772,6 +2477,131 @@
     }
     const res = groupClips(project, info.expandedIds);
     return { ...res, action: info.action };
+  }
+  function inspectMergeSelection(project, clipIds) {
+    if (project?.review) return { canMerge: false, reason: 'review_active', track: null, timelineContiguous: false, clipIds: [] };
+    const idSet = new Set(Array.isArray(clipIds) ? clipIds : (clipIds || []));
+    const clips = project?.clips || [];
+    const list = clips.filter(c => idSet.has(c.id));
+    if (list.length < 2) return { canMerge: false, reason: 'too_few', track: list[0]?.track ?? null, timelineContiguous: false, clipIds: list.map(c => c.id) };
+    const trackId = list[0].track;
+    if (list.some(c => c.track !== trackId)) {
+      return { canMerge: false, reason: 'multiple_tracks', track: null, timelineContiguous: false, clipIds: list.map(c => c.id) };
+    }
+    const sorted = list.slice().sort((a, b) => a.start - b.start || a.sourceStart - b.sourceStart || String(a.id).localeCompare(String(b.id)));
+    const first = sorted[0], last = sorted[sorted.length - 1];
+    const lastEnd = last.start + last.duration;
+    for (let i = 1; i < sorted.length; i++) {
+      const prev = sorted[i - 1], curr = sorted[i];
+      if (Math.abs((prev.start + prev.duration) - curr.start) > ADJACENT_EDGE_EPS) {
+        return { canMerge: false, reason: 'not_contiguous', track: trackId, timelineContiguous: false, clipIds: sorted.map(c => c.id) };
+      }
+    }
+    // Ensure no unselected clip on the same track sits inside the span
+    for (const other of clips) {
+      if (other.track !== trackId || idSet.has(other.id)) continue;
+      if (other.start + other.duration > first.start + ADJACENT_EDGE_EPS && other.start < lastEnd - ADJACENT_EDGE_EPS) {
+        return { canMerge: false, reason: 'not_contiguous', track: trackId, timelineContiguous: false, clipIds: sorted.map(c => c.id) };
+      }
+    }
+    const allSilence = sorted.every(c => c.kind === 'silence');
+    if (!allSilence) {
+      if (sorted.some(c => c.kind === 'silence') || sorted.some(c => c.sourceId !== first.sourceId)) {
+        return { canMerge: false, reason: 'different_sources', track: trackId, timelineContiguous: true, clipIds: sorted.map(c => c.id) };
+      }
+      for (let i = 1; i < sorted.length; i++) {
+        const prev = sorted[i - 1], curr = sorted[i];
+        if (Math.abs((prev.sourceStart + prev.duration) - curr.sourceStart) > ADJACENT_EDGE_EPS) {
+          return { canMerge: false, reason: 'source_discontinuity', track: trackId, timelineContiguous: true, clipIds: sorted.map(c => c.id) };
+        }
+      }
+      const totalTl = lastEnd - first.start;
+      const totalSrc = (last.sourceStart + last.duration) - first.sourceStart;
+      if (Math.abs(totalTl - totalSrc) > Math.max(ADJACENT_EDGE_EPS, 0.002)) {
+        return { canMerge: false, reason: 'source_discontinuity', track: trackId, timelineContiguous: true, clipIds: sorted.map(c => c.id) };
+      }
+      const src = (project.sources || []).find(s => s.id === first.sourceId);
+      if (!src || first.sourceStart + totalTl > src.duration + 0.05) {
+        return { canMerge: false, reason: 'source_discontinuity', track: trackId, timelineContiguous: true, clipIds: sorted.map(c => c.id) };
+      }
+    }
+    return {
+      canMerge: true,
+      reason: 'ok',
+      track: trackId,
+      timelineContiguous: true,
+      clipIds: sorted.map(c => c.id),
+      mergedStart: first.start,
+      mergedEnd: lastEnd
+    };
+  }
+  function mergeClips(project, clipIds) {
+    const info = inspectMergeSelection(project, clipIds);
+    if (!info.canMerge) {
+      if (info.reason === 'review_active') throw Error('Finish review to edit segments.');
+      if (info.reason === 'too_few') throw Error('Select two or more contiguous segments on one track to merge.');
+      if (info.reason === 'multiple_tracks') throw Error('Only segments on the same track can be merged.');
+      if (info.reason === 'not_contiguous') throw Error('Selected segments must be contiguous on the timeline to merge.');
+      if (info.reason === 'different_sources') throw Error('Only segments from the same recording can be merged.');
+      throw Error('Cannot merge segments with cut or reordered audio between them.');
+    }
+    const idSet = new Set(info.clipIds);
+    const byId = new Map((project.clips || []).map(c => [c.id, c]));
+    const sorted = info.clipIds.map(id => byId.get(id));
+    const first = sorted[0], last = sorted[sorted.length - 1];
+    const isSilence = first.kind === 'silence';
+    const start = first.start;
+    const end = last.start + last.duration;
+    const duration = Math.max(MIN_CLIP_DURATION, end - start);
+    const sourceStart = isSilence ? 0 : first.sourceStart;
+    const merged = {
+      id: first.id,
+      ...(isSilence ? { kind: 'silence' } : { sourceId: first.sourceId }),
+      sourceStart,
+      duration,
+      start,
+      track: first.track
+    };
+    if (first.gain !== undefined) merged.gain = first.gain;
+    if (first.fadeIn !== undefined) merged.fadeIn = first.fadeIn;
+    if (last.fadeOut !== undefined) merged.fadeOut = last.fadeOut;
+    const norm = normalizeClip(merged);
+    for (const key of ['fadeIn', 'fadeOut', 'gain']) if (key in merged) merged[key] = norm[key];
+    if (sorted.every(c => Boolean(c.muted))) merged.muted = true;
+    if (sorted.some(c => Boolean(c.starred))) merged.starred = true;
+    if (typeof first.groupId === 'string' && first.groupId && sorted.every(c => c.groupId === first.groupId)) {
+      merged.groupId = first.groupId;
+    }
+    if (isSyncedTrack(project, first.track)) {
+      const trackMeta = projectTracks(project).find(t => t.id === first.track);
+      const collapsed = Array.isArray(project.sync?.collapsedRanges) ? project.sync.collapsedRanges : [];
+      const inserted = Array.isArray(project.sync?.insertedGaps) ? project.sync.insertedGaps : [];
+      const masterStart = sourceStart + (trackMeta?.syncOffset ?? 0);
+      const masterEnd = masterStart + duration;
+      const expectedStart = masterToTimeline(project.sync, masterStart);
+      const overlapsCollapsed = collapsed.some(r => r.start < masterEnd - 0.001 && r.end > masterStart + 0.001);
+      const straddlesInserted = inserted.some(g => g.at > masterStart + 0.001 && g.at < masterEnd - 0.001);
+      if (overlapsCollapsed || straddlesInserted || Math.abs(start - expectedStart) > 0.001) {
+        merged.manualPosition = true;
+      }
+    }
+    const nextClips = [];
+    let insertedMerged = false;
+    for (const c of project.clips) {
+      if (!idSet.has(c.id)) {
+        nextClips.push(c);
+      } else if (!insertedMerged) {
+        nextClips.push(merged);
+        insertedMerged = true;
+      }
+    }
+    const pruned = pruneSingletonGroups(nextClips);
+    return {
+      project: validate({ ...project, clips: pruned }),
+      mergedClipId: merged.id,
+      removedIds: sorted.slice(1).map(c => c.id),
+      count: sorted.length
+    };
   }
   function deleteClips(project, clipIds) {
     if (project?.review) throw Error('Finish review to edit segments.');
@@ -3282,6 +4112,34 @@
       if(ap.targetLufs!==undefined&&(!Number.isFinite(ap.targetLufs)||ap.targetLufs<-36||ap.targetLufs>-6))throw Error('Invalid target loudness.');
     }
     const allowedTracks=validTrackIds(p);
+    if(p.collapsedTrackGroups!==undefined){
+      if(!Array.isArray(p.collapsedTrackGroups)||p.collapsedTrackGroups.length>16)throw Error('Invalid collapsed track configuration.');
+      const trackMetaMap=new Map(projectTracks(p).map(t=>[t.id,t]));
+      const seenGroupIds=new Set();
+      const usedCollapsedTracks=new Set();
+      for(const g of p.collapsedTrackGroups){
+        if(!g||typeof g.id!=='string'||!g.id||seenGroupIds.has(g.id)||typeof g.name!=='string'||!Array.isArray(g.trackIds)||g.trackIds.length<2||g.trackIds.length>32)throw Error('Invalid collapsed track configuration.');
+        seenGroupIds.add(g.id);
+        const localSet=new Set();
+        for(const tid of g.trackIds){
+          if(!Number.isInteger(tid)||!allowedTracks.has(tid)||localSet.has(tid)||usedCollapsedTracks.has(tid))throw Error('Invalid collapsed track configuration.');
+          if(trackMetaMap.get(tid)?.role==='reference')throw Error('Invalid collapsed track configuration.');
+          localSet.add(tid);usedCollapsedTracks.add(tid);
+        }
+        if(g.color!==undefined&&typeof g.color!=='string')throw Error('Invalid collapsed track configuration.');
+        if(g.muted!==undefined&&typeof g.muted!=='boolean')throw Error('Invalid collapsed track configuration.');
+        if(g.gain!==undefined&&(!Number.isFinite(g.gain)||g.gain<0||g.gain>4))throw Error('Invalid track volume.');
+        if(g.volumeRegions!==undefined){
+          if(!Array.isArray(g.volumeRegions)||g.volumeRegions.length>500)throw Error('Invalid track volume regions.');
+          const regIds=new Set();
+          for(const r of g.volumeRegions){
+            if(!r||typeof r.id!=='string'||!r.id||regIds.has(r.id)||!Number.isFinite(r.start)||!Number.isFinite(r.end)||r.start<0||r.end<=r.start+EPS||!Number.isFinite(r.gain)||r.gain<0||r.gain>4)throw Error('Invalid track volume region.');
+            if(r.ramp!==undefined&&(!Number.isFinite(r.ramp)||r.ramp<0.005||r.ramp>1.0))throw Error('Invalid volume edge crossfade.');
+            regIds.add(r.id);
+          }
+        }
+      }
+    }
     const clipIds=new Set();
     for(const c of p.clips){
       if(typeof c.id!=='string'||!c.id||clipIds.has(c.id)||!Number.isFinite(c.start)||!Number.isFinite(c.duration)||!Number.isFinite(c.sourceStart)||c.start<0||c.duration<=0||c.sourceStart<0||!Number.isInteger(c.track)||!allowedTracks.has(c.track))throw Error('Invalid timeline segment.');
@@ -3367,6 +4225,6 @@
     }
     return p;
   }
-  const api={uid,MIN_CLIP_DURATION,DEFAULT_COLORS,DEFAULT_VOLUME_RAMP,magicFillerLabels,collapsedBefore,insertedBefore,masterToTimeline,syncedOpeningRanges,timelineToMasterPoint,regionMultiplierAt,trackGainAt,projectTracks,ensureProjectTracks,remapVolumeRegionsForRemovals,remapVolumeRegionsForGap,isFreeTrack,nextTrackId,ensureMusicTrack,buildSyncedTrackClips,deleteTrack,isSourceInUse,deleteSource,addMusicTrack,addSyncedVoiceTrack,setTrackGain,upsertTrackVolumeRegion,removeTrackVolumeRegion,isMultiSpeaker,isSyncLocked,isSyncedTrack,validTrackIds,assertSyncEditAllowed,trimSyncedPreRoll,collapseSyncedRanges,splitSpeakersAndOpenGap,findFillerOnlySilences,findCollapsibleEditGaps,areSourcesSameDuration,createMultiSpeakerProject,renderableClips,renderableTracks,muteProjectRanges,deleteProjectRanges,normalizeClip,clipGain,normalizedClipGain,trimClip,placeOnFreeTrack,insertionPoint,moveClip,collectSegmentBoundaries,prepareScrub,prepareSlideDrag,prepareGroupSlideDrag,snapTimeToBoundaries,snapSegmentStart,setClipMuted,setClipStarred,setClipsMuted,setClipsStarred,pruneSingletonGroups,groupMembers,inspectGroupSelection,groupClips,ungroupClips,toggleGroupClips,deleteClips,prepareEditorProject,editLockedSegment,slideClip,slideClips,clipEdgeContext,prepareEdgeDrag,snapSegmentEdge,resizeClipEdge,isSingleTrackProject,inPlaceSilenceTrackIds,canRemoveSilenceInPlace,findSingleTrackSilences,removeSingleTrackSilences,findInPlaceSilences,removeSilencesInPlace,bleedSpeakerTrackIds,canSuppressMicBleed,findMicBleedRanges,suppressMicBleed,sourceActiveRanges,pasteClip,insertSilence,duration,mergeRanges,deleteRanges,split,prepareTranscript,projectTranscriptClip,projectWords,wordIndex,wordsIn,sentences,labels,searchIndex,findIndexedMatches,findMatches,isMatchLocked,filterUnlockedMatches,setWordsLocked,mergeMatchProposals,exportSubtitles,searchable,validate};
+  const api={uid,MIN_CLIP_DURATION,DEFAULT_COLORS,DEFAULT_VOLUME_RAMP,magicFillerLabels,collapsedBefore,insertedBefore,masterToTimeline,syncedOpeningRanges,timelineToMasterPoint,regionMultiplierAt,trackGainAt,projectTracks,projectCollapsedGroups,collapsedGroupById,collapsedGroupOfTrack,collapsedGroupGainAt,ensureProjectTracks,remapVolumeRegionsForRemovals,remapVolumeRegionsForGap,isFreeTrack,nextTrackId,ensureMusicTrack,buildSyncedTrackClips,deleteTrack,collapseTrackGroup,expandTrackGroup,setCollapsedGroupMuted,setCollapsedGroupGain,upsertCollapsedGroupVolumeRegion,removeCollapsedGroupVolumeRegion,collapsedGroupSegments,splitCollapsedGroupClipsAt,splitCollapsedGroupAt,setCollapsedGroupSegmentsMuted,setCollapsedGroupSegmentsStarred,deleteCollapsedGroupSegments,prepareCollapsedGroupSlideDrag,slideCollapsedGroupSegments,prepareCollapsedGroupEdgeDrag,resizeCollapsedGroupEdge,inspectCollapsedGroupMerge,mergeCollapsedGroupSegments,isSourceInUse,deleteSource,addMusicTrack,addSyncedVoiceTrack,setTrackGain,upsertTrackVolumeRegion,removeTrackVolumeRegion,isMultiSpeaker,isSyncLocked,isSyncedTrack,validTrackIds,assertSyncEditAllowed,trimSyncedPreRoll,collapseSyncedRanges,splitSpeakersAndOpenGap,findFillerOnlySilences,findCollapsibleEditGaps,areSourcesSameDuration,createMultiSpeakerProject,renderableClips,renderableTracks,muteProjectRanges,deleteProjectRanges,normalizeClip,clipGain,normalizedClipGain,trimClip,placeOnFreeTrack,insertionPoint,moveClip,collectSegmentBoundaries,prepareScrub,prepareSlideDrag,prepareGroupSlideDrag,snapTimeToBoundaries,snapSegmentStart,setClipMuted,setClipStarred,setClipsMuted,setClipsStarred,pruneSingletonGroups,groupMembers,inspectGroupSelection,groupClips,ungroupClips,toggleGroupClips,inspectMergeSelection,mergeClips,deleteClips,prepareEditorProject,editLockedSegment,slideClip,slideClips,clipEdgeContext,prepareEdgeDrag,snapSegmentEdge,resizeClipEdge,isSingleTrackProject,inPlaceSilenceTrackIds,canRemoveSilenceInPlace,findSingleTrackSilences,removeSingleTrackSilences,findInPlaceSilences,removeSilencesInPlace,bleedSpeakerTrackIds,canSuppressMicBleed,findMicBleedRanges,suppressMicBleed,sourceActiveRanges,pasteClip,insertSilence,duration,mergeRanges,deleteRanges,split,prepareTranscript,projectTranscriptClip,projectWords,wordIndex,wordsIn,sentences,labels,searchIndex,findIndexedMatches,findMatches,isMatchLocked,filterUnlockedMatches,setWordsLocked,mergeMatchProposals,exportSubtitles,searchable,validate};
   if(typeof module!=='undefined')module.exports=api;else root.StudioCore=api;
 })(typeof window!=='undefined'?window:this);

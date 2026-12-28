@@ -434,6 +434,41 @@ import Foundation
         let stereoRelinkRes = ProjectStore.relinkSources(sources: stereoLoadedSources, in: stereoProjDir, selectedURLs: [movedStereoURL])
         assert((stereoRelinkRes["relinkedCount"] as? Int) == 2, "Selecting one stereo file must relink both L and R sources")
 
-        print("PASS: ProjectStore directory structure, renamed manifests, relative/parent path resolution, relinking, Save As safety, cloud transcript warnings, stale processedPath self-healing, sub-sample sliver sanitization, fragmented history compaction, recent list, legacy load, and split-stereo persistence/relink.")
+        // 11. v4.0.0 collapsedTrackGroups persists in manifest & milestone history and round-trips cleanly
+        assert(ProjectStore.studioVersion == "4.0.0", "Expected studioVersion 4.0.0, got \(ProjectStore.studioVersion)")
+        let collapsedDir = root.appendingPathComponent("collapsed-proj", isDirectory: true)
+        var collapsedProj = project
+        collapsedProj["collapsedTrackGroups"] = [[
+            "id": "ctg_1",
+            "name": "Alice + Bob",
+            "trackIds": [0, 1],
+            "color": "#87b9c8",
+            "muted": false,
+            "gain": 1.2,
+            "volumeRegions": [["id": "gvr1", "start": 0.1, "end": 0.3, "gain": 0.8, "ramp": 0.05]]
+        ]]
+        let cSave = try ProjectStore.save(
+            project: collapsedProj,
+            to: collapsedDir,
+            historyEntry: ["action": "collapse_tracks", "summary": "Collapsed 2 tracks into Alice + Bob"]
+        )
+        assert((cSave["historyCount"] as? Int) == 1)
+        let cManifest = try JSONSerialization.jsonObject(with: Data(contentsOf: collapsedDir.appendingPathComponent("project.podcaststudio"))) as! [String: Any]
+        assert((cManifest["studioVersion"] as? String) == "4.0.0")
+        let savedGroups = cManifest["collapsedTrackGroups"] as? [[String: Any]]
+        assert(savedGroups?.count == 1 && (savedGroups?[0]["id"] as? String) == "ctg_1")
+        let cLoaded = try ProjectStore.load(url: collapsedDir)
+        let cLoadedProj = cLoaded["project"] as! [String: Any]
+        let loadedGroups = cLoadedProj["collapsedTrackGroups"] as? [[String: Any]]
+        assert(loadedGroups?.count == 1 && (loadedGroups?[0]["name"] as? String) == "Alice + Bob")
+        assert((loadedGroups?[0]["trackIds"] as? [Int]) == [0, 1])
+        assert(((loadedGroups?[0]["volumeRegions"] as? [[String: Any]])?.count) == 1)
+        let cHistLines = try String(contentsOf: collapsedDir.appendingPathComponent("history.jsonl"), encoding: .utf8)
+            .split(separator: "\n", omittingEmptySubsequences: true)
+        let cHistObj = try JSONSerialization.jsonObject(with: Data(cHistLines[0].utf8)) as! [String: Any]
+        let cHistState = cHistObj["state"] as? [String: Any]
+        assert(((cHistState?["collapsedTrackGroups"] as? [[String: Any]])?.count) == 1, "Milestone history snapshot must persist collapsedTrackGroups")
+
+        print("PASS: ProjectStore directory structure, renamed manifests, relative/parent path resolution, relinking, Save As safety, cloud transcript warnings, stale processedPath self-healing, sub-sample sliver sanitization, fragmented history compaction, recent list, legacy load, split-stereo persistence/relink, and v4.0.0 collapsedTrackGroups.")
     }
 }

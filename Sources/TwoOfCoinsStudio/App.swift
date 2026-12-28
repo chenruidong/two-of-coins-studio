@@ -57,7 +57,7 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var documentTitle: String?
     private let saveQueue = DispatchQueue(label: "com.twoofcoins.studio.save", qos: .utility)
     private var saveGeneration: UInt64 = 0
-    private var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.9.0" }
+    private var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.0.0" }
     private static let hideExportAckDefaultsKey = "studio.hideExportAckPrompt"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -899,6 +899,66 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 trackSpecs[id] = (role, sourceId, syncOffset)
             }
             allowedTracks = parsedTracks
+        }
+        if let rawGroups = project["collapsedTrackGroups"] {
+            guard let groups = rawGroups as? [[String: Any]], groups.count <= 16 else {
+                throw invalid("track configuration")
+            }
+            var seenGroupIds = Set<String>()
+            var usedCollapsedTracks = Set<Int>()
+            for group in groups {
+                guard let gid = group["id"] as? String, !gid.isEmpty, !seenGroupIds.contains(gid),
+                      group["name"] is String,
+                      let rawTrackIds = group["trackIds"] as? [Any], (2...32).contains(rawTrackIds.count) else {
+                    throw invalid("track configuration")
+                }
+                seenGroupIds.insert(gid)
+                var localSet = Set<Int>()
+                for rawTid in rawTrackIds {
+                    guard let tidNum = number(rawTid), tidNum.isFinite, floor(tidNum) == tidNum else {
+                        throw invalid("track configuration")
+                    }
+                    let tid = Int(tidNum)
+                    guard allowedTracks.contains(tid), !localSet.contains(tid), !usedCollapsedTracks.contains(tid),
+                          trackSpecs[tid]?.role != "reference" else {
+                        throw invalid("track configuration")
+                    }
+                    localSet.insert(tid)
+                    usedCollapsedTracks.insert(tid)
+                }
+                if let colorVal = group["color"], !(colorVal is String) {
+                    throw invalid("track configuration")
+                }
+                if let mutedVal = group["muted"] {
+                    guard let flag = mutedVal as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else {
+                        throw invalid("track configuration")
+                    }
+                }
+                if let gainVal = group["gain"] {
+                    guard let g = number(gainVal), g.isFinite, (0.0...4.0).contains(g) else {
+                        throw invalid("track configuration")
+                    }
+                }
+                if let regionsVal = group["volumeRegions"] {
+                    guard let regions = regionsVal as? [[String: Any]], regions.count <= 500 else {
+                        throw invalid("track configuration")
+                    }
+                    var regIds = Set<String>()
+                    for reg in regions {
+                        guard let rid = reg["id"] as? String, !rid.isEmpty, !regIds.contains(rid),
+                              let rs = number(reg["start"]), let re = number(reg["end"]), let rg = number(reg["gain"]),
+                              rs.isFinite, re.isFinite, rg.isFinite, rs >= 0, re > rs + 0.000001, (0.0...4.0).contains(rg) else {
+                            throw invalid("track configuration")
+                        }
+                        if let rampVal = reg["ramp"] {
+                            guard let ramp = number(rampVal), ramp.isFinite, (0.005...1.0).contains(ramp) else {
+                                throw invalid("track configuration")
+                            }
+                        }
+                        regIds.insert(rid)
+                    }
+                }
+            }
         }
         let isSyncLocked = (project["mode"] as? String == "multispeaker") && ((project["sync"] as? [String: Any])?["locked"] as? Bool == true)
         var parsedClips = [(clip: StudioClip, manualPosition: Bool)]()
