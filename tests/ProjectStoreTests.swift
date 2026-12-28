@@ -435,7 +435,7 @@ import Foundation
         assert((stereoRelinkRes["relinkedCount"] as? Int) == 2, "Selecting one stereo file must relink both L and R sources")
 
         // 11. v4.0.0 collapsedTrackGroups persists in manifest & milestone history and round-trips cleanly
-        assert(ProjectStore.studioVersion == "4.0.1", "Expected studioVersion 4.0.1, got \(ProjectStore.studioVersion)")
+        assert(ProjectStore.studioVersion == "4.0.2", "Expected studioVersion 4.0.2, got \(ProjectStore.studioVersion)")
         let collapsedDir = root.appendingPathComponent("collapsed-proj", isDirectory: true)
         var collapsedProj = project
         collapsedProj["collapsedTrackGroups"] = [[
@@ -454,7 +454,7 @@ import Foundation
         )
         assert((cSave["historyCount"] as? Int) == 1)
         let cManifest = try JSONSerialization.jsonObject(with: Data(contentsOf: collapsedDir.appendingPathComponent("project.podcaststudio"))) as! [String: Any]
-        assert((cManifest["studioVersion"] as? String) == "4.0.1")
+        assert((cManifest["studioVersion"] as? String) == "4.0.2")
         let savedGroups = cManifest["collapsedTrackGroups"] as? [[String: Any]]
         assert(savedGroups?.count == 1 && (savedGroups?[0]["id"] as? String) == "ctg_1")
         let cLoaded = try ProjectStore.load(url: collapsedDir)

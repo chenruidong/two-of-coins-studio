@@ -641,12 +641,12 @@ button.danger:hover:enabled{background:#a6443b;color:#fff}
 .lane.combined-lane .clip{background:linear-gradient(180deg,#2c454e,#22363d);border-color:#5d9dad}
 .lane.combined-lane .clip.muted{opacity:.42;filter:saturate(.45)}
 .lane.combined-lane .clip.starred{background:linear-gradient(180deg,#642428,#47191d);border-color:#eb5e5e}
-.lane.combined-lane .clip canvas,.tracks-container.multispeaker .lane.combined-lane .clip canvas{top:26px;height:64px}
-.lane.combined-lane .edge-handle{top:27px;height:60px;bottom:auto}
-.lane.combined-lane .edge-handle.left{top:27px;height:29px;bottom:auto}
-.lane.combined-lane .edge-handle.right{top:58px;height:29px;bottom:auto}
-.lane.combined-lane .fade-region{top:25px;height:64px;bottom:auto}
-.lane.combined-lane .fade-label{top:70px;bottom:auto}
+.lane.combined-lane .clip canvas,.tracks-container.multispeaker .lane.combined-lane .clip canvas{top:26px;height:var(--wave-h,64px)}
+.lane.combined-lane .edge-handle{top:27px;height:calc(var(--wave-h,64px) - 4px);bottom:auto}
+.lane.combined-lane .edge-handle.left{top:27px;height:calc(var(--wave-h,64px) / 2 - 3px);bottom:auto}
+.lane.combined-lane .edge-handle.right{top:calc(27px + var(--wave-h,64px) / 2);height:calc(var(--wave-h,64px) / 2 - 3px);bottom:auto}
+.lane.combined-lane .fade-region{top:25px;height:var(--wave-h,64px);bottom:auto}
+.lane.combined-lane .fade-label{top:calc(6px + var(--wave-h,64px));bottom:auto}
 .clip-caption-multi{position:absolute;left:0;right:0;bottom:0;display:flex;flex-direction:column;background:#111f24b8;overflow:hidden}
 .clip-caption-row{position:relative;height:36px;line-height:36px;font-size:16px;font-weight:500;color:#d6ebf1;white-space:nowrap;overflow:hidden;border-top:1px solid rgba(255,255,255,.08)}
 .clip-caption-row:first-child{border-top:0}
@@ -765,3 +765,15 @@ body.platform-ipad{display:flex;flex-direction:column;height:100dvh}
   .platform-ipad .speed-control{min-width:auto}
   .platform-ipad #rate{width:84px}
 }
+
+/* v4.0.2: Spacious / full-screen centered track stage with floating top controls */
+.editor.spacious-layout .cloud-sync-banner,.editor.spacious-layout .ipad-local-audio-banner{order:0}
+.editor.spacious-layout .selection-bar{order:1;margin:12px 18px 4px;padding:8px 14px;background:rgba(33,40,44,.88);border:1px solid #3c4b53;border-radius:10px;box-shadow:0 4px 18px rgba(0,0,0,.24);z-index:11}
+.editor.spacious-layout .selection-bar .zoom-readout{bottom:auto;top:calc(100% + 9px)}
+.editor.spacious-layout .selection-bar .zoom-readout::after{top:auto;bottom:100%;border-top-color:transparent;border-bottom-color:var(--cyan)}
+.editor.spacious-layout .clip-effects,.editor.spacious-layout .local-volume-bar{order:2;position:absolute;left:18px;right:18px;top:var(--top-float-y,68px);margin:0;z-index:12;box-shadow:0 8px 24px rgba(0,0,0,.38);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
+.editor.spacious-layout .tracks-container{order:3;flex:0 0 auto;margin-top:auto;margin-bottom:0;overflow-y:visible}
+.editor.spacious-layout .timeline-hscroll-wrap{order:4;margin-top:8px;margin-bottom:auto}
+.editor.spacious-layout .transport{order:6;margin-top:0}
+.platform-ipad .editor.spacious-layout .selection-bar{margin:10px 12px 4px;padding:7px 12px}
+.platform-ipad .editor.spacious-layout .clip-effects,.platform-ipad .editor.spacious-layout .local-volume-bar{left:12px;right:12px}

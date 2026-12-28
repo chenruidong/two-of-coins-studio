@@ -17,6 +17,7 @@ let appPlatform='macOS',appDeviceName='',appCapabilities={transcription:true,clo
 let cloudRootInfo=null,isCloudProject=false,currentCloudSync=null,currentProjectKey='',currentLocalMedia=null,cloudConflicts=[],pendingCloudUpdate=null;
 let ipadTouchMode='pan',touchHoldSelectTimer=null,touchLongPressTimer=null,touchLongPressFired=false,pinchState=null,touchPanMomentumRaf=null;
 const TOUCH_HOLD_SELECT_MS=240,TOUCH_CONTEXT_MENU_MS=780,TOUCH_PAN_SLOP_PX=10;
+let spaciousLayoutState={active:false,bonusByKey:new Map()};
 function isIPad(){return appPlatform==='iPadOS';}
 function canTranscribe(){return appCapabilities.transcription!==false;}
 function triggerHaptic(style='light'){if(isNative&&isIPad())native('haptic',{style}).catch(()=>{});}
@@ -510,7 +511,7 @@ function buildCollapsedGroupLane(group,multi){
     captionRowHeight
   };
 }
-function visualLanes(){
+function baseVisualLanes(){
   const tracks=tracksList();
   const multi=C.isMultiSpeaker(project);
   const emittedGroups=new Set();
@@ -542,6 +543,65 @@ function visualLanes(){
     }
   }
   return lanes;
+}
+function updateSpaciousTopFloatOffset(){
+  const editor=document.querySelector?.('.editor');
+  if(!editor||!spaciousLayoutState.active)return;
+  const selBar=document.querySelector?.('.selection-bar');
+  const selBottom=(Number.isFinite(selBar?.offsetTop)&&Number.isFinite(selBar?.offsetHeight)&&selBar.offsetHeight>0)
+    ?(selBar.offsetTop+selBar.offsetHeight+8)
+    :68;
+  const y=Math.max(54,Math.round(selBottom));
+  if(editor.style?.setProperty)editor.style.setProperty('--top-float-y',y+'px');
+  else if(editor.style)editor.style['--top-float-y']=y+'px';
+}
+function computeSpaciousLayout(baseLanes,gap){
+  const empty={active:false,bonusByKey:new Map()};
+  if(!project.sources.length&&!project.clips.length)return empty;
+  const editor=document.querySelector?.('.editor');
+  const editorH=Number(editor?.clientHeight)||0;
+  if(editorH<640)return empty;
+  const transportH=Number(document.querySelector?.('.transport')?.offsetHeight)||(isIPad()?96:116);
+  const selBar=document.querySelector?.('.selection-bar');
+  const selBarH=(Number(selBar?.offsetHeight)||48)+20;
+  const cloudBanner=$('cloudSyncBanner'),ipadBanner=$('ipadLocalAudioBanner');
+  const bannersH=(cloudBanner&&!cloudBanner.hidden?(Number(cloudBanner.offsetHeight)||44)+10:0)
+    +(ipadBanner&&!ipadBanner.hidden?(Number(ipadBanner.offsetHeight)||44)+10:0);
+  const hScrollH=(Number($('timelineHScrollWrap')?.offsetHeight)||(isIPad()?30:22))+10;
+  const usableStageH=editorH-transportH-selBarH-bannersH-hScrollH;
+  const baseTimelineH=32+baseLanes.reduce((sum,l)=>sum+l.height+gap,0);
+  const rawSpare=usableStageH-baseTimelineH;
+  const expandable=baseLanes.filter(l=>!l.collapsed);
+  if(!expandable.length||rawSpare<150)return empty;
+  const maxTotalBoost=expandable.length===1?116:(expandable.length===2?104:84);
+  const totalExtra=Math.max(0,Math.min(maxTotalBoost,Math.floor((rawSpare-130)*0.45)));
+  const weights=expandable.map(l=>(l.kind==='track'&&l.track?.role==='music')?0.35:1);
+  const totalWeight=weights.reduce((a,b)=>a+b,0)||1;
+  const bonusByKey=new Map();
+  expandable.forEach((l,i)=>{
+    const perLaneCap=(l.kind==='track'&&l.track?.role==='music')?40:(expandable.length===1?116:58);
+    const bonus=Math.max(0,Math.min(perLaneCap,Math.round(totalExtra*(weights[i]/totalWeight))));
+    if(bonus>0)bonusByKey.set(l.laneKey,bonus);
+  });
+  return {active:true,bonusByKey};
+}
+function syncSpaciousLayout(){
+  const multi=C.isMultiSpeaker(project),gap=multi?12:14;
+  const baseLanes=baseVisualLanes();
+  const next=computeSpaciousLayout(baseLanes,gap);
+  spaciousLayoutState=next;
+  const editor=document.querySelector?.('.editor');
+  editor?.classList?.toggle?.('spacious-layout',next.active);
+  if(next.active)updateSpaciousTopFloatOffset();
+}
+function visualLanes(){
+  const lanes=baseVisualLanes();
+  if(!spaciousLayoutState.active||!spaciousLayoutState.bonusByKey.size)return lanes;
+  return lanes.map(l=>{
+    const bonus=spaciousLayoutState.bonusByKey.get(l.laneKey)||0;
+    if(!bonus)return l;
+    return {...l,height:l.height+bonus,labelHeight:l.labelHeight+bonus,waveHeight:l.waveHeight+bonus};
+  });
 }
 function syncEditOptions(){const tracks=tracksList();return {validTracks:C.validTrackIds(project),lockedTracks:new Set(tracks.filter(t=>C.isSyncedTrack(project,t.id)).map(t=>t.id)),freeTracks:new Set(tracks.filter(t=>t.role==='music').map(t=>t.id))};}
 function laneMetrics(trackOrKey){
@@ -589,9 +649,9 @@ function renderTrackLabels(tracks,multi){
   const labelSig=JSON.stringify(lanes.map(l=>{
     if(l.kind==='collapsed-group'){
       const g=l.group;
-      return {kind:'group',id:g.id,name:g.name,trackIds:g.trackIds,colors:l.memberTracks.map(t=>t.color),muted:!!g.muted,monSolo:monitorOf(l.laneKey).solo,collapsed:l.collapsed,locked:l.memberTracks.some(t=>C.isSyncedTrack(project,t.id)),local:localVol?.groupId===g.id,active:l.laneKey===activeLaneKey,sel:selectedTracks.has(l.laneKey)};
+      return {kind:'group',id:g.id,name:g.name,trackIds:g.trackIds,colors:l.memberTracks.map(t=>t.color),muted:!!g.muted,monSolo:monitorOf(l.laneKey).solo,collapsed:l.collapsed,height:l.labelHeight,locked:l.memberTracks.some(t=>C.isSyncedTrack(project,t.id)),local:localVol?.groupId===g.id,active:l.laneKey===activeLaneKey,sel:selectedTracks.has(l.laneKey)};
     }
-    return {kind:'track',id:l.track.id,name:l.track.name,role:l.track.role,color:l.track.color,muted:!!l.track.muted,monSolo:monitorOf(l.track.id).solo,collapsed:l.collapsed,locked:C.isSyncedTrack(project,l.track.id),local:localVol?.trackId===l.track.id,active:l.laneKey===activeLaneKey,sel:selectedTracks.has(l.laneKey)};
+    return {kind:'track',id:l.track.id,name:l.track.name,role:l.track.role,color:l.track.color,muted:!!l.track.muted,monSolo:monitorOf(l.track.id).solo,collapsed:l.collapsed,height:l.labelHeight,locked:C.isSyncedTrack(project,l.track.id),local:localVol?.trackId===l.track.id,active:l.laneKey===activeLaneKey,sel:selectedTracks.has(l.laneKey)};
   }))+':'+multi+':'+displayLanguage+':'+selTrackSig+':'+Boolean(project.review);
   if(labelSig===renderedLabelsSignature){
     for(const l of lanes){
@@ -669,6 +729,7 @@ function renderTrackLabels(tracks,multi){
   }).join('');
 }
 function renderTracksLayout(){
+  syncSpaciousLayout();
   const multi=C.isMultiSpeaker(project),tracks=tracksList(),lanes=visualLanes();
   const visibleTracks=tracks.filter(t=>t.role!=='reference');
   if(!lanes.some(l=>l.laneKey===activeLaneKey)){
@@ -678,9 +739,9 @@ function renderTracksLayout(){
       activeTrack=fallback.kind==='collapsed-group'?fallback.group.trackIds[0]:fallback.id;
     }
   }
-  const sig=(multi?'multi:':'single:')+JSON.stringify(lanes.map(l=>{
-    if(l.kind==='collapsed-group')return {kind:'group',id:l.groupId,trackIds:l.group.trackIds,name:l.group.name,muted:!!l.group.muted,collapsed:l.collapsed,height:l.height};
-    return {kind:'track',id:l.track.id,name:l.track.name,role:l.track.role,color:l.track.color,muted:!!l.track.muted,collapsed:l.collapsed,locked:C.isSyncedTrack(project,l.track.id)};
+  const sig=(multi?'multi:':'single:')+(spaciousLayoutState.active?'spacious:':'compact:')+JSON.stringify(lanes.map(l=>{
+    if(l.kind==='collapsed-group')return {kind:'group',id:l.groupId,trackIds:l.group.trackIds,name:l.group.name,muted:!!l.group.muted,collapsed:l.collapsed,height:l.height,waveHeight:l.waveHeight};
+    return {kind:'track',id:l.track.id,name:l.track.name,role:l.track.role,color:l.track.color,muted:!!l.track.muted,collapsed:l.collapsed,height:l.height,waveHeight:l.waveHeight,locked:C.isSyncedTrack(project,l.track.id)};
   }));
   const tc=document.querySelector?.('.tracks-container');if(tc)tc.classList.toggle('multispeaker',multi);
   renderTrackLabels(visibleTracks,multi);
@@ -715,11 +776,14 @@ function renderTracksLayout(){
       lane.className='lane'+(t.role==='music'?' music-lane':'')+(l.collapsed?' collapsed-lane':'')+(t.muted?' muted-lane':'')+(l.laneKey===activeLaneKey?' active-track':'');
       lane.dataset.track=String(t.id);
       lane.dataset.laneKey=l.laneKey;
-      if(l.collapsed)lane.style.height=l.height+'px';
+      if(l.collapsed||spaciousLayoutState.active)lane.style.height=l.height+'px';
     }
+    if(lane.style?.setProperty)lane.style.setProperty('--wave-h',l.waveHeight+'px');
+    else if(lane.style)lane.style['--wave-h']=l.waveHeight+'px';
     timeline.insertBefore?.(lane,$('insertionMarker'));
   }
   timeline.style.height=Math.max(120,32+lanes.reduce((sum,l)=>sum+l.height+gap,0))+'px';
+  if(spaciousLayoutState.active)updateSpaciousTopFloatOffset();
 }
 let controlInputs;
 function renderControls(selectionUpdate=false){
@@ -2589,6 +2653,7 @@ function updateSelection(){
   highlightedKeys=new Set(selected);
   if(!drag?.changes)renderControls(true);
   else renderIPadToolbar();
+  updateSpaciousTopFloatOffset();
 }
 function selectionBounds(){
   let bounds=null;
@@ -4148,6 +4213,7 @@ function updateLocalVolumeUI(){
   if(isGroup&&!grp){localVol=null;bar.hidden=true;overlay.hidden=true;return;}
   const lm=laneMetrics(isGroup?('group:'+localVol.groupId):localVol.trackId);
   bar.hidden=false;
+  updateSpaciousTopFloatOffset();
   $('localVolTrackName').textContent=isGroup?grp.name:(C.isMultiSpeaker(project)?(tMeta?.name||''):L(tMeta?.name||'Voice'));
   $('localVolStart').value=localVol.start.toFixed(2);
   $('localVolEnd').value=localVol.end.toFixed(2);
@@ -6520,6 +6586,17 @@ document.addEventListener('keydown',e=>{
  else if(e.key==='Escape'){hideZoomReadout();if(!$('cutTimingNotice').hidden)clearTimingNotice();if(!$('wordContextMenu').hidden||($('sourceContextMenu')&&!$('sourceContextMenu').hidden)||($('segmentContextMenu')&&!$('segmentContextMenu').hidden)||($('trackContextMenu')&&!$('trackContextMenu').hidden)){e.preventDefault();closeWordContextMenu();closeSourceContextMenu();closeSegmentContextMenu();closeTrackContextMenu();return;}cancelPendingLaneClick();stop();cancelDrag();selectedTracks.clear();clearSelection();renderedLabelsSignature='';renderTimeline();renderTranscript();}
 });
 window.addEventListener('resize',()=>{closeWordContextMenu();closeSourceContextMenu();closeSegmentContextMenu();closeTrackContextMenu();if($('zoomReadout')&&!$('zoomReadout').hidden)updateZoomReadout();renderTimeline();drawReviewWave();});
+if(typeof ResizeObserver==='function'){
+  const editorNode=document.querySelector?.('.editor');
+  if(editorNode){
+    let lastObservedH=editorNode.clientHeight||0;
+    new ResizeObserver(()=>{
+      const h=editorNode.clientHeight||0;
+      if(Math.abs(h-lastObservedH)>=2){lastObservedH=h;renderTimeline();}
+      else updateSpaciousTopFloatOffset();
+    }).observe(editorNode);
+  }
+}
 window.addEventListener('blur',()=>{selectingText=false;endHScrollDrag();closeWordContextMenu();closeSourceContextMenu();closeSegmentContextMenu();closeTrackContextMenu();hideZoomReadout();});
 closeWordContextMenu();
 closeSourceContextMenu();
@@ -6785,6 +6862,7 @@ function renderCloudSyncBanner(){
     if($('cloudSyncBannerText'))ui($('cloudSyncBannerText'),'iCloud sync conflict detected between Mac and iPad. Review to keep your edits.');
     if($('cloudSyncReloadBtn'))$('cloudSyncReloadBtn').hidden=true;
     if($('cloudSyncResolveBtn'))$('cloudSyncResolveBtn').hidden=false;
+    updateSpaciousTopFloatOffset();
     return;
   }
   if(pendingCloudUpdate){
@@ -6794,20 +6872,23 @@ function renderCloudSyncBanner(){
     if($('cloudSyncBannerText'))$('cloudSyncBannerText').textContent=L(`Newer edits synced from ${dev}.`);
     if($('cloudSyncReloadBtn'))$('cloudSyncReloadBtn').hidden=false;
     if($('cloudSyncResolveBtn'))$('cloudSyncResolveBtn').hidden=true;
+    updateSpaciousTopFloatOffset();
     return;
   }
   banner.hidden=true;
+  updateSpaciousTopFloatOffset();
 }
 function renderIPadLocalAudioBanner(){
   const banner=$('ipadLocalAudioBanner');
   if(!banner)return;
   const show=isIPad()&&project.sources.length>0&&missingSourceIds.size>0;
   banner.hidden=!show;
-  if(!show)return;
+  if(!show){updateSpaciousTopFloatOffset();return;}
   const total=project.sources.length,ready=Math.max(0,total-missingSourceIds.size);
   if($('ipadLocalAudioText')){
     $('ipadLocalAudioText').textContent=L(`Save local source audio copies on this iPad (${ready}/${total} ready) — edits sync over iCloud.`);
   }
+  updateSpaciousTopFloatOffset();
 }
 function handleRemoteCloudSyncUpdate(info){
   if(!info)return;
