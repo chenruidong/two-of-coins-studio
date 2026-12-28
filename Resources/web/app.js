@@ -1162,6 +1162,10 @@ function renderControls(selectionUpdate=false){
   const canInPlace=!singleTrack&&tracksList().some(t=>t.role==='speaker'&&present.has(t.id));
   $('collapseDeadAir').hidden=!syncLocked;
   $('collapseDeadAir').disabled=busy||reviewing||!syncLocked;
+  if($('collapseDeadAirIncludeMuted')){
+    $('collapseDeadAirIncludeMuted').hidden=!syncLocked;
+    $('collapseDeadAirIncludeMuted').disabled=busy||reviewing||!syncLocked;
+  }
   if($('silenceInPlacePanel'))$('silenceInPlacePanel').hidden=!(syncLocked||canInPlace);
   if($('removeSilenceInPlaceBtn'))$('removeSilenceInPlaceBtn').disabled=busy||reviewing||!canInPlace;
   const canBleed=C.canSuppressMicBleed(project);
@@ -3976,19 +3980,33 @@ function deleteSelectedSegments(clipIds=selectedClipIds()){
   }catch(e){fail(e);}
 }
 function deleteSelectedSegment(){deleteSelectedSegments(selectedClipIds());}
-function collapseDeadAir(){
+function collapseDeadAir({includeMuted=false}={}){
   if(busy||arrangementBlocked()||!C.isSyncLocked(project))return;
   try{
-    const spans=C.findCollapsibleEditGaps(project);
-    if(!spans.length){toast('No collapsible dead air found across all speakers.');return;}
+    const spans=C.findCollapsibleEditGaps(project,{includeMuted});
+    if(!spans.length){
+      toast(includeMuted
+        ? 'No collapsible dead air (including muted) found across all speakers.'
+        : 'No collapsible dead air found across all speakers.');
+      return;
+    }
     const totalSec=spans.reduce((sum,s)=>sum+(s.end-s.start),0);
     const next=C.collapseSyncedRanges(project,spans);
-    checkpoint('collapse_dead_air',`Collapsed ${spans.length} dead-air gap${spans.length===1?'':'s'} (${totalSec.toFixed(1)}s)`,{count:spans.length,seconds:totalSec});
+    checkpoint(
+      'collapse_dead_air',
+      includeMuted
+        ? `Collapsed ${spans.length} dead-air gap${spans.length===1?'':'s'} including muted (${totalSec.toFixed(1)}s)`
+        : `Collapsed ${spans.length} dead-air gap${spans.length===1?'':'s'} (${totalSec.toFixed(1)}s)`,
+      {count:spans.length,seconds:totalSec,includeMuted}
+    );
     project=next;changed();
-    toast(`Collapsed ${spans.length} dead-air gap${spans.length===1?'':'s'} (${totalSec.toFixed(1)}s). ⌘Z to undo.`);
+    toast(includeMuted
+      ? `Collapsed ${spans.length} dead-air gap${spans.length===1?'':'s'} including muted (${totalSec.toFixed(1)}s). ⌘Z to undo.`
+      : `Collapsed ${spans.length} dead-air gap${spans.length===1?'':'s'} (${totalSec.toFixed(1)}s). ⌘Z to undo.`);
   }catch(e){fail(e);}
 }
-$('collapseDeadAir').onclick=collapseDeadAir;
+$('collapseDeadAir').onclick=()=>collapseDeadAir({includeMuted:false});
+if($('collapseDeadAirIncludeMuted'))$('collapseDeadAirIncludeMuted').onclick=()=>collapseDeadAir({includeMuted:true});
 function removeSingleTrackSilence(){
   if(busy||arrangementBlocked()||!C.isSingleTrackProject(project))return;
   const thresholdDb=Number($('silenceThresholdDb')?.value);

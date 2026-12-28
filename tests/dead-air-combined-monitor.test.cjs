@@ -452,3 +452,153 @@ test('Zoom reference track is hidden from timeline, all tracks collapse/expand v
   const scrollRange = ui.el('timelineScroll').scrollLeft;
   near(28 * scaleRange - scrollRange, 400, 1e-3, 'Zooming when selected range is off-screen should center its midpoint');
 });
+
+test('findCollapsibleEditGaps: except muted preserves muted segments while includeMuted collapses all-muted and empty+muted dead air without stubs', () => {
+  let p = make3SpeakerFixture({ withMusic: true });
+  // 1) [5, 6]: ALL 3 channels muted -> dead air only when includeMuted: true
+  p = core.muteProjectRanges(p, [
+    { start: 5.0, end: 6.0, track: 0 },
+    { start: 5.0, end: 6.0, track: 1 },
+    { start: 5.0, end: 6.0, track: 2 }
+  ]).project;
+  // 2) [12, 13]: ALL 3 channels muted, BUT transition music covers [10.5, 15.0] -> protected in BOTH modes
+  p = core.muteProjectRanges(p, [
+    { start: 12.0, end: 13.0, track: 0 },
+    { start: 12.0, end: 13.0, track: 1 },
+    { start: 12.0, end: 13.0, track: 2 }
+  ]).project;
+  // 3) [18, 19]: Alice muted while Carol speaks [18.1, 18.9] -> Carol speech protected in BOTH modes
+  p = core.muteProjectRanges(p, [{ start: 18.0, end: 19.0, track: 0 }]).project;
+  // 4) [20, 21]: Alice empty (deleted), Bob muted, Carol quiet -> preserved when except muted, collapsed when includeMuted
+  p = core.muteProjectRanges(p, [{ start: 20.0, end: 21.0, track: 1 }]).project;
+  p = { ...p, clips: core.deleteProjectRanges(p, [{ start: 20.0, end: 21.0, track: 0 }]) };
+  // 5) [24, 25]: Alice muted, Bob & Carol quiet unmuted -> preserved when except muted, collapsed when includeMuted
+  p = core.muteProjectRanges(p, [{ start: 24.0, end: 25.0, track: 0 }]).project;
+  // 6) [35, 36]: actual empty space on Alice, Bob & Carol quiet unmuted -> collapsed in BOTH modes
+  p = { ...p, clips: core.deleteProjectRanges(p, [{ start: 35.0, end: 36.0, track: 0 }]) };
+  core.validate(p);
+
+  // Mode 1: except muted (default) -> ONLY [35, 36]; muted spans [5,6], [20,21], [24,25] stay intact!
+  const exceptMutedGaps = core.findCollapsibleEditGaps(p);
+  assert.equal(exceptMutedGaps.length, 1, `Expected only [35,36] in except-muted mode, got ${JSON.stringify(exceptMutedGaps)}`);
+  near(exceptMutedGaps[0].start, 35.0, 1e-3);
+  near(exceptMutedGaps[0].end, 36.0, 1e-3);
+
+  // Mode 2: include muted -> collapses [5,6], [20,21], [24,25], [35,36], while protecting music [10.5,15], Carol [18.1,18.9], and natural pauses
+  const includeMutedGaps = core.findCollapsibleEditGaps(p, { includeMuted: true });
+  assert.ok(includeMutedGaps.some(g => Math.abs(g.start - 5.0) < 0.01 && Math.abs(g.end - 6.0) < 0.01), `Expected [5,6] in ${JSON.stringify(includeMutedGaps)}`);
+  assert.ok(includeMutedGaps.some(g => Math.abs(g.start - 20.0) < 0.01 && Math.abs(g.end - 21.0) < 0.01), `Expected [20,21] in ${JSON.stringify(includeMutedGaps)}`);
+  assert.ok(includeMutedGaps.some(g => Math.abs(g.start - 24.0) < 0.01 && Math.abs(g.end - 25.0) < 0.01), `Expected [24,25] in ${JSON.stringify(includeMutedGaps)}`);
+  assert.ok(includeMutedGaps.some(g => Math.abs(g.start - 35.0) < 0.01 && Math.abs(g.end - 36.0) < 0.01), `Expected [35,36] in ${JSON.stringify(includeMutedGaps)}`);
+  assert.equal(includeMutedGaps.some(g => g.end > 10.5 && g.start < 15.0), false, 'Music must stay protected in includeMuted mode');
+  assert.equal(includeMutedGaps.some(g => g.end > 18.07 && g.start < 18.93), false, 'Carol speech must stay protected in includeMuted mode');
+  assert.equal(includeMutedGaps.some(g => g.end > 7.0 && g.start < 10.0), false, 'Natural unmuted pause must not be collapsed');
+
+  const collapsed = core.collapseSyncedRanges(p, includeMutedGaps);
+  assert.doesNotThrow(() => core.validate(collapsed));
+  assert.deepEqual(core.findCollapsibleEditGaps(collapsed, { includeMuted: true }), []);
+
+  // Adjacent unmuted word right next to a muted segment must not leave 30ms muted stubs
+  let adj = make3SpeakerFixture();
+  // Alice has word "Hello" [1.0, 2.0]; mute [2.0, 2.5] on all channels (Bob starts at 2.5)
+  adj = core.muteProjectRanges(adj, [
+    { start: 2.0, end: 2.5, track: 0 },
+    { start: 2.0, end: 2.5, track: 1 },
+    { start: 2.0, end: 2.5, track: 2 }
+  ]).project;
+  const adjGaps = core.findCollapsibleEditGaps(adj, { includeMuted: true });
+  assert.equal(adjGaps.length, 1);
+  near(adjGaps[0].start, 2.0, 1e-6);
+  near(adjGaps[0].end, 2.5, 1e-6);
+  const adjCollapsed = core.collapseSyncedRanges(adj, adjGaps);
+  assert.equal(adjCollapsed.clips.some(c => c.muted), false, 'No residual muted stubs left next to adjacent word');
+});
+
+test('Collapsed track group muted segment is preserved by except muted and removed by include muted', () => {
+  let p = make3SpeakerFixture();
+  // Collapse Alice (0), Bob (1), and Carol (2) into one unified track group
+  const res = core.collapseTrackGroup(p, [0, 1, 2]);
+  p = res.project;
+  const gid = res.groupId;
+  // Mute [5.0, 6.0] via collapsed track segment API (mutes all underlying channels)
+  p = core.setCollapsedGroupSegmentsMuted(p, gid, [{ start: 5.0, end: 6.0 }], true).project;
+  core.validate(p);
+
+  assert.deepEqual(core.findCollapsibleEditGaps(p), [], 'Except muted keeps collapsed-track muted segment');
+  const spans = core.findCollapsibleEditGaps(p, { includeMuted: true });
+  assert.equal(spans.length, 1);
+  near(spans[0].start, 5.0, 1e-3);
+  near(spans[0].end, 6.0, 1e-3);
+
+  const collapsed = core.collapseSyncedRanges(p, spans);
+  assert.doesNotThrow(() => core.validate(collapsed));
+  assert.equal(collapsed.clips.some(c => c.muted), false);
+  const expanded = core.expandTrackGroup(collapsed, gid).project;
+  assert.doesNotThrow(() => core.validate(expanded));
+  near(core.duration(expanded), 39.0, 1e-3);
+});
+
+test('GUI: Collapse dead air (include muted) button sits below except muted, collapses muted dead air, undoes, and has Chinese i18n', () => {
+  // Check sidebar placement: collapseDeadAir -> collapseDeadAirIncludeMuted -> silenceInPlacePanel
+  const asideMatch = indexHtml.match(/<aside class="library">([\s\S]*?)<\/aside>/);
+  assert.ok(asideMatch, 'Left library aside exists');
+  const libHtml = asideMatch[1];
+  const exceptPos = libHtml.indexOf('id="collapseDeadAir"');
+  const includePos = libHtml.indexOf('id="collapseDeadAirIncludeMuted"');
+  const inPlacePos = libHtml.indexOf('id="silenceInPlacePanel"');
+  assert.ok(exceptPos >= 0 && includePos > exceptPos && inPlacePos > includePos,
+    'collapseDeadAirIncludeMuted must be placed directly below collapseDeadAir and before silenceInPlacePanel');
+  assert.match(libHtml, /id="collapseDeadAir"[\s\S]*?Collapse dead air \(except muted\)/);
+  assert.match(libHtml, /id="collapseDeadAirIncludeMuted"[\s\S]*?Collapse dead air \(include muted\)/);
+
+  // Fixture with 1s empty gap at [35, 36] and 1s all-muted segment at [5, 6]
+  let fixture = make3SpeakerFixture();
+  fixture = core.muteProjectRanges(fixture, [
+    { start: 5.0, end: 6.0, track: 0 },
+    { start: 5.0, end: 6.0, track: 1 },
+    { start: 5.0, end: 6.0, track: 2 }
+  ]).project;
+  fixture = { ...fixture, clips: core.deleteProjectRanges(fixture, [{ start: 35.0, end: 36.0, track: 0 }]) };
+
+  const ui = createGuiHarness(fixture);
+  assert.equal(ui.el('collapseDeadAir').hidden, false);
+  assert.equal(ui.el('collapseDeadAir').disabled, false);
+  assert.equal(ui.el('collapseDeadAirIncludeMuted').hidden, false);
+  assert.equal(ui.el('collapseDeadAirIncludeMuted').disabled, false);
+
+  const initialDur = core.duration(ui.project());
+
+  // 1. Clicking "except muted" collapses ONLY the empty [35, 36] gap, leaving muted [5, 6] intact
+  ui.click('collapseDeadAir');
+  near(core.duration(ui.project()), initialDur - 1.0, 1e-3);
+  assert.equal(ui.project().clips.filter(c => c.muted).length, 3, 'All 3 muted segments at [5,6] preserved');
+  assert.match(ui.el('toast').textContent, /Collapsed 1 dead-air gap \(1\.0s\)/);
+
+  // Clicking "except muted" again finds nothing
+  ui.click('collapseDeadAir');
+  assert.equal(ui.el('toast').textContent, 'No collapsible dead air found across all speakers.');
+
+  // 2. Clicking "include muted" collapses the all-muted [5, 6] segment
+  ui.click('collapseDeadAirIncludeMuted');
+  near(core.duration(ui.project()), initialDur - 2.0, 1e-3);
+  assert.equal(ui.project().clips.filter(c => c.muted).length, 0, 'All-muted dead air removed');
+  assert.match(ui.el('toast').textContent, /Collapsed 1 dead-air gap including muted \(1\.0s\)/);
+
+  // Clicking "include muted" again finds nothing
+  ui.click('collapseDeadAirIncludeMuted');
+  assert.equal(ui.el('toast').textContent, 'No collapsible dead air (including muted) found across all speakers.');
+
+  // 3. Undo restores the muted segment cleanly
+  vm.runInContext("window.nativeEvent('command', { command: 'undo' })", ui.context);
+  near(core.duration(ui.project()), initialDur - 1.0, 1e-3);
+  assert.equal(ui.project().clips.filter(c => c.muted).length, 3);
+
+  // 4. Chinese i18n coverage
+  const i18n = require('../Resources/web/i18n.js');
+  i18n.setLanguage('zh');
+  assert.equal(i18n.text('Collapse dead air (except muted)'), '合并静音空档（不含已静音）');
+  assert.equal(i18n.text('Collapse dead air (include muted)'), '合并静音空档（含已静音）');
+  assert.equal(i18n.text('No collapsible dead air (including muted) found across all speakers.'), '未发现可合并的全员静音空档（含已静音片段）。');
+  assert.equal(i18n.text('Collapsed 2 dead-air gaps including muted (3.5s). ⌘Z to undo.'), '已合并 2 处静音空档（含已静音，共 3.5 秒）。按 ⌘Z 撤销。');
+  i18n.setLanguage('en');
+});
