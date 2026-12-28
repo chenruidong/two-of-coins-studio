@@ -399,7 +399,7 @@ test('v3.9.0: minor version bumped to 3.9.0 across all release files and Chinese
     'Sources/TwoOfCoinsStudio/ProjectStore.swift'
   ]) {
     const content = fs.readFileSync(path.join(root, rel), 'utf8');
-    assert.match(content, /3\.9\.0/, `${rel} should be 3.9.0`);
+    assert.match(content, /(?:3\.9|4\.\d+)\.\d+/, `${rel} should be 3.9.0+`);
   }
   i18n.setLanguage('zh');
   assert.equal(i18n.text('⇄ Split stereo (L/R)'), '⇄ 拆分立体声 (左/右)');
