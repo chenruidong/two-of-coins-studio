@@ -13,6 +13,13 @@ let collapsedTracks=new Set();
 let selectedTracks=new Set(),trackMenuTarget=null;
 let transcriptHidden=false,libraryHidden=false,cursorSnap=true,segmentMagnet=true,zoomPresetSeconds=DEFAULT_ZOOM_PRESET_SEC,zoomPresetFlashTimer=null,sourceMenuId=null,segmentMenuClipId=null,segmentMenuClipIds=[],pendingLaneClick=null;
 let projectDir=null,localVol=null,autoSaveTimer=null,pendingHistoryEntry=null,lastSyncDetails=null,recentProjects=[],lastSavedAt='',syncingHScroll=false,clipGainSnapshot=null,missingSourceIds=new Set(),autoSaveErrorNotified=false;
+let appPlatform='macOS',appDeviceName='',appCapabilities={transcription:true,cloudSync:true,localAudioVault:false,exportSourceCopies:false};
+let cloudRootInfo=null,isCloudProject=false,currentCloudSync=null,currentProjectKey='',currentLocalMedia=null,cloudConflicts=[],pendingCloudUpdate=null;
+let ipadTouchMode='pan',touchHoldSelectTimer=null,touchLongPressTimer=null,touchLongPressFired=false,pinchState=null,touchPanMomentumRaf=null;
+const TOUCH_HOLD_SELECT_MS=240,TOUCH_CONTEXT_MENU_MS=780,TOUCH_PAN_SLOP_PX=10;
+function isIPad(){return appPlatform==='iPadOS';}
+function canTranscribe(){return appCapabilities.transcription!==false;}
+function triggerHaptic(style='light'){if(isNative&&isIPad())native('haptic',{style}).catch(()=>{});}
 let requestId=0,pending=new Map(),toastTimer,renderQueued=false,playbackEpoch=0,playPending=false,wantsPlayback=false,transcriptRevision=0;
 function native(action,payload={}) {if(!isNative)return Promise.reject(Error(L('Open the macOS app to use audio, transcription, and project files.')));return new Promise((resolve,reject)=>{const id=String(++requestId);pending.set(id,{resolve,reject});window.webkit.messageHandlers.studio.postMessage({id,action,payload});});}
 window.nativeResult=(id,result,error)=>{const p=pending.get(String(id));if(!p)return;pending.delete(String(id));if(error)p.reject(Error(typeof error==='string'?error:error.message||JSON.stringify(error)));else p.resolve(result);};
@@ -23,6 +30,9 @@ window.nativeEvent=(name,data)=>{
     if(previewPlayback)previewPlayback.time=position;else time=position;
     playing=!!data.playing;if(!playing&&position>=duration-.02)wantsPlayback=false;updatePlayback();
   }
+  if(name==='ready'&&data&&data.platform){
+    applyPlatformMode({platform:data.platform});
+  }
   if(name==='command'){
     if(data.command==='new'){newProject();return;}
     if(data.command==='import'){importAudio();return;}
@@ -31,6 +41,10 @@ window.nativeEvent=(name,data)=>{
     if(data.command==='saveAs'){saveCurrentProject(true);return;}
     if(data.command==='relink'){relinkMissingAudio();return;}
     if(data.command==='export'){openExportDialog();return;}
+    if(data.command==='cloudSync'){openCloudSyncDialog();return;}
+    if(data.command==='syncToCloud'){syncCurrentProjectToCloud();return;}
+    if(data.command==='exportSourceCopies'){exportSourceCopiesForIPad();return;}
+    if(data.command==='flushAutoSave'){flushAutoSave(false);return;}
     if(['undo','redo'].includes(data.command)&&document.activeElement?.matches('input,textarea')){document.execCommand(data.command);return;}
     if(data.command==='undo'){history(true);return;}
     if(data.command==='redo'){history(false);return;}
@@ -44,10 +58,21 @@ window.nativeEvent=(name,data)=>{
     if(data.command==='toggleLanguage'){toggleLanguage();return;}
   }
   if(name==='projectOpened')loadProject(data);
+  if(name==='cloudSyncUpdate')handleRemoteCloudSyncUpdate(data);
+  if(name==='cloudSyncConflict'){
+    cloudConflicts=Array.isArray(data?.conflicts)?data.conflicts:[];
+    renderCloudSyncBanner();
+    if($('cloudSyncDialog')?.open)renderCloudSyncDialogContent();
+  }
+  if(name==='appForegrounded'){
+    refreshRecentProjects();
+    if(isCloudProject&&projectDir)native('checkCloudUpdates',{sources:project.sources}).catch(()=>{});
+  }
   if(name==='error')fail(Error(data.message||L('Could not open project.')));
   if(['transcriptionProgress','modelProgress','importProgress','exportProgress','syncProgress','preprocessProgress'].includes(name)){
     $('progressValue').value=data.progress??data.fraction??0;
-    const detail=data.message||data.detail||data.name||((data.progress!=null)?Math.round(data.progress*100)+'%':'Working locally on your Mac…');
+    const defaultWorking=isIPad()?'Working locally on your iPad…':'Working locally on your Mac…';
+    const detail=data.message||data.detail||data.name||((data.progress!=null)?Math.round(data.progress*100)+'%':defaultWorking);
     ui($('progressDetail'),detail);
     if(name==='syncProgress'&&$('multiSpeakerDialog')?.open)ui($('msSyncStatus'),detail);
     if(name==='syncProgress'&&$('addTrackDialog')?.open)ui($('addTrackStatus'),detail);
@@ -162,9 +187,16 @@ async function flushAutoSave(forceTranscripts=false){
         projectDir=res.directory;
         rememberSavedMedia(current,projectDir);
       }
+      if(typeof res.isCloud==='boolean')isCloudProject=res.isCloud;
+      if(res.cloudSync){
+        currentCloudSync=res.cloudSync;
+        if(project===current)project={...project,cloudSync:res.cloudSync};
+      }
+      if(res.projectKey)currentProjectKey=res.projectKey;
       autoSaveErrorNotified=false;
       lastSavedAt=formatClock(res.savedAt)||lastSavedAt;
       if(project===current)setDirty(false);
+      renderCloudSyncStatus();
     }
     return res;
   }catch(e){
@@ -185,10 +217,16 @@ async function ensureProjectDirForSources(){
 }
 function renderRecentProjects(){
   const box=$('recentProjects'),list=$('recentProjectsList');
-  if(!box||!list)return;
-  const items=(recentProjects||[]).slice(0,8);
-  box.hidden=!items.length;
-  list.innerHTML=items.map(p=>`<button type="button" class="recent-item" data-recent-path="${escape(p.path)}"><b>${escape(p.name)}</b><small>${escape(p.mode==='multispeaker'?L('Multi-speaker'):L('Single'))} · ${escape(formatClock(p.updatedAt)||p.updatedAt.slice(0,10))}</small></button>`).join('');
+  const items=(recentProjects||[]).slice(0,12);
+  if(box&&list){
+    box.hidden=!items.length;
+    list.innerHTML=items.slice(0,8).map(p=>{
+      const cloudBadge=p.isCloud?`<span class="recent-cloud-badge">☁ ${escape(L('iCloud'))}</span>`:'';
+      const mediaBadge=(isIPad()&&Number(p.localMediaTotal)>0)?`<span class="recent-media-badge${p.localMediaCached===p.localMediaTotal?' ready':''}">${Number(p.localMediaCached)||0}/${Number(p.localMediaTotal)} ${escape(L('audio'))}</span>`:'';
+      return `<button type="button" class="recent-item" data-recent-path="${escape(p.path)}"><span><b>${escape(p.name)}</b>${cloudBadge}${mediaBadge}</span><small>${escape(p.mode==='multispeaker'?L('Multi-speaker'):L('Single'))} · ${escape(formatClock(p.updatedAt)||(p.updatedAt||'').slice(0,10))}</small></button>`;
+    }).join('');
+  }
+  if($('ipadProjectsDialog')?.open)renderIPadProjectsList();
 }
 function refreshRecentProjects(){
   if(!isNative)return;
@@ -298,7 +336,7 @@ function restore(saved){
   scheduleAutoSave(false);
 }
 function history(back){const from=back?undoStack:redoStack,to=back?redoStack:undoStack;if(!from.length||busy)return;to.push(snapshot());restore(from.pop());}
-function work(title,cancellable=false){stop();clearTimeout(toastTimer);$('toast').hidden=true;busy=true;ui($('progressTitle'),title);ui($('progressDetail'),'Working locally on your Mac…');$('progressValue').removeAttribute('value');$('cancelWork').hidden=!cancellable;$('progress').hidden=false;renderControls();}
+function work(title,cancellable=false){stop();clearTimeout(toastTimer);$('toast').hidden=true;busy=true;ui($('progressTitle'),title);ui($('progressDetail'),isIPad()?'Working locally on your iPad…':'Working locally on your Mac…');$('progressValue').removeAttribute('value');$('cancelWork').hidden=!cancellable;$('progress').hidden=false;renderControls();}
 function finished(){busy=false;$('progress').hidden=true;renderControls();}
 async function importAudio(){
   if(busy||arrangementBlocked())return;
@@ -698,6 +736,7 @@ function renderControls(selectionUpdate=false){
     $('reviewSelection').disabled=busy||!hasSelection;
     $('applyPosition').disabled=busy||reviewing||selectedClipSynced;
     if($('zoomReadout')&&!$('zoomReadout').hidden)updateZoomReadout();
+    renderIPadToolbar();
     return;
   }
   controlInputs=inputs;
@@ -717,8 +756,10 @@ function renderControls(selectionUpdate=false){
   for(const id of ['applyEffects','import','importMusic','emptyImport','multiSpeakerSetup','emptyMultiSpeaker','addTrack'])$(id).disabled=busy||reviewing;
   for(const el of document.querySelectorAll('[data-delete-track]'))el.disabled=busy||reviewing;
   $('play').disabled=busy||(!project.clips.length&&!previewPlayback);
-  $('modelManage').disabled=busy;
-  if($('transcribe'))$('transcribe').disabled=busy||!project.sources.length;
+  $('modelManage').disabled=busy||!canTranscribe();
+  if($('transcribe'))$('transcribe').disabled=busy||!project.sources.length||!canTranscribe();
+  renderIPadToolbar();
+  renderCloudSyncStatus();
   $('bulkDelete').disabled=busy||!matches.length;
   $('bulkRemoveNow').disabled=busy||reviewing||!matches.length;
   $('bulkRemoveNow').title=reviewing?L('Finish review to mute matches directly.') : L('Segment and mute matches with verified timing. Undo with ⌘Z.');
@@ -787,8 +828,10 @@ function sourceChannelLabel(s){
 function renderSources(){
   ui($('sourceCount'),project.sources.length);
   renderMissingMediaBanner();
+  renderIPadLocalAudioBanner();
   const multi=C.isMultiSpeaker(project),voiceTrack=tracksList().find(t=>t.role==='speaker'),musicTrack=tracksList().find(t=>t.role==='music');
-  $('sources').innerHTML=project.sources.map(s=>`<div class="source ${activeSource===s.id?'selected':''}${missingSourceIds.has(s.id)?' missing':''}" data-source="${escape(s.id)}"><div class="source-top"><span class="source-symbol">≋</span><div class="source-name"><b title="${escape(s.name)}">${escape(s.name)}</b><small>${fmt(s.duration)} · ${escape(sourceChannelLabel(s))}</small></div></div><div class="source-controls">${multi?`<button data-add="${musicTrack?musicTrack.id:'music'}">${L('＋ Music')}</button>`:`<button data-add="${voiceTrack?voiceTrack.id:'voice'}">${L('＋ Voice')}</button><button data-add="${musicTrack?musicTrack.id:'music'}">${L('＋ Music')}</button>`}<button data-transcribe title="${escape(L('Transcribe this recording'))}">文</button></div>${missingSourceIds.has(s.id)?'<div class="source-missing">'+L('⚠ Audio file missing')+'</div>':''}${s.words?.length?'<div class="source-transcribed">'+L('✓ Transcript ready')+'</div>':''}</div>`).join('');
+  const transcribeBtnHtml=canTranscribe()?`<button data-transcribe title="${escape(L('Transcribe this recording'))}">文</button>`:'';
+  $('sources').innerHTML=project.sources.map(s=>`<div class="source ${activeSource===s.id?'selected':''}${missingSourceIds.has(s.id)?' missing':''}" data-source="${escape(s.id)}"><div class="source-top"><span class="source-symbol">≋</span><div class="source-name"><b title="${escape(s.name)}">${escape(s.name)}</b><small>${fmt(s.duration)} · ${escape(sourceChannelLabel(s))}</small></div></div><div class="source-controls">${multi?`<button data-add="${musicTrack?musicTrack.id:'music'}">${L('＋ Music')}</button>`:`<button data-add="${voiceTrack?voiceTrack.id:'voice'}">${L('＋ Voice')}</button><button data-add="${musicTrack?musicTrack.id:'music'}">${L('＋ Music')}</button>`}${transcribeBtnHtml}</div>${missingSourceIds.has(s.id)?'<div class="source-missing">'+L(isIPad()?'⚠ Needs local audio copy':'⚠ Audio file missing')+'</div>':''}${s.words?.length?'<div class="source-transcribed">'+L('✓ Transcript ready')+'</div>':''}</div>`).join('');
 }
 function laneY(track){return laneMetrics(track).top;}
 // Studio edits replace the clips array. Keep spatial data private to this UI
@@ -2474,6 +2517,20 @@ function updateSelection(){
     if(document.activeElement!==$('clipGain'))$('clipGain').value=String(pct);
     if($('clipGainDb')&&$('clipGainDb').textContent!==gainDbLabel(effect.gain))$('clipGainDb').textContent=gainDbLabel(effect.gain);
   }
+  const singleTouch=$('singleClipTouchActions');
+  if(singleTouch){
+    const singleTarget=singleCollapsed||effectClip;
+    const showSingleTouch=isIPad()&&!!singleTarget&&!multiSelected&&!project.review;
+    singleTouch.hidden=!showSingleTouch;
+    if(showSingleTouch&&singleTarget){
+      const isMuted=Boolean(singleTarget.muted);
+      const isStarred=Boolean(singleTarget.starred);
+      if($('singleMuteBtn')){$('singleMuteBtn').disabled=busy;$('singleMuteBtn').innerHTML=(isMuted?'🔊 ':'🔇 ')+escape(L(isMuted?'Unmute':'Mute'));}
+      if($('singleStarBtn')){$('singleStarBtn').disabled=busy;$('singleStarBtn').innerHTML=(isStarred?'☆ ':'★ ')+escape(L(isStarred?'Un-star':'Star'));}
+      if($('singleCopyBtn')){$('singleCopyBtn').hidden=Boolean(singleCollapsed);$('singleCopyBtn').disabled=busy||Boolean(singleCollapsed);}
+      if($('singleDeleteBtn'))$('singleDeleteBtn').disabled=busy;
+    }
+  }
   const multiActions=$('multiClipActions');
   const allNormal=multiSelected&&selUnits.every(u=>u.kind==='clip');
   const groupInfo=allNormal?C.inspectGroupSelection(project,selUnits.map(u=>u.id)):null;
@@ -2531,6 +2588,7 @@ function updateSelection(){
   for(const key of selected)if(!highlightedKeys.has(key))markWord(key,'selected',true);
   highlightedKeys=new Set(selected);
   if(!drag?.changes)renderControls(true);
+  else renderIPadToolbar();
 }
 function selectionBounds(){
   let bounds=null;
@@ -2686,7 +2744,16 @@ function renderTranscript({edit=false}={}){
   $('bulkBar').hidden=!filtering;
   const legend=$('bulkLegend');if(legend)legend.hidden=!showFillers&&!filtering;
   ui($('matchCount'),formatMatchCount());
-  if(!words.length){resetTranscript();$('transcript').innerHTML=`<div class="transcript-empty"><span>¶</span><h3><span data-i18n="Edit audio through words.">Edit audio through words.</span></h3><p>${project.sources.length?L('Select a recording, then transcribe it.'):L('Transcribe a recording to get sentences<br>with audio-linked words.')}</p><div class="tip"><span data-i18n="Click a word to select it.">Click a word to select it.</span><br><span data-i18n="Shift-click or drag to select more.">Shift-click or drag to select more.</span><br><span data-i18n="Press Delete to remove its audio.">Press Delete to remove its audio.</span><br><span data-i18n="Right-click words to lock them from bulk removal.">Right-click words to lock them from bulk removal.</span></div></div>`;I.apply($('transcript'));return;}
+  if(!words.length){
+    resetTranscript();
+    if(!canTranscribe()){
+      $('transcript').innerHTML=`<div class="transcript-empty"><span>¶</span><h3><span data-i18n="Edit audio through words.">Edit audio through words.</span></h3><p><span data-i18n="Transcribe on your Mac — transcripts sync automatically over iCloud.">Transcribe on your Mac — transcripts sync automatically over iCloud.</span></p><div class="tip"><span data-i18n="Tap a word to jump and select it.">Tap a word to jump and select it.</span><br><span data-i18n="Long-press a word to lock it from bulk removal.">Long-press a word to lock it from bulk removal.</span><br><span data-i18n="Use Cut review to compare original and edited cuts.">Use Cut review to compare original and edited cuts.</span></div></div>`;
+    }else{
+      $('transcript').innerHTML=`<div class="transcript-empty"><span>¶</span><h3><span data-i18n="Edit audio through words.">Edit audio through words.</span></h3><p>${project.sources.length?L('Select a recording, then transcribe it.'):L('Transcribe a recording to get sentences<br>with audio-linked words.')}</p><div class="tip"><span data-i18n="Click a word to select it.">Click a word to select it.</span><br><span data-i18n="Shift-click or drag to select more.">Shift-click or drag to select more.</span><br><span data-i18n="Press Delete to remove its audio.">Press Delete to remove its audio.</span><br><span data-i18n="Right-click words to lock them from bulk removal.">Right-click words to lock them from bulk removal.</span></div></div>`;
+    }
+    I.apply($('transcript'));
+    return;
+  }
   if(!sentenceRows){
     sentenceRows=[];
     for(const index of orderedClipsWithWords())for(const s of index.sentences)sentenceRows.push(s);
@@ -3421,7 +3488,7 @@ function applyZoom(v){
   if($('zoomReadout')&&!$('zoomReadout').hidden)updateZoomReadout(scale,v);
   renderTimeline({layout:false});
 }
-async function newProject(){if(busy)return;try{const r=await native('newProject');if(r&&!r.cancelled){stop();projectDir=null;lastSavedAt='';localVol=null;loadProject(r);refreshRecentProjects();}}catch(e){fail(e);}}
+async function newProject(){if(busy)return;try{const r=await native('newProject');if(r&&!r.cancelled){stop();projectDir=null;lastSavedAt='';localVol=null;isCloudProject=false;currentCloudSync=null;currentProjectKey='';currentLocalMedia=null;cloudConflicts=[];pendingCloudUpdate=null;loadProject(r);refreshRecentProjects();}}catch(e){fail(e);}}
 function decodePeaksU16(b64){
   if(typeof b64!=='string'||!b64||typeof atob!=='function')return null;
   const bin=atob(b64),len=bin.length>>1,out=new Float32Array(len);
@@ -3456,12 +3523,18 @@ function loadProject(r){
   if(!r||r.cancelled)return;
   try{
     const loaded=C.prepareEditorProject(unpackBridgeProject(r.project||r));
-    closeWordContextMenu();closeSourceContextMenu();closeSegmentContextMenu();closeTrackContextMenu();cancelPendingLaneClick();stop();
+    closeWordContextMenu();closeSourceContextMenu();closeSegmentContextMenu();closeTrackContextMenu();closeIPadMoreMenu();cancelPendingLaneClick();cancelTouchPanMomentum();stop();
     monitorState.clear();collapsedTracks.clear();selectedTracks.clear();cutActivityCache.clear();candidateCheckEpoch++;
     clearTimingNotice();
     clearTimeout(autoSaveTimer);saveEpoch++;savedMedia=null;
     pendingHistoryEntry=null;lastSyncDetails=null;
     project=loaded;projectDir=r.directory||null;
+    isCloudProject=Boolean(r.isCloud);
+    currentCloudSync=r.cloudSync||loaded.cloudSync||null;
+    currentProjectKey=r.projectKey||'';
+    currentLocalMedia=r.localMedia||null;
+    cloudConflicts=Array.isArray(r.conflicts)?r.conflicts:[];
+    pendingCloudUpdate=null;
     if(Array.isArray(r.missingSourceIds)){
       missingSourceIds=new Set(r.missingSourceIds);
     }else if(Array.isArray(r.missingFiles)&&r.missingFiles.length){
@@ -3490,11 +3563,11 @@ function loadProject(r){
     activeSource=project.sources[0]?.id;copiedClip=null;
     activeTrack=Number.isInteger(state.activeTrack)?state.activeTrack:(tracksList()[0]?.id??0);
     activeLaneKey=typeof state.activeLaneKey==='string'&&visualLanes().some(l=>l.laneKey===state.activeLaneKey)?state.activeLaneKey:laneKeyForTrack(activeTrack);
-    transcriptHidden=Boolean(state.transcriptHidden);
+    transcriptHidden=typeof state.transcriptHidden==='boolean'?state.transcriptHidden:(isIPad()&&(window.innerWidth||1024)<=960);
     document.querySelector?.('.workspace')?.classList?.toggle?.('transcript-hidden',transcriptHidden);
     if($('transcriptPanel'))$('transcriptPanel').hidden=transcriptHidden;
     if($('showTranscript'))$('showTranscript').hidden=!transcriptHidden;
-    libraryHidden=Boolean(state.libraryHidden);
+    libraryHidden=typeof state.libraryHidden==='boolean'?state.libraryHidden:isIPad();
     document.querySelector?.('.workspace')?.classList?.toggle?.('library-hidden',libraryHidden);
     const libPanel=document.querySelector?.('.library');
     if(libPanel)libPanel.hidden=libraryHidden;
@@ -3508,16 +3581,21 @@ function loadProject(r){
     hideZoomReadout();
     renderedTracksSignature='';renderedLabelsSignature='';
     setDirty(false);setFitScale();render();
+    renderCloudSyncStatus();
+    renderCloudSyncBanner();
+    renderIPadLocalAudioBanner();
+    renderIPadToolbar();
     if(!project.sources.length&&!project.clips.length)refreshRecentProjects();
     if(r.missingTranscripts?.length)toast('Some transcripts could not be loaded: '+r.missingTranscripts.join(', ')+'. Check that cloud files in transcripts/ have finished syncing.');
-    else if(r.missingFiles?.length)toast(`Missing audio files (${r.missingFiles.length}). Click "Locate missing audio…" to relink them.`);
+    else if(r.missingFiles?.length)toast(isIPad()?`Save a local audio copy on this iPad (${r.missingFiles.length} missing) to enable playback.`:`Missing audio files (${r.missingFiles.length}). Click "Locate missing audio…" to relink them.`);
     else if(r.relocatedFiles?.length)toast(r.relocatedFiles.length===1?'Relocated 1 audio file automatically.':`Relocated ${r.relocatedFiles.length} audio files automatically.`);
     else if(r.missingProcessedCache)toast('Preprocessed audio cache is missing. Run Preprocess again if needed.');
   }catch(e){fail(e);}
 }
 function modelSize(bytes){return bytes>=1e9?(bytes/1e9).toFixed(2)+' GB':Math.round(bytes/1e6)+' MB';}
 function rememberModelStatus(status){
-  if(!Array.isArray(status.models)||!status.models.length)throw Error(L('The model list is unavailable. Reopen the app and try again.'));
+  if(status&&status.supported===false){modelStatus=status;return;}
+  if(!Array.isArray(status?.models)||!status.models.length)throw Error(L('The model list is unavailable. Reopen the app and try again.'));
   modelStatus=status;
   const selected=status.models.find(m=>m.id===status.model);
   ui($('modelManage'),'Model: '+L(selected?.label||status.model)+' ▾');
@@ -3649,11 +3727,15 @@ async function saveCurrentProject(saveAs=false){
 }
 async function relinkMissingAudio(){
   if(busy||!project.sources.length)return;
+  const useLocalVault=Boolean(appCapabilities.localAudioVault);
+  if(useLocalVault)work('Copying source audio to iPad');
   try{
-    const r=await native('relinkSources',{sources:project.sources,directory:projectDir});
+    const action=useLocalVault?'copySourcesToLocalVault':'relinkSources';
+    const r=await native(action,{sources:project.sources,directory:projectDir});
     if(!r||r.cancelled)return;
     const resolved=r.resolved||{};
     const relinkedCount=Number(r.relinkedCount)||Object.keys(resolved).length;
+    if(r.localMedia)currentLocalMedia=r.localMedia;
     if(relinkedCount>0){
       project={
         ...project,
@@ -3661,6 +3743,9 @@ async function relinkMissingAudio(){
           const patch=resolved[s.id];
           if(!patch)return s;
           const next={...s,path:patch.path};
+          if(patch.canonicalPath)next.canonicalPath=patch.canonicalPath;
+          if(patch.canonicalRelativePath)next.canonicalRelativePath=patch.canonicalRelativePath;
+          if(patch.localCopyCached!==undefined)next.localCopyCached=patch.localCopyCached;
           if(patch.relativePath)next.relativePath=patch.relativePath;
           if(patch.fileSize!=null)next.fileSize=patch.fileSize;
           if(patch.modifiedAt)next.modifiedAt=patch.modifiedAt;
@@ -3670,10 +3755,19 @@ async function relinkMissingAudio(){
       };
       missingSourceIds=new Set(Array.isArray(r.remainingMissingIds)?r.remainingMissingIds:[]);
       cutActivityCache.clear();
-      setDirty(true);
+      if(!useLocalVault)setDirty(true);
       render();
-      scheduleAutoSave(true);
-      if(missingSourceIds.size===0){
+      renderIPadLocalAudioBanner();
+      renderCloudSyncStatus();
+      if($('cloudSyncDialog')?.open)renderCloudSyncDialogContent();
+      if(!useLocalVault)scheduleAutoSave(true);
+      if(useLocalVault){
+        if(missingSourceIds.size===0){
+          toast(relinkedCount===1?'Saved 1 local audio copy on this iPad.':`Saved ${relinkedCount} local audio copies on this iPad.`);
+        }else{
+          toast(`Saved ${relinkedCount} local audio copies; ${missingSourceIds.size} still needed.`);
+        }
+      }else if(missingSourceIds.size===0){
         toast(relinkedCount===1?'Relinked 1 audio file.':`Relinked ${relinkedCount} audio files.`);
       }else{
         toast(`Relinked ${relinkedCount} audio files; ${missingSourceIds.size} still missing.`);
@@ -3681,7 +3775,7 @@ async function relinkMissingAudio(){
     }else{
       toast('No matching audio files were found in the selected location.');
     }
-  }catch(e){fail(e);}
+  }catch(e){fail(e);}finally{if(useLocalVault)finished();}
 }
 if($('relinkAudioBtn'))$('relinkAudioBtn').onclick=relinkMissingAudio;
 $('recentProjectsList').onclick=async e=>{
@@ -4972,10 +5066,11 @@ function renderMarqueeBox(){
     boxEl.style.height=Math.max(2,box.bottom-Math.max(32,box.top))+'px';
   }
 }
-function cancelDrag(){if(!drag)return;drag=null;$('playhead')?.classList?.remove?.('scrubbing');renderSnapGuide();renderMarqueeBox();renderTimeline();}
+function cancelDrag(){cancelTouchPanMomentum();cancelTouchLongPress();setTouchHoldArmedUI(false);if(!drag)return;drag=null;$('playhead')?.classList?.remove?.('scrubbing');renderSnapGuide();renderMarqueeBox();renderTimeline();}
 $('timeline').addEventListener?.('selectstart',e=>{if(!e.target?.closest?.('input,textarea'))e.preventDefault?.();});
 $('timeline').onpointerdown=e=>{
- if(busy||e.button!==0)return;
+ if(busy||e.button!==0||pinchState)return;
+ cancelTouchPanMomentum();
  if(!e.target?.closest?.('input,textarea,select')){
    e.preventDefault?.();
    window.getSelection?.()?.removeAllRanges?.();
@@ -5066,9 +5161,20 @@ $('timeline').onpointerdown=e=>{
    if(isFollowup)return;
    const w=wordByKey.get(word.dataset.wordKey);
    const shiftKey=Boolean(e.shiftKey);
-   if(w)scheduleLaneClick(()=>selectWord(w,shiftKey,true));
    const startTop=timelineTop();
-   drag={kind:'select',start:x,startTimelineY:e.clientY-startTop,laneDesc:clickedLaneDesc,track:clickedLaneDesc?.kind==='track'?clickedLaneDesc.track:activeTrack,clipId:clipEl?.dataset?.clip||null,hadMultiSelection:selectedClipIds().length>1,wordKey:word.dataset.wordKey,x:e.clientX,y:e.clientY,pointer:e.pointerId,moved:false,isDoubleClickFollowup:isFollowup,detail:e.detail||0};
+   const clickedTrack=clickedLaneDesc?.kind==='track'?clickedLaneDesc.track:(clickedLaneDesc?.kind==='collapsed-group'?(collapsedGroupOf(clickedLaneDesc.groupId)?.trackIds[0]??activeTrack):activeTrack);
+   const wordClipId=clipEl?.dataset?.clip||(w?.clipId||null);
+   if(isIPad()&&e.pointerType==='touch'&&ipadTouchMode==='pan'){
+     const sc=$('timelineScroll'),tc=document.querySelector?.('.tracks-container');
+     const cObj=wordClipId&&!isCollapsedSegId(wordClipId)?clipById(wordClipId):null;
+     const clickedGroupId=cObj?groupIdOf(cObj):null;
+     drag={kind:'touch-pan',start:x,startTimelineY:e.clientY-startTop,startScrollLeft:sc?sc.scrollLeft:0,startScrollTop:tc?tc.scrollTop:0,laneDesc:clickedLaneDesc,track:clickedTrack,clipId:wordClipId,clickedGroupId,wordKey:word.dataset.wordKey,wasAlreadySelected:Boolean(wordClipId&&isClipSelected(wordClipId)),hadMultiSelection:selectedClipIds().length>1,shiftKey,baseSelection:shiftKey?selectedClipIds():[],x:e.clientX,y:e.clientY,lastX:e.clientX,lastY:e.clientY,lastMoveTime:0,vx:0,pointer:e.pointerId,moved:false,holdArmed:false,isDoubleClickFollowup:isFollowup,detail:e.detail||0};
+     scheduleTouchHoldSelect(e);
+     $('timeline').setPointerCapture?.(e.pointerId);
+     return;
+   }
+   if(w)scheduleLaneClick(()=>selectWord(w,shiftKey,true));
+   drag={kind:'select',start:x,startTimelineY:e.clientY-startTop,laneDesc:clickedLaneDesc,track:clickedTrack,clipId:wordClipId,hadMultiSelection:selectedClipIds().length>1,wordKey:word.dataset.wordKey,x:e.clientX,y:e.clientY,pointer:e.pointerId,moved:false,isDoubleClickFollowup:isFollowup,detail:e.detail||0};
    $('timeline').setPointerCapture?.(e.pointerId);
    return;
  }
@@ -5105,7 +5211,14 @@ $('timeline').onpointerdown=e=>{
      $('timeline').setPointerCapture(e.pointerId);return;
    }
    const startTop=timelineTop();
+   if(isIPad()&&e.pointerType==='touch'&&!edgeHandle&&ipadTouchMode==='pan'){
+     const sc=$('timelineScroll'),tc=document.querySelector?.('.tracks-container');
+     drag={kind:'touch-pan',start:x,startTimelineY:e.clientY-startTop,startScrollLeft:sc?sc.scrollLeft:0,startScrollTop:tc?tc.scrollTop:0,laneDesc:clickedLaneDesc,track:collapsedGroupOf(gid)?.trackIds[0]??activeTrack,clipId:seg?.id||null,clickedGroupId:null,wasAlreadySelected,hadMultiSelection,shiftKey:Boolean(e.shiftKey),baseSelection:e.shiftKey?currentIds:[],x:e.clientX,y:e.clientY,lastX:e.clientX,lastY:e.clientY,lastMoveTime:0,vx:0,pointer:e.pointerId,moved:false,holdArmed:false,isDoubleClickFollowup:isFollowup,detail:e.detail||0};
+     scheduleTouchHoldSelect(e);
+     $('timeline').setPointerCapture(e.pointerId);return;
+   }
    drag={kind:'select',start:x,startTimelineY:e.clientY-startTop,laneDesc:clickedLaneDesc,track:collapsedGroupOf(gid)?.trackIds[0]??activeTrack,clipId:seg?.id||null,clickedGroupId:null,wasAlreadySelected,hadMultiSelection,shiftKey:Boolean(e.shiftKey),baseSelection:e.shiftKey?currentIds:[],x:e.clientX,y:e.clientY,pointer:e.pointerId,moved:false,isDoubleClickFollowup:isFollowup,detail:e.detail||0};
+   if(isIPad()&&e.pointerType==='touch')scheduleTouchLongPress(e,seg?.id||null,520);
    $('timeline').setPointerCapture(e.pointerId);return;
  }
  const clickedTrack=clickedLaneDesc?.kind==='track'?clickedLaneDesc.track:null;
@@ -5141,11 +5254,19 @@ $('timeline').onpointerdown=e=>{
    return;
  }
  const canMove=!project.review&&c&&!clickedGroupId&&!C.isSyncedTrack(project,c.track)&&onHeader;
+ if(isIPad()&&e.pointerType==='touch'&&!edgeHandle&&!canMove&&ipadTouchMode==='pan'){
+   const sc=$('timelineScroll'),tc=document.querySelector?.('.tracks-container'),startTop=timelineTop();
+   drag={kind:'touch-pan',start:x,startTimelineY:e.clientY-startTop,startScrollLeft:sc?sc.scrollLeft:0,startScrollTop:tc?tc.scrollTop:0,track:clickedTrack,clipId:c?.id||null,clickedGroupId,wasAlreadySelected,hadMultiSelection,shiftKey:Boolean(e.shiftKey),baseSelection:e.shiftKey?currentIds:[],x:e.clientX,y:e.clientY,lastX:e.clientX,lastY:e.clientY,lastMoveTime:0,vx:0,pointer:e.pointerId,moved:false,holdArmed:false,isDoubleClickFollowup:isFollowup,detail:e.detail||0};
+   scheduleTouchHoldSelect(e);
+   $('timeline').setPointerCapture(e.pointerId);
+   return;
+ }
  if(!project.review&&c&&(edgeHandle||canMove)){
    drag={kind:edgeHandle?'edge':'move',edge:edgeHandle?.dataset.edge,id:c.id,laneDesc:clickedLaneDesc,track:clickedTrack,clipId:c.id,clickedGroupId,wasAlreadySelected,hadMultiSelection,shiftKey:Boolean(e.shiftKey),baseSelection:e.shiftKey?currentIds:[],initial:{...c},pointerTime:x,x:e.clientX,y:e.clientY,moved:false,pointer:e.pointerId,valid:true,isDoubleClickFollowup:isFollowup,detail:e.detail||0};
  }else{
    const startTop=timelineTop();
    drag={kind:'select',start:x,startTimelineY:e.clientY-startTop,laneDesc:clickedLaneDesc,track:clickedTrack,clipId:c?.id||null,clickedGroupId,wasAlreadySelected,hadMultiSelection,shiftKey:Boolean(e.shiftKey),baseSelection:e.shiftKey?currentIds:[],x:e.clientX,y:e.clientY,pointer:e.pointerId,moved:false,isDoubleClickFollowup:isFollowup,detail:e.detail||0};
+   if(isIPad()&&e.pointerType==='touch')scheduleTouchLongPress(e,c?.id||null,520);
  }
  $('timeline').setPointerCapture(e.pointerId);
 };
@@ -5170,10 +5291,25 @@ $('timeline').onclick=e=>{
    if(w)selectWord(w,e.shiftKey,true);
  }
 };
-$('timeline').onpointermove=e=>{if(!drag)return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y;if(!drag.moved&&Math.hypot(dx,dy)>3){drag.moved=true;cancelPendingLaneClick();if(drag.kind!=='select'&&drag.kind!=='lvol-edge'&&drag.kind!=='lvol-range'&&drag.kind!=='scrub')stop();if(drag.kind==='scrub')$('playhead')?.classList?.add?.('scrubbing');if(drag.kind==='move'||drag.kind==='edge'){activeTrack=drag.track;activeLaneKey=laneKeyForTrack(drag.track);selected.clear();range=null;setSingleSelectedClip(drag.id);}else if(drag.kind==='collapsed-edge'){activeLaneKey='group:'+drag.groupId;activeTrack=collapsedGroupOf(drag.groupId)?.trackIds[0]??activeTrack;selected.clear();range=null;setSingleSelectedClip(drag.id);}else if((drag.kind==='slide-group'||drag.kind==='collapsed-slide')&&drag.wasAlreadySelected===false){if(drag.laneDesc){activeLaneKey=drag.laneDesc.laneKey;if(drag.laneDesc.kind==='track')activeTrack=drag.laneDesc.track;else activeTrack=collapsedGroupOf(drag.laneDesc.groupId)?.trackIds[0]??activeTrack;}else if(drag.track!=null){activeTrack=drag.track;activeLaneKey=laneKeyForTrack(drag.track);}selected.clear();range=null;anchor=null;setSelectedClips(drag.ids);}}if(!drag.moved)return;
- const sc=$('timelineScroll'),rect=sc.getBoundingClientRect();
- if(e.clientX<rect.left+25){sc.scrollLeft=Math.max(0,sc.scrollLeft-14);syncHorizontalScrollbar();}
- else if(e.clientX>rect.right-25){sc.scrollLeft+=14;syncHorizontalScrollbar();}
+$('timeline').onpointermove=e=>{if(!drag||(e.pointerId!=null&&drag.pointer!=null&&e.pointerId!==drag.pointer))return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y,dist=Math.hypot(dx,dy);const moveThreshold=drag.kind==='touch-pan'?TOUCH_PAN_SLOP_PX:(drag.holdArmed?5:3);if(!drag.moved){drag.lastX=e.clientX;drag.lastY=e.clientY;}if(dist>moveThreshold)cancelTouchLongPress();if(!drag.moved&&dist>moveThreshold){drag.moved=true;cancelPendingLaneClick();hideTouchHoldIndicator();if(drag.kind!=='select'&&drag.kind!=='lvol-edge'&&drag.kind!=='lvol-range'&&drag.kind!=='scrub'&&drag.kind!=='touch-pan')stop();if(drag.kind==='scrub')$('playhead')?.classList?.add?.('scrubbing');if(drag.kind==='move'||drag.kind==='edge'){activeTrack=drag.track;activeLaneKey=laneKeyForTrack(drag.track);selected.clear();range=null;setSingleSelectedClip(drag.id);}else if(drag.kind==='collapsed-edge'){activeLaneKey='group:'+drag.groupId;activeTrack=collapsedGroupOf(drag.groupId)?.trackIds[0]??activeTrack;selected.clear();range=null;setSingleSelectedClip(drag.id);}else if((drag.kind==='slide-group'||drag.kind==='collapsed-slide')&&drag.wasAlreadySelected===false){if(drag.laneDesc){activeLaneKey=drag.laneDesc.laneKey;if(drag.laneDesc.kind==='track')activeTrack=drag.laneDesc.track;else activeTrack=collapsedGroupOf(drag.laneDesc.groupId)?.trackIds[0]??activeTrack;}else if(drag.track!=null){activeTrack=drag.track;activeLaneKey=laneKeyForTrack(drag.track);}selected.clear();range=null;anchor=null;setSelectedClips(drag.ids);}}if(!drag.moved)return;
+ if(drag.kind==='touch-pan'){
+  const now=Date.now();
+  if(drag.lastMoveTime>0){
+    const dt=Math.max(1,now-drag.lastMoveTime);
+    if(dt<120){
+      const instVx=(e.clientX-(drag.prevMoveX??e.clientX))/dt;
+      drag.vx=drag.vx?drag.vx*0.55+instVx*0.45:instVx;
+    }else drag.vx=0;
+  }
+  drag.prevMoveX=e.clientX;drag.lastMoveTime=now;
+  setTimelineScrollLeft(drag.startScrollLeft-dx);
+  const tc=document.querySelector?.('.tracks-container');
+  if(tc)tc.scrollTop=Math.max(0,drag.startScrollTop-dy);
+  return;
+ }
+ const sc=$('timelineScroll'),rect=sc.getBoundingClientRect(),edgeZone=isIPad()?44:25;
+ if(e.clientX<rect.left+edgeZone){sc.scrollLeft=Math.max(0,sc.scrollLeft-14);syncHorizontalScrollbar();}
+ else if(e.clientX>rect.right-edgeZone){sc.scrollLeft+=14;syncHorizontalScrollbar();}
  const x=timelineTime(e.clientX);
  if(drag.kind==='scrub'){
   let targetTime=x;
@@ -5326,11 +5462,44 @@ $('timeline').onpointermove=e=>{if(!drag)return;const dx=e.clientX-drag.x,dy=e.c
   else {updateActiveTrackClasses();renderMarqueeBox();}
  }
 };
-$('timeline').onpointerup=()=>{
+$('timeline').onpointerup=e=>{
+  if(e&&e.pointerId!=null&&drag&&drag.pointer!=null&&e.pointerId!==drag.pointer)return;
+  cancelTouchLongPress();
+  setTouchHoldArmedUI(false);
+  if(touchLongPressFired){touchLongPressFired=false;drag=null;return;}
   if(!drag)return;
   const ended=drag;drag=null;
   $('playhead')?.classList?.remove?.('scrubbing');renderSnapGuide();renderMarqueeBox();
   if(ended.kind==='scrub')return;
+  if(ended.kind==='touch-pan'){
+    if(ended.moved){
+      if(Math.abs(ended.vx||0)>0.12&&(Date.now()-(ended.lastMoveTime||0))<85)startTouchPanMomentum(ended.vx);
+      return;
+    }
+    if(!ended.isDoubleClickFollowup&&(ended.detail||0)<2){
+      if(ended.wordKey){
+        const w=wordByKey.get(ended.wordKey);
+        if(w)scheduleLaneClick(()=>selectWord(w,ended.shiftKey,true));
+        return;
+      }
+      scheduleLaneClick(()=>{
+        clearSelection();
+        if(ended.laneDesc){
+          activeLaneKey=ended.laneDesc.laneKey;
+          activeTrack=ended.laneDesc.kind==='track'?ended.laneDesc.track:(collapsedGroupOf(ended.laneDesc.groupId)?.trackIds[0]??activeTrack);
+        }else if(ended.track!=null){
+          activeTrack=ended.track;activeLaneKey=laneKeyForTrack(ended.track);
+        }
+        if(ended.clipId){
+          if(ended.hadMultiSelection&&ended.wasAlreadySelected){}
+          else if(ended.clickedGroupId)setSelectedClips(groupMemberIds(ended.clickedGroupId));
+          else setSingleSelectedClip(ended.clipId);
+        }
+        renderTimeline({layout:false});
+      });
+    }
+    return;
+  }
   if(ended.kind==='collapsed-slide'){
     if(ended.moved&&ended.preview&&ended.base===project){
       const movedDelta=ended.appliedDelta||0;
@@ -5377,6 +5546,9 @@ $('timeline').onpointerup=()=>{
       }
       renderTimeline({layout:false});return;
     }
+    return;
+  }
+  if(ended.kind==='select'&&ended.holdArmed&&!ended.moved){
     return;
   }
   if(ended.kind==='slide-group'){
@@ -6244,6 +6416,7 @@ document.addEventListener('pointerdown',e=>{
   if($('sourceContextMenu')&&!$('sourceContextMenu').hidden&&!e.target?.closest?.('#sourceContextMenu'))closeSourceContextMenu();
   if($('segmentContextMenu')&&!$('segmentContextMenu').hidden&&!e.target?.closest?.('#segmentContextMenu'))closeSegmentContextMenu();
   if($('trackContextMenu')&&!$('trackContextMenu').hidden&&!e.target?.closest?.('#trackContextMenu'))closeTrackContextMenu();
+  if($('ipadMoreMenu')&&!$('ipadMoreMenu').hidden&&!e.target?.closest?.('#ipadMoreMenu')&&!e.target?.closest?.('#ipadMoreBtn'))closeIPadMoreMenu();
   if($('zoomReadout')&&!$('zoomReadout').hidden&&!e.target?.closest?.('.zoom'))hideZoomReadout();
 });
 let textDragging=false;
@@ -6357,17 +6530,644 @@ render();
 if(isNative)native('modelStatus').then(rememberModelStatus).catch(()=>{});
 refreshRecentProjects();
 
+function cancelTouchPanMomentum(){
+  if(touchPanMomentumRaf!=null){
+    if(typeof cancelAnimationFrame==='function')cancelAnimationFrame(touchPanMomentumRaf);
+    touchPanMomentumRaf=null;
+  }
+}
+function startTouchPanMomentum(initialVx){
+  cancelTouchPanMomentum();
+  if(typeof requestAnimationFrame!=='function')return;
+  let vx=Math.max(-6,Math.min(6,Number(initialVx)||0));
+  if(Math.abs(vx)<0.12)return;
+  let lastTs=null;
+  const step=ts=>{
+    touchPanMomentumRaf=null;
+    if(!Number.isFinite(ts))return;
+    const sc=$('timelineScroll');
+    if(!sc||drag||pinchState)return;
+    if(lastTs==null){lastTs=ts;touchPanMomentumRaf=requestAnimationFrame(step);return;}
+    const dt=Math.min(48,Math.max(1,ts-lastTs));
+    lastTs=ts;
+    const prev=sc.scrollLeft;
+    setTimelineScrollLeft(prev-vx*dt);
+    vx*=Math.pow(0.93,dt/16);
+    if(Math.abs(vx)>=0.04&&Math.abs(sc.scrollLeft-prev)>0.1){
+      touchPanMomentumRaf=requestAnimationFrame(step);
+    }
+  };
+  touchPanMomentumRaf=requestAnimationFrame(step);
+}
+function setTouchHoldArmedUI(on){
+  $('ipadTouchModeBtn')?.classList?.toggle?.('hold-armed',Boolean(on));
+}
+function showTouchHoldIndicator(xPx,yPx){
+  const el=$('touchHoldIndicator');
+  if(!el)return;
+  const clampedY=Math.max(32,yPx);
+  el.style.left=Math.max(0,xPx)+'px';
+  el.style.top=clampedY+'px';
+  el.classList?.toggle?.('below',clampedY<84);
+  if($('touchHoldPill'))$('touchHoldPill').textContent=L('⬚ Select');
+  el.hidden=false;
+}
+function hideTouchHoldIndicator(){
+  const el=$('touchHoldIndicator');
+  if(el)el.hidden=true;
+}
+function cancelTouchLongPress(){
+  if(touchHoldSelectTimer){clearTimeout(touchHoldSelectTimer);touchHoldSelectTimer=null;}
+  if(touchLongPressTimer){clearTimeout(touchLongPressTimer);touchLongPressTimer=null;}
+  hideTouchHoldIndicator();
+}
+function scheduleTouchLongPress(e,clipId,delayMs=450,wordKey=null){
+  if(touchLongPressTimer){clearTimeout(touchLongPressTimer);touchLongPressTimer=null;}
+  touchLongPressFired=false;
+  if(!isIPad()||(!clipId&&!wordKey))return;
+  const cx=e.clientX||0,cy=e.clientY||0;
+  touchLongPressTimer=setTimeout(()=>{
+    touchLongPressTimer=null;
+    if(drag&&drag.moved)return;
+    touchLongPressFired=true;
+    drag=null;
+    hideTouchHoldIndicator();
+    setTouchHoldArmedUI(false);
+    cancelPendingLaneClick();
+    triggerHaptic('medium');
+    if(wordKey&&wordByKey.has(wordKey)){
+      openWordContextMenu({clientX:cx,clientY:cy,preventDefault(){}},wordByKey.get(wordKey));
+    }else if(clipId){
+      openSegmentContextMenu({clientX:cx,clientY:cy,preventDefault(){}},clipId);
+    }
+  },delayMs);
+}
+function scheduleTouchHoldSelect(e){
+  cancelTouchLongPress();
+  touchLongPressFired=false;
+  if(!isIPad())return;
+  const pointerId=e.pointerId;
+  touchHoldSelectTimer=setTimeout(()=>{
+    touchHoldSelectTimer=null;
+    if(!drag||drag.kind!=='touch-pan'||drag.moved||drag.pointer!==pointerId)return;
+    cancelPendingLaneClick();
+    drag.kind='select';
+    drag.holdArmed=true;
+    if(Number.isFinite(drag.lastX))drag.x=drag.lastX;
+    if(Number.isFinite(drag.lastY))drag.y=drag.lastY;
+    drag.start=timelineTime(drag.x);
+    drag.startTimelineY=drag.y-timelineTop();
+    triggerHaptic('medium');
+    setTouchHoldArmedUI(true);
+    showTouchHoldIndicator(drag.start*scale,drag.startTimelineY);
+    if(drag.laneDesc){
+      activeLaneKey=drag.laneDesc.laneKey;
+      activeTrack=drag.laneDesc.kind==='track'?drag.laneDesc.track:(collapsedGroupOf(drag.laneDesc.groupId)?.trackIds[0]??activeTrack);
+    }else if(drag.track!=null){
+      activeTrack=drag.track;activeLaneKey=laneKeyForTrack(drag.track);
+    }
+    if(drag.clipId&&!(drag.hadMultiSelection&&drag.wasAlreadySelected)){
+      selected.clear();range=null;anchor=null;
+      const initialIds=drag.clickedGroupId?groupMemberIds(drag.clickedGroupId):[drag.clipId];
+      setSelectedClips(drag.shiftKey?[...(drag.baseSelection||[]),...initialIds]:initialIds);
+      renderTimeline({layout:false});
+    }
+    const remainingForMenu=Math.max(200,TOUCH_CONTEXT_MENU_MS-TOUCH_HOLD_SELECT_MS);
+    if(drag.clipId||drag.wordKey){
+      scheduleTouchLongPress({clientX:drag.x,clientY:drag.y},drag.clipId,remainingForMenu,drag.wordKey);
+    }
+  },TOUCH_HOLD_SELECT_MS);
+}
+function formatBytes(bytes){
+  const n=Number(bytes)||0;
+  if(n>=1e9)return (n/1e9).toFixed(2)+' GB';
+  if(n>=1e6)return (n/1e6).toFixed(1)+' MB';
+  if(n>=1e3)return Math.round(n/1e3)+' KB';
+  return n+' B';
+}
+function clipAtPlayheadForMute(){
+  const sel=selectedUnits();
+  if(sel.length)return sel;
+  const activeGid=activeCollapsedGroupId();
+  if(activeGid){
+    const hit=collapsedSegmentAtPoint(activeGid,time,project.clips);
+    if(hit)return [{id:hit.id,muted:hit.muted,starred:hit.starred}];
+  }
+  const direct=clipAtTimelinePoint(activeTrack,time);
+  if(direct)return [direct];
+  for(const l of visualLanes()){
+    if(l.kind==='collapsed-group'){
+      const hit=collapsedSegmentAtPoint(l.group.id,time,project.clips);
+      if(hit)return [{id:hit.id,muted:hit.muted,starred:hit.starred}];
+    }else{
+      const hit=clipAtTimelinePoint(l.id,time);
+      if(hit)return [hit];
+    }
+  }
+  return [];
+}
+function toggleSmartMute(){
+  if(busy||arrangementBlocked())return;
+  const targets=clipAtPlayheadForMute();
+  if(!targets.length){toast('Select a segment or place the playhead on one to mute or unmute.');return;}
+  const shouldMute=targets.some(c=>!c.muted);
+  triggerHaptic('light');
+  setSegmentsMuted(targets.map(c=>c.id),shouldMute);
+}
+function toggleSmartStar(){
+  if(busy||arrangementBlocked())return;
+  const targets=clipAtPlayheadForMute();
+  if(!targets.length){toast('Select a segment to star or un-star.');return;}
+  const shouldStar=targets.some(c=>!c.starred);
+  triggerHaptic('light');
+  setSegmentsStarred(targets.map(c=>c.id),shouldStar);
+}
+function closeIPadMoreMenu(){
+  const menu=$('ipadMoreMenu');
+  if(menu){menu.hidden=true;menu.innerHTML='';}
+}
+function openIPadMoreMenu(){
+  const menu=$('ipadMoreMenu');
+  if(!menu)return;
+  if(!menu.hidden){closeIPadMoreMenu();return;}
+  closeWordContextMenu();closeSourceContextMenu();closeSegmentContextMenu();closeTrackContextMenu();
+  const reviewing=!!project.review;
+  const selIds=selectedClipIds();
+  const hasMulti=selIds.length>=2;
+  const allNormal=hasMulti&&selIds.every(id=>!isCollapsedSegId(id));
+  const groupInfo=allNormal?C.inspectGroupSelection(project,selIds):null;
+  const mergeInfo=hasMulti?inspectActiveMergeSelection(selIds):null;
+  const items=[
+    {action:'copy',label:L('Copy segment'),disabled:!selectedClip||isCollapsedSegId(selectedClip)},
+    {action:'paste',label:L('Paste segment'),disabled:!copiedClip||reviewing},
+    ...(mergeInfo&&mergeInfo.canMerge?[{action:'merge',label:L('Merge'),disabled:reviewing}]:[]),
+    ...(hasMulti&&groupInfo&&groupInfo.action!=='none'?[{action:'group',label:groupInfo.action==='ungroup'?L('Ungroup'):L('Group segments'),disabled:reviewing}]:[]),
+    {action:'silence',label:L('Insert silence'),disabled:reviewing||C.isSyncedTrack(project,activeTrack)},
+    {sep:true},
+    {action:'import',label:L('Import audio'),disabled:reviewing},
+    {action:'multispeaker',label:L('Multi-speaker sync'),disabled:reviewing},
+    {action:'music',label:L('Import music'),disabled:reviewing},
+    {action:'addTrack',label:L('Add track'),disabled:reviewing},
+    {sep:true},
+    {action:'copyLocalAudio',label:L('Copy source audio to iPad…'),disabled:!project.sources.length},
+    {action:'cloudSync',label:L('iCloud Sync & Local Audio')},
+    {action:'preprocess',label:L('Audio Preprocessing…'),disabled:reviewing||!project.sources.length},
+    {sep:true},
+    {action:'exportAudio',label:L('Export Audio…'),disabled:!project.clips.length},
+    {action:'exportSubtitles',label:L('Export transcript'),disabled:!audibleWordCount},
+    {sep:true},
+    {action:'language',label:displayLanguage==='zh'?'Language: English':'语言：切换为中文'},
+    {action:'cheatsheet',label:L('Show Cheatsheet')}
+  ];
+  menu.innerHTML=items.map(it=>it.sep?'<hr>':`<button type="button" role="menuitem" data-ipad-more="${escape(it.action)}"${it.disabled?' disabled':''}><span>${escape(it.label)}</span></button>`).join('');
+  menu.hidden=false;
+  const btn=$('ipadMoreBtn');
+  const rect=btn?.getBoundingClientRect?.()||{right:window.innerWidth-12,bottom:56};
+  const mw=menu.offsetWidth||250;
+  menu.style.left=Math.max(8,Math.min((rect.right||window.innerWidth-12)-mw,window.innerWidth-mw-8))+'px';
+  menu.style.top=Math.max(54,(rect.bottom||56)+6)+'px';
+}
+function renderIPadToolbar(){
+  const bar=$('ipadToolbar');
+  if(!bar)return;
+  bar.hidden=!isIPad();
+  if(!isIPad())return;
+  if($('ipadProjectTitle'))$('ipadProjectTitle').textContent=project.name||L('Untitled episode');
+  if($('ipadUndoBtn'))$('ipadUndoBtn').disabled=busy||!undoStack.length;
+  if($('ipadRedoBtn'))$('ipadRedoBtn').disabled=busy||!redoStack.length;
+  const reviewing=!!project.review;
+  const targets=clipAtPlayheadForMute();
+  const hasTargets=targets.length>0;
+  const allMuted=hasTargets&&targets.every(c=>c.muted);
+  if($('ipadSplitBtn'))$('ipadSplitBtn').disabled=busy||reviewing||!project.clips.length;
+  if($('ipadMuteBtn')){
+    $('ipadMuteBtn').disabled=busy||reviewing||!hasTargets;
+    $('ipadMuteBtn').classList?.toggle?.('muted-active',allMuted);
+    $('ipadMuteBtn').innerHTML=(allMuted?'🔊 ':'🔇 ')+`<span>${escape(L(allMuted?'Unmute':'Mute'))}</span>`;
+  }
+  if($('ipadStarBtn'))$('ipadStarBtn').disabled=busy||reviewing||!hasTargets;
+  const hasDeletable=selected.size>0||selectedClipIds().length>0||!!range;
+  if($('ipadDeleteBtn'))$('ipadDeleteBtn').disabled=busy||!hasDeletable;
+  if($('ipadTouchModeBtn')){
+    $('ipadTouchModeBtn').classList?.toggle?.('select-mode',ipadTouchMode==='select');
+    if($('ipadTouchModeLabel'))ui($('ipadTouchModeLabel'),ipadTouchMode==='select'?'⬚ Select':'✋ Pan');
+  }
+  if($('ipadLibraryToggle'))$('ipadLibraryToggle').classList?.toggle?.('active',!libraryHidden);
+  if($('ipadTranscriptToggle'))$('ipadTranscriptToggle').classList?.toggle?.('active',!transcriptHidden);
+}
+function renderCloudSyncStatus(){
+  const synced=Boolean(isCloudProject);
+  const rev=currentCloudSync?.revision;
+  const dev=currentCloudSync?.lastEditedByDevice;
+  const label=synced?(rev?`iCloud · r${rev}`:'iCloud Synced'):'Local';
+  if($('ipadSyncPill')){
+    $('ipadSyncPill').classList?.toggle?.('synced',synced&&!cloudConflicts.length&&!pendingCloudUpdate);
+    $('ipadSyncPill').classList?.toggle?.('warning',Boolean(cloudConflicts.length||pendingCloudUpdate));
+    if($('ipadSyncPillText')){
+      if(cloudConflicts.length)ui($('ipadSyncPillText'),'Conflict');
+      else if(pendingCloudUpdate)ui($('ipadSyncPillText'),'Update ready');
+      else $('ipadSyncPillText').textContent=synced?(rev?`${L('iCloud')} · r${rev}`:L('iCloud')):L('Local');
+    }
+  }
+  if($('cloudSyncOpenBtn')){
+    $('cloudSyncOpenBtn').classList?.toggle?.('synced',synced);
+    if($('cloudFootStatus')){
+      $('cloudFootStatus').textContent=synced?(dev?`${L('iCloud Synced')} · ${dev}`:L('iCloud Synced')):L('iCloud Sync');
+    }
+  }
+}
+function renderCloudSyncBanner(){
+  const banner=$('cloudSyncBanner');
+  if(!banner)return;
+  if(cloudConflicts.length){
+    banner.hidden=false;
+    banner.classList?.add?.('conflict');
+    if($('cloudSyncBannerText'))ui($('cloudSyncBannerText'),'iCloud sync conflict detected between Mac and iPad. Review to keep your edits.');
+    if($('cloudSyncReloadBtn'))$('cloudSyncReloadBtn').hidden=true;
+    if($('cloudSyncResolveBtn'))$('cloudSyncResolveBtn').hidden=false;
+    return;
+  }
+  if(pendingCloudUpdate){
+    banner.hidden=false;
+    banner.classList?.remove?.('conflict');
+    const dev=pendingCloudUpdate.device||L('Another device');
+    if($('cloudSyncBannerText'))$('cloudSyncBannerText').textContent=L(`Newer edits synced from ${dev}.`);
+    if($('cloudSyncReloadBtn'))$('cloudSyncReloadBtn').hidden=false;
+    if($('cloudSyncResolveBtn'))$('cloudSyncResolveBtn').hidden=true;
+    return;
+  }
+  banner.hidden=true;
+}
+function renderIPadLocalAudioBanner(){
+  const banner=$('ipadLocalAudioBanner');
+  if(!banner)return;
+  const show=isIPad()&&project.sources.length>0&&missingSourceIds.size>0;
+  banner.hidden=!show;
+  if(!show)return;
+  const total=project.sources.length,ready=Math.max(0,total-missingSourceIds.size);
+  if($('ipadLocalAudioText')){
+    $('ipadLocalAudioText').textContent=L(`Save local source audio copies on this iPad (${ready}/${total} ready) — edits sync over iCloud.`);
+  }
+}
+function handleRemoteCloudSyncUpdate(info){
+  if(!info)return;
+  pendingCloudUpdate=info;
+  renderCloudSyncStatus();
+  if(!dirty&&!playing&&!playPending&&!busy&&projectDir){
+    reloadFromCloud(true,info.device);
+  }else{
+    renderCloudSyncBanner();
+  }
+}
+async function reloadFromCloud(silent=false,fromDevice=''){
+  if(busy||!projectDir)return;
+  const savedTime=time,savedScroll=$('timelineScroll')?.scrollLeft||0;
+  try{
+    const r=await native('reloadProjectFromDisk');
+    if(r&&!r.cancelled){
+      pendingCloudUpdate=null;
+      loadProject(r);
+      time=Math.min(savedTime,timelineIndex(project.clips).duration);
+      if($('timelineScroll')){$('timelineScroll').scrollLeft=savedScroll;syncHorizontalScrollbar();}
+      updatePlayback();
+      renderCloudSyncBanner();
+      toast(fromDevice?`Synced latest edits from ${fromDevice}.`:'Loaded latest edits from iCloud.');
+    }
+  }catch(e){if(!silent)fail(e);}
+}
+function renderCloudSyncDialogContent(){
+  const synced=Boolean(isCloudProject);
+  if($('cloudSyncBadge')){
+    $('cloudSyncBadge').textContent=L(synced?'Synced via iCloud':'Local only');
+    $('cloudSyncBadge').classList?.toggle?.('synced',synced);
+  }
+  if($('cloudSyncInfo')){
+    const lines=[];
+    if(synced){
+      const rev=currentCloudSync?.revision;
+      const dev=currentCloudSync?.lastEditedByDevice;
+      const at=currentCloudSync?.lastEditedAt?formatClock(currentCloudSync.lastEditedAt):'';
+      lines.push(rev&&dev?L(`Revision ${rev} · Last edited on ${dev}${at?' at '+at:''}`):L('Edits auto-sync over iCloud.'));
+    }else{
+      lines.push(L('This project is stored locally on this device.'));
+    }
+    if(cloudRootInfo?.displayPath){
+      lines.push(`${L('iCloud folder')}: ${cloudRootInfo.displayPath}`);
+    }else if(cloudRootInfo&&!cloudRootInfo.available){
+      lines.push(L('iCloud Drive is unavailable. Sign in to iCloud or link an iCloud Drive folder.'));
+    }
+    $('cloudSyncInfo').innerHTML=lines.map(l=>`<div>${escape(l)}</div>`).join('');
+  }
+  if($('cloudEnableSyncBtn')){
+    $('cloudEnableSyncBtn').hidden=synced||(!project.sources.length&&!project.clips.length);
+  }
+  if($('cloudCheckUpdatesBtn'))$('cloudCheckUpdatesBtn').hidden=!synced;
+  if($('cloudRevealFolderBtn'))$('cloudRevealFolderBtn').hidden=isIPad();
+  if($('cloudResetFolderBtn'))$('cloudResetFolderBtn').hidden=cloudRootInfo?.mode!=='custom_bookmark';
+  if($('cloudMacTransferSection'))$('cloudMacTransferSection').hidden=isIPad()||!appCapabilities.exportSourceCopies;
+  if($('cloudExportSourcesBtn'))$('cloudExportSourcesBtn').disabled=!project.sources.length;
+  if($('cloudIPadMediaSection')){
+    $('cloudIPadMediaSection').hidden=!isIPad();
+    if(isIPad()){
+      const list=$('cloudIPadMediaList');
+      const items=currentLocalMedia?.sources||project.sources.map(s=>({
+        id:s.id,name:s.name,fileName:s.name,expectedBytes:s.fileSize||0,localBytes:0,cached:!missingSourceIds.has(s.id)
+      }));
+      const cachedCount=items.filter(x=>x.cached).length;
+      const totalBytes=Number(currentLocalMedia?.totalLocalBytes)||0;
+      if($('cloudIPadMediaSummary')){
+        $('cloudIPadMediaSummary').textContent=`${cachedCount}/${items.length} ${L('ready')}${totalBytes?' · '+formatBytes(totalBytes):''}`;
+      }
+      if(list){
+        list.innerHTML=items.length?items.map(s=>`<div class="cloud-media-row"><div><b>${escape(s.name)}</b><small>${escape(s.fileName)}${s.expectedBytes||s.localBytes?' · '+formatBytes(s.localBytes||s.expectedBytes):''}</small></div><span class="cloud-media-pill${s.cached?' cached':''}">${escape(L(s.cached?'✓ Cached on iPad':'⚠ Needs copy'))}</span></div>`).join(''):`<div class="subtle">${escape(L('No source audio in this project yet.'))}</div>`;
+      }
+      if($('cloudCopyAudioBtn'))$('cloudCopyAudioBtn').disabled=!project.sources.length;
+      if($('cloudClearAudioBtn'))$('cloudClearAudioBtn').disabled=cachedCount===0;
+    }
+  }
+  if($('cloudConflictSection')){
+    $('cloudConflictSection').hidden=!cloudConflicts.length;
+    if(cloudConflicts.length&&$('cloudConflictList')){
+      $('cloudConflictList').innerHTML=cloudConflicts.map(c=>`<div><b>${escape(c.device||L('Another device'))}</b> · ${escape(c.revision?'r'+c.revision:'')} ${escape(formatClock(c.modifiedAt)||c.modifiedAt||'')}</div>`).join('');
+    }
+  }
+}
+async function openCloudSyncDialog(){
+  if(busy)return;
+  if(isNative){
+    try{
+      const status=await native('cloudStatus',{sources:project.sources});
+      if(status?.cloudRoot)cloudRootInfo=status.cloudRoot;
+      if(typeof status?.isCloud==='boolean')isCloudProject=status.isCloud;
+      if(status?.localMedia)currentLocalMedia=status.localMedia;
+      if(Array.isArray(status?.conflicts))cloudConflicts=status.conflicts;
+    }catch(_){}
+  }
+  renderCloudSyncStatus();
+  renderCloudSyncBanner();
+  renderCloudSyncDialogContent();
+  I.apply($('cloudSyncDialog'));
+  $('cloudSyncDialog')?.showModal?.();
+}
+async function syncCurrentProjectToCloud(){
+  if(busy)return;
+  if(!project.sources.length&&!project.clips.length){toast('Add some audio to the project first.');return;}
+  work('Syncing project to iCloud');
+  try{
+    const payload=serializableProjectPayload(project,{omitCachedPeaks:false});
+    const r=await native('syncProjectToCloud',{project:payload,uiState:currentUiState(),historyEntry:pendingHistoryEntry});
+    if(r&&!r.cancelled){
+      if(r.directory)projectDir=r.directory;
+      isCloudProject=true;
+      if(r.cloudSync){currentCloudSync=r.cloudSync;project={...project,cloudSync:r.cloudSync};}
+      if(r.projectKey)currentProjectKey=r.projectKey;
+      if(r.cloudRoot)cloudRootInfo=r.cloudRoot;
+      if(r.remappedProcessedPaths&&typeof r.remappedProcessedPaths==='object'){
+        const remap=r.remappedProcessedPaths;
+        project={...project,sources:project.sources.map(s=>remap[s.id]?{...s,processedPath:remap[s.id]}:s)};
+      }
+      if(projectDir)rememberSavedMedia(project,projectDir);
+      pendingHistoryEntry=null;setDirty(false);
+      renderCloudSyncStatus();
+      if($('cloudSyncDialog')?.open)renderCloudSyncDialogContent();
+      refreshRecentProjects();
+      toast('Project is now synced via iCloud. Raw audio stays local on each device.');
+    }
+  }catch(e){fail(e,true);}finally{finished();}
+}
+async function exportSourceCopiesForIPad(){
+  if(busy)return;
+  if(!project.sources.length){toast('Add some audio to the project first.');return;}
+  work('Exporting source audio copies for iPad');
+  try{
+    const r=await native('exportSourceCopies',{sources:project.sources,projectName:project.name});
+    if(r&&!r.cancelled){
+      toast(`Exported ${r.copiedCount||0} audio file${r.copiedCount===1?'':'s'} (${formatBytes(r.totalBytes)}) for iPad transfer.`);
+    }
+  }catch(e){fail(e);}finally{finished();}
+}
+async function removeLocalAudioCopiesOnIPad(){
+  if(busy||!isIPad())return;
+  if(!confirm(L('Remove local source audio copies from this iPad? Your iCloud edits and Mac recordings stay safe.')))return;
+  stop();
+  try{
+    const r=await native('removeLocalAudioCopies',{projectKey:currentProjectKey,sources:project.sources});
+    if(r?.localMedia)currentLocalMedia=r.localMedia;
+    missingSourceIds=new Set(project.sources.map(s=>s.id));
+    render();
+    renderIPadLocalAudioBanner();
+    if($('cloudSyncDialog')?.open)renderCloudSyncDialogContent();
+    toast(`Removed local audio copies (${formatBytes(r?.freedBytes||0)} freed).`);
+  }catch(e){fail(e);}
+}
+async function resolveCloudConflictChoice(choice){
+  if(busy||!cloudConflicts.length)return;
+  work('Resolving iCloud conflict');
+  try{
+    const r=await native('resolveCloudConflict',{choice,url:cloudConflicts[0]?.url});
+    cloudConflicts=[];
+    if(r&&r.project){loadProject(r);}
+    renderCloudSyncBanner();
+    renderCloudSyncStatus();
+    if($('cloudSyncDialog')?.open)renderCloudSyncDialogContent();
+    toast('iCloud sync conflict resolved.');
+  }catch(e){fail(e);}finally{finished();}
+}
+function renderIPadProjectsList(){
+  const list=$('ipadProjectsList'),sub=$('ipadProjectsSubtitle');
+  if(!list)return;
+  if(sub){
+    sub.textContent=cloudRootInfo?.displayPath?`${L('iCloud folder')}: ${cloudRootInfo.displayPath}`:L('Projects synced via iCloud appear here automatically.');
+  }
+  const items=recentProjects||[];
+  if(!items.length){
+    list.innerHTML=`<div class="subtle" style="padding:18px;text-align:center">${escape(L('No synced or local projects found yet. Sync a project on your Mac or tap New Project.'))}</div>`;
+    return;
+  }
+  list.innerHTML=items.map(p=>{
+    const isCurrent=projectDir&&p.directory===projectDir;
+    const cloudBadge=p.isCloud?`<span class="recent-cloud-badge">☁ ${escape(L('iCloud'))}</span>`:'';
+    const mediaBadge=Number(p.localMediaTotal)>0?`<span class="recent-media-badge${p.localMediaCached===p.localMediaTotal?' ready':''}">${Number(p.localMediaCached)||0}/${Number(p.localMediaTotal)} ${escape(L('audio'))}</span>`:'';
+    const meta=[p.mode==='multispeaker'?L('Multi-speaker'):L('Single'),p.lastEditedByDevice||'',formatClock(p.updatedAt)||(p.updatedAt||'').slice(0,10)].filter(Boolean).join(' · ');
+    return `<button type="button" class="ipad-project-row${isCurrent?' current':''}" data-ipad-project-path="${escape(p.path)}"><div><b>${escape(p.name)}</b>${cloudBadge}${mediaBadge}<small>${escape(meta)}</small></div><span>›</span></button>`;
+  }).join('');
+}
+function openIPadProjectsDialog(){
+  if(busy)return;
+  refreshRecentProjects();
+  renderIPadProjectsList();
+  I.apply($('ipadProjectsDialog'));
+  $('ipadProjectsDialog')?.showModal?.();
+}
+function applyPlatformMode(info){
+  if(!info)return;
+  if(info.platform)appPlatform=info.platform;
+  if(info.deviceName)appDeviceName=info.deviceName;
+  if(info.capabilities&&typeof info.capabilities==='object')appCapabilities={...appCapabilities,...info.capabilities};
+  else if(appPlatform==='iPadOS')appCapabilities={...appCapabilities,transcription:false,localAudioVault:true,exportSourceCopies:false};
+  if(info.cloudRoot)cloudRootInfo=info.cloudRoot;
+  const ipad=isIPad();
+  document.documentElement?.classList?.toggle?.('platform-ipad',ipad);
+  document.body?.classList?.toggle?.('platform-ipad',ipad);
+  if($('localAudioFootText'))ui($('localAudioFootText'),ipad?'Audio stays on this iPad':'Audio stays on this Mac');
+  if(ipad&&!project.sources.length&&!project.clips.length){
+    if(!libraryHidden){
+      libraryHidden=true;
+      document.querySelector?.('.workspace')?.classList?.toggle?.('library-hidden',true);
+      const lib=document.querySelector?.('.library');
+      if(lib)lib.hidden=true;
+      if($('showLibrary'))$('showLibrary').hidden=false;
+    }
+    if((window.innerWidth||1024)<=960&&!transcriptHidden){
+      transcriptHidden=true;
+      document.querySelector?.('.workspace')?.classList?.toggle?.('transcript-hidden',true);
+      if($('transcriptPanel'))$('transcriptPanel').hidden=true;
+      if($('showTranscript'))$('showTranscript').hidden=false;
+    }
+  }
+  renderIPadToolbar();
+  renderCloudSyncStatus();
+  renderIPadLocalAudioBanner();
+  renderSources();
+  renderTranscript();
+}
+
+// Wire iPad toolbar, touch actions, long-press, pinch-zoom, and iCloud Sync dialogs
+if($('ipadProjectsBtn'))$('ipadProjectsBtn').onclick=openIPadProjectsDialog;
+if($('ipadSyncPill'))$('ipadSyncPill').onclick=openCloudSyncDialog;
+if($('cloudSyncOpenBtn'))$('cloudSyncOpenBtn').onclick=openCloudSyncDialog;
+if($('ipadUndoBtn'))$('ipadUndoBtn').onclick=()=>{triggerHaptic('light');history(true);};
+if($('ipadRedoBtn'))$('ipadRedoBtn').onclick=()=>{triggerHaptic('light');history(false);};
+if($('ipadSplitBtn'))$('ipadSplitBtn').onclick=()=>{triggerHaptic('light');split();};
+if($('ipadMuteBtn'))$('ipadMuteBtn').onclick=toggleSmartMute;
+if($('ipadStarBtn'))$('ipadStarBtn').onclick=toggleSmartStar;
+if($('ipadDeleteBtn'))$('ipadDeleteBtn').onclick=()=>{triggerHaptic('medium');deleteSelection();};
+if($('ipadTouchModeBtn'))$('ipadTouchModeBtn').onclick=()=>{ipadTouchMode=ipadTouchMode==='pan'?'select':'pan';triggerHaptic('light');renderIPadToolbar();};
+if($('ipadLibraryToggle'))$('ipadLibraryToggle').onclick=()=>{setLibraryHidden(!libraryHidden);renderIPadToolbar();};
+if($('ipadTranscriptToggle'))$('ipadTranscriptToggle').onclick=()=>{setTranscriptHidden(!transcriptHidden);renderIPadToolbar();};
+if($('ipadMoreBtn'))$('ipadMoreBtn').onclick=openIPadMoreMenu;
+if($('ipadMoreMenu')){
+  $('ipadMoreMenu').onclick=e=>{
+    const item=e.target.closest?.('[data-ipad-more]');
+    if(!item||item.disabled)return;
+    const act=item.dataset.ipadMore;
+    closeIPadMoreMenu();
+    if(act==='copy')copySegment();
+    else if(act==='paste')pasteSegment();
+    else if(act==='merge')applyMergeSelection(selectedClipIds());
+    else if(act==='group')applyGroupSelectionAction(selectedClipIds(),'toggle');
+    else if(act==='silence')openSilenceDialog();
+    else if(act==='import')importAudio();
+    else if(act==='multispeaker')openMultiSpeakerDialog();
+    else if(act==='music')importMusic();
+    else if(act==='addTrack')openAddTrackDialog();
+    else if(act==='copyLocalAudio')relinkMissingAudio();
+    else if(act==='cloudSync')openCloudSyncDialog();
+    else if(act==='preprocess')openPreprocessDialog();
+    else if(act==='exportAudio')openExportDialog();
+    else if(act==='exportSubtitles')$('exportSubtitles')?.click?.();
+    else if(act==='language')toggleLanguage();
+    else if(act==='cheatsheet')openCheatsheetDialog();
+  };
+}
+if($('singleMuteBtn'))$('singleMuteBtn').onclick=toggleSmartMute;
+if($('singleStarBtn'))$('singleStarBtn').onclick=toggleSmartStar;
+if($('singleCopyBtn'))$('singleCopyBtn').onclick=()=>{triggerHaptic('light');copySegment();};
+if($('singleDeleteBtn'))$('singleDeleteBtn').onclick=()=>{triggerHaptic('medium');deleteSelectedSegment();};
+if($('cloudSyncReloadBtn'))$('cloudSyncReloadBtn').onclick=()=>reloadFromCloud(false,pendingCloudUpdate?.device||'');
+if($('cloudSyncResolveBtn'))$('cloudSyncResolveBtn').onclick=openCloudSyncDialog;
+if($('cloudSyncDismissBtn'))$('cloudSyncDismissBtn').onclick=()=>{pendingCloudUpdate=null;renderCloudSyncBanner();renderCloudSyncStatus();};
+if($('ipadCopyAudioBtn'))$('ipadCopyAudioBtn').onclick=relinkMissingAudio;
+if($('ipadAudioDetailsBtn'))$('ipadAudioDetailsBtn').onclick=openCloudSyncDialog;
+if($('cloudSyncClose'))$('cloudSyncClose').onclick=()=>$('cloudSyncDialog')?.close?.();
+if($('cloudEnableSyncBtn'))$('cloudEnableSyncBtn').onclick=syncCurrentProjectToCloud;
+if($('cloudCheckUpdatesBtn'))$('cloudCheckUpdatesBtn').onclick=async()=>{try{const s=await native('checkCloudUpdates',{sources:project.sources});if(s?.cloudRoot)cloudRootInfo=s.cloudRoot;if(Array.isArray(s?.conflicts))cloudConflicts=s.conflicts;renderCloudSyncDialogContent();toast('Checked iCloud for updates.');}catch(e){fail(e);}};
+if($('cloudRevealFolderBtn'))$('cloudRevealFolderBtn').onclick=()=>native('revealCloudFolder').catch(fail);
+if($('cloudLinkFolderBtn'))$('cloudLinkFolderBtn').onclick=async()=>{try{const r=await native('linkCloudFolder');if(r?.cloudRoot){cloudRootInfo=r.cloudRoot;renderCloudSyncDialogContent();refreshRecentProjects();toast('Linked iCloud sync folder.');}}catch(e){fail(e);}};
+if($('cloudResetFolderBtn'))$('cloudResetFolderBtn').onclick=async()=>{try{const r=await native('unlinkCloudFolder');if(r?.cloudRoot){cloudRootInfo=r.cloudRoot;renderCloudSyncDialogContent();refreshRecentProjects();toast('Switched back to default iCloud folder.');}}catch(e){fail(e);}};
+if($('cloudExportSourcesBtn'))$('cloudExportSourcesBtn').onclick=exportSourceCopiesForIPad;
+if($('cloudCopyAudioBtn'))$('cloudCopyAudioBtn').onclick=relinkMissingAudio;
+if($('cloudClearAudioBtn'))$('cloudClearAudioBtn').onclick=removeLocalAudioCopiesOnIPad;
+if($('cloudKeepCurrentBtn'))$('cloudKeepCurrentBtn').onclick=()=>resolveCloudConflictChoice('keepCurrent');
+if($('cloudUseOtherBtn'))$('cloudUseOtherBtn').onclick=()=>resolveCloudConflictChoice('useConflict');
+if($('cloudKeepBothBtn'))$('cloudKeepBothBtn').onclick=()=>resolveCloudConflictChoice('keepBoth');
+if($('ipadProjectsClose'))$('ipadProjectsClose').onclick=()=>$('ipadProjectsDialog')?.close?.();
+if($('ipadProjNewBtn'))$('ipadProjNewBtn').onclick=()=>{$('ipadProjectsDialog')?.close?.();newProject();};
+if($('ipadProjOpenFilesBtn'))$('ipadProjOpenFilesBtn').onclick=()=>{$('ipadProjectsDialog')?.close?.();openCurrentProject();};
+if($('ipadProjRefreshBtn'))$('ipadProjRefreshBtn').onclick=()=>refreshRecentProjects();
+if($('ipadProjLinkCloudBtn'))$('ipadProjLinkCloudBtn').onclick=async()=>{try{const r=await native('linkCloudFolder');if(r?.cloudRoot){cloudRootInfo=r.cloudRoot;refreshRecentProjects();renderIPadProjectsList();toast('Linked iCloud sync folder.');}}catch(e){fail(e);}};
+if($('ipadProjectsList')){
+  $('ipadProjectsList').onclick=async e=>{
+    const btn=e.target.closest?.('[data-ipad-project-path]');
+    if(!btn||busy)return;
+    $('ipadProjectsDialog')?.close?.();
+    try{stop();const r=await native('openProjectAtPath',{path:btn.dataset.ipadProjectPath});if(r)loadProject(r);}catch(err){fail(err);}
+  };
+}
+// Touch long-press context menu on transcript words & sources for iPad
+$('transcript').addEventListener?.('pointerdown',e=>{
+  if(!isIPad()||e.pointerType!=='touch')return;
+  const wordEl=e.target.closest?.('[data-key]');
+  const w=wordByKey.get(wordEl?.dataset?.key);
+  if(!w)return;
+  const sx=e.clientX||0,sy=e.clientY||0;
+  cancelTouchLongPress();
+  touchLongPressTimer=setTimeout(()=>{
+    touchLongPressTimer=null;
+    triggerHaptic('medium');
+    openWordContextMenu({clientX:sx,clientY:sy,preventDefault(){}},w);
+  },450);
+});
+$('transcript').addEventListener?.('pointermove',cancelTouchLongPress);
+$('transcript').addEventListener?.('pointerup',cancelTouchLongPress);
+$('transcript').addEventListener?.('pointercancel',cancelTouchLongPress);
+// Two-finger pinch-to-zoom on timeline for iPad
+$('timelineScroll').addEventListener?.('touchstart',e=>{
+  if(!isIPad()||!e.touches||e.touches.length!==2)return;
+  cancelTouchPanMomentum();
+  cancelTouchLongPress();
+  cancelDrag();
+  const [a,b]=e.touches;
+  const dist=Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY);
+  const midX=(a.clientX+b.clientX)/2;
+  const sc=$('timelineScroll');
+  const rect=sc.getBoundingClientRect();
+  const anchorOffset=midX-rect.left;
+  const anchorTime=(sc.scrollLeft+anchorOffset)/Math.max(scale,0.001);
+  pinchState={dist:Math.max(10,dist),startScale:scale,anchorTime,anchorOffset};
+},{passive:true});
+$('timelineScroll').addEventListener?.('touchmove',e=>{
+  if(!pinchState||!e.touches||e.touches.length!==2)return;
+  e.preventDefault?.();
+  const [a,b]=e.touches;
+  const dist=Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY);
+  const nextScale=Math.min(2048,Math.max(0.002,pinchState.startScale*(dist/pinchState.dist)));
+  scale=nextScale;
+  $('zoom').value=sliderValueForScale(scale);
+  $('timeline').style.width=timelineWidth()+'px';
+  setTimelineScrollLeft(Math.max(0,pinchState.anchorTime*scale-pinchState.anchorOffset));
+  renderTimeline({layout:false});
+},{passive:false});
+$('timelineScroll').addEventListener?.('touchend',e=>{
+  if(!e.touches||e.touches.length<2)pinchState=null;
+},{passive:true});
+
 function applyLanguage(language,initial=false){
- closeWordContextMenu();closeSourceContextMenu();closeSegmentContextMenu();closeTrackContextMenu();displayLanguage=I.setLanguage(language);renderTimingNotice();
+ closeWordContextMenu();closeSourceContextMenu();closeSegmentContextMenu();closeTrackContextMenu();closeIPadMoreMenu();displayLanguage=I.setLanguage(language);renderTimingNotice();
  if(initial&&!dirty&&!project.sources.length&&!project.clips.length&&!undoStack.length&&project.name==='Untitled episode')project={...project,name:L('Untitled episode')};
  I.apply(document);
- if(modelStatus){rememberModelStatus(modelStatus);renderModelChoice();$('modelChoice').innerHTML=modelStatus.models.map(m=>'<option value="'+escape(m.id)+'">'+modelOptionText(m)+'</option>').join('');$('modelChoice').value=modelChoice||modelStatus.model;}
+ if(modelStatus&&modelStatus.supported!==false){rememberModelStatus(modelStatus);renderModelChoice();$('modelChoice').innerHTML=modelStatus.models.map(m=>'<option value="'+escape(m.id)+'">'+modelOptionText(m)+'</option>').join('');$('modelChoice').value=modelChoice||modelStatus.model;}
+ if($('localAudioFootText'))ui($('localAudioFootText'),isIPad()?'Audio stays on this iPad':'Audio stays on this Mac');
  renderedLabelsSignature='';
  render();
+ renderIPadToolbar();
+ renderCloudSyncStatus();
+ renderCloudSyncBanner();
+ renderIPadLocalAudioBanner();
 }
 async function toggleLanguage(){
  if(languageChanging)return;languageChanging=true;
  try{const next=displayLanguage==='zh'?'en':'zh';if(isNative)await native('setLanguage',{language:next});applyLanguage(next);}
  catch(e){fail(e);}finally{languageChanging=false;}
 }
-if(isNative)native('appInfo').then(info=>{if(info&&typeof info.hideExportAckPrompt==='boolean')hideExportAckPrompt=info.hideExportAckPrompt;applyLanguage(info.language||'en',true);}).catch(()=>applyLanguage('en',true));else applyLanguage('en',true);
+if(isNative)native('appInfo').then(info=>{if(info&&typeof info.hideExportAckPrompt==='boolean')hideExportAckPrompt=info.hideExportAckPrompt;applyPlatformMode(info);applyLanguage(info?.language||'en',true);}).catch(()=>applyLanguage('en',true));else applyLanguage('en',true);

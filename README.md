@@ -2,7 +2,12 @@ English | [简体中文](README.zh-CN.md)
 
 # Two Of Coins Studio · 两块钱编辑室
 
-A macOS podcast editor for transcribing and editing single- and multi-speaker episodes locally.
+A local podcast editor for **macOS and iPadOS** to transcribe, clean, and edit single- and dual/multi-track episodes offline — with lightweight Mac ↔ iPad iCloud edit sync.
+
+## What's New in v4.0.0
+
+- **Dual-track local recording support**: Split a single stereo recording into aligned Left/Right speaker tracks, suppress mic bleed, transcribe active non-cut intervals, **merge** contiguous segments on a track, and **reversibly collapse** multiple tracks into one unified audio + combined-waveform + multi-line transcript track (right-click to expand back anytime while preserving all edits).
+- **Dedicated iPad editor & Mac ↔ iPad iCloud sync**: Edit anywhere on iPadOS with touch-first timeline ergonomics (pan, hold-then-drag multi-track box select, pinch zoom, one-tap mute/unmute, and Cut Review). Lightweight edits, mutes, transcripts, and waveforms sync automatically over iCloud while large raw recordings stay local on each device (see [docs/IPAD-SYNC.md](docs/IPAD-SYNC.md)).
 
 ![Two Of Coins Studio demo: multi-speaker sync and filler-word removal](docs/demo-en.gif)
 

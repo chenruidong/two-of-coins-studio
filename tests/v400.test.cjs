@@ -829,10 +829,13 @@ test('v4.0.0 UI: Shift+click track cards -> Collapse -> combined waveform + mult
 test('v4.0.0: major version bumped to 4.0.0 across all release files and Chinese i18n covers Merge & Collapse', () => {
   for (const rel of [
     'packaging/Info.plist',
+    'packaging/iPad/Info.plist',
+    'TwoOfCoinsStudio.xcodeproj/project.pbxproj',
     'scripts/build-app.sh',
     'scripts/package-dmg.sh',
     'Sources/TwoOfCoinsStudio/App.swift',
-    'Sources/TwoOfCoinsStudio/ProjectStore.swift'
+    'Sources/TwoOfCoinsStudio/ProjectStore.swift',
+    'Sources/TwoOfCoinsStudioiPad/StudioiPadViewController.swift'
   ]) {
     const content = fs.readFileSync(path.join(root, rel), 'utf8');
     assert.match(content, /4\.0\.0/, `${rel} should be 4.0.0`);

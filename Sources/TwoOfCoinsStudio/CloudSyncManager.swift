@@ -1,0 +1,1511 @@
+import Foundation
+#if os(iOS)
+import UIKit
+#endif
+
+/// Manages device-local source audio copies (especially on iPad) and device-local
+/// preprocessed audio caches, completely outside iCloud Drive and excluded from iCloud Backup.
+enum LocalMediaVault {
+    private static let mapLock = NSLock()
+
+    static var baseDirectory: URL {
+        if let override = ProcessInfo.processInfo.environment["TWOOFCOINS_LOCAL_MEDIA_DIR"], !override.isEmpty {
+            return URL(fileURLWithPath: override, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL
+        }
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return appSupport
+            .appendingPathComponent("TwoOfCoinsStudio", isDirectory: true)
+            .appendingPathComponent("LocalMedia", isDirectory: true)
+    }
+
+    static var processedCacheRoot: URL {
+        if let override = ProcessInfo.processInfo.environment["TWOOFCOINS_LOCAL_PROCESSED_DIR"], !override.isEmpty {
+            return URL(fileURLWithPath: override, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL
+        }
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return appSupport
+            .appendingPathComponent("TwoOfCoinsStudio", isDirectory: true)
+            .appendingPathComponent("ProcessedCache", isDirectory: true)
+    }
+
+    static func sanitizeKey(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var out = ""
+        for scalar in trimmed.unicodeScalars {
+            if CharacterSet.alphanumerics.contains(scalar) || scalar == "-" || scalar == "_" {
+                out.unicodeScalars.append(scalar)
+            } else {
+                out.append("_")
+            }
+        }
+        let limited = String(out.prefix(80)).trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        return limited.isEmpty ? "default_project" : limited
+    }
+
+    static func projectMediaDirectory(for projectKey: String) -> URL {
+        baseDirectory.appendingPathComponent(sanitizeKey(projectKey), isDirectory: true)
+    }
+
+    static func processedCacheDirectory(for projectKey: String) -> URL {
+        processedCacheRoot.appendingPathComponent(sanitizeKey(projectKey), isDirectory: true)
+    }
+
+    static func isInsideVault(_ path: String) -> Bool {
+        let std = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+        let vaultPrefix = baseDirectory.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+        return std.hasPrefix(vaultPrefix)
+    }
+
+    private static var mapURL: URL {
+        baseDirectory.appendingPathComponent("media-map.json")
+    }
+
+    private static func excludeFromBackup(_ url: URL) {
+        var mutable = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? mutable.setResourceValues(values)
+    }
+
+    private static func ensureDirectoryExcluded(_ dir: URL) throws {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        excludeFromBackup(dir)
+    }
+
+    private static func readMapLocked() -> [String: Any] {
+        guard let data = try? Data(contentsOf: mapURL),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return ["version": 1, "projects": [String: Any]()]
+        }
+        return obj
+    }
+
+    private static func writeMapLocked(_ map: [String: Any]) throws {
+        try ensureDirectoryExcluded(baseDirectory)
+        let data = try JSONSerialization.data(withJSONObject: map, options: [.prettyPrinted, .sortedKeys])
+        try data.write(to: mapURL, options: .atomic)
+        excludeFromBackup(mapURL)
+    }
+
+    static func rememberCanonicalSources(from sources: [[String: Any]], projectKey: String) {
+        let key = sanitizeKey(projectKey)
+        mapLock.lock()
+        defer { mapLock.unlock() }
+        var map = readMapLocked()
+        var projects = (map["projects"] as? [String: [String: Any]]) ?? [:]
+        var projEntry = projects[key] ?? ["sources": [String: [String: Any]]()]
+        var srcMap = (projEntry["sources"] as? [String: [String: Any]]) ?? [:]
+        var changed = false
+
+        for src in sources {
+            guard let sid = src["id"] as? String, !sid.isEmpty else { continue }
+            let rawPath = (src["canonicalPath"] as? String) ?? (src["path"] as? String)
+            guard let rawPath, !rawPath.isEmpty, !isInsideVault(rawPath) else { continue }
+            var rec = srcMap[sid] ?? [:]
+            if rec["canonicalPath"] as? String != rawPath {
+                rec["canonicalPath"] = rawPath
+                changed = true
+            }
+            if let rel = (src["canonicalRelativePath"] as? String) ?? (src["relativePath"] as? String), !rel.isEmpty {
+                if rec["canonicalRelativePath"] as? String != rel {
+                    rec["canonicalRelativePath"] = rel
+                    changed = true
+                }
+            }
+            if let fs = src["fileSize"] { rec["fileSize"] = fs }
+            if let mod = src["modifiedAt"] { rec["modifiedAt"] = mod }
+            if let name = src["name"] as? String, !name.isEmpty { rec["name"] = name }
+            srcMap[sid] = rec
+        }
+
+        if changed {
+            projEntry["sources"] = srcMap
+            projects[key] = projEntry
+            map["projects"] = projects
+            try? writeMapLocked(map)
+        }
+    }
+
+    static func canonicalSources(for projectKey: String) -> [String: [String: Any]] {
+        let key = sanitizeKey(projectKey)
+        mapLock.lock()
+        defer { mapLock.unlock() }
+        let map = readMapLocked()
+        let projects = map["projects"] as? [String: [String: Any]]
+        let srcMap = (projects?[key]?["sources"] as? [String: [String: Any]]) ?? [:]
+        var result = [String: [String: Any]]()
+        for (sid, rec) in srcMap {
+            if let cPath = rec["canonicalPath"] as? String, !cPath.isEmpty {
+                var entry: [String: Any] = ["path": cPath]
+                if let rel = rec["canonicalRelativePath"] as? String, !rel.isEmpty { entry["relativePath"] = rel }
+                if let fs = rec["fileSize"] { entry["fileSize"] = fs }
+                if let mod = rec["modifiedAt"] { entry["modifiedAt"] = mod }
+                result[sid] = entry
+            }
+        }
+        return result
+    }
+
+    static func localSourcePaths(for projectKey: String) -> [String: String] {
+        let key = sanitizeKey(projectKey)
+        let fm = FileManager.default
+        mapLock.lock()
+        let map = readMapLocked()
+        let projects = map["projects"] as? [String: [String: Any]]
+        let srcMap = (projects?[key]?["sources"] as? [String: [String: Any]]) ?? [:]
+        mapLock.unlock()
+
+        var out = [String: String]()
+        for (sid, rec) in srcMap {
+            if let rel = rec["localRelativePath"] as? String, !rel.isEmpty {
+                let url = baseDirectory.appendingPathComponent(rel)
+                if fm.fileExists(atPath: url.path) {
+                    out[sid] = url.path
+                }
+            }
+        }
+        return out
+    }
+
+    static func recordLocalSource(sourceId: String, localURL: URL, projectKey: String, canonicalPath: String? = nil, canonicalRelativePath: String? = nil) throws {
+        let key = sanitizeKey(projectKey)
+        let stdBase = baseDirectory.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+        let stdLocal = localURL.resolvingSymlinksInPath().standardizedFileURL.path
+        guard stdLocal.hasPrefix(stdBase) else {
+            throw StudioError.message("Local source copy must reside inside the app's local media vault.")
+        }
+        let rel = String(stdLocal.dropFirst(stdBase.count))
+        let attrs = try? FileManager.default.attributesOfItem(atPath: localURL.path)
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+
+        mapLock.lock()
+        defer { mapLock.unlock() }
+        var map = readMapLocked()
+        var projects = (map["projects"] as? [String: [String: Any]]) ?? [:]
+        var projEntry = projects[key] ?? ["sources": [String: [String: Any]]()]
+        var srcMap = (projEntry["sources"] as? [String: [String: Any]]) ?? [:]
+        var rec = srcMap[sourceId] ?? [:]
+        rec["localRelativePath"] = rel
+        rec["fileName"] = localURL.lastPathComponent
+        rec["localSize"] = size
+        rec["copiedAt"] = ProjectStore.nowISO()
+        if let canonicalPath, !canonicalPath.isEmpty, !isInsideVault(canonicalPath) {
+            rec["canonicalPath"] = canonicalPath
+        }
+        if let canonicalRelativePath, !canonicalRelativePath.isEmpty {
+            rec["canonicalRelativePath"] = canonicalRelativePath
+        }
+        srcMap[sourceId] = rec
+        projEntry["sources"] = srcMap
+        projects[key] = projEntry
+        map["projects"] = projects
+        try writeMapLocked(map)
+    }
+
+    private static func safeFileName(_ raw: String) -> String {
+        let cleaned = raw
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "audio.wav" : cleaned
+    }
+
+    private static func copyFileAtomically(from src: URL, to dst: URL) throws -> Int64 {
+        let fm = FileManager.default
+        try ensureDirectoryExcluded(dst.deletingLastPathComponent())
+        let stdSrc = src.resolvingSymlinksInPath().standardizedFileURL
+        let stdDst = dst.resolvingSymlinksInPath().standardizedFileURL
+        if stdSrc.path == stdDst.path {
+            excludeFromBackup(dst)
+            return (try? fm.attributesOfItem(atPath: dst.path)[.size] as? NSNumber)?.int64Value ?? 0
+        }
+        // Skip copy if identical size already exists at destination
+        let srcSize = (try? fm.attributesOfItem(atPath: src.path)[.size] as? NSNumber)?.int64Value ?? -1
+        if fm.fileExists(atPath: dst.path),
+           let dstSize = (try? fm.attributesOfItem(atPath: dst.path)[.size] as? NSNumber)?.int64Value,
+           srcSize > 0 && dstSize == srcSize {
+            excludeFromBackup(dst)
+            return dstSize
+        }
+        let temp = dst.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).tmp")
+        defer { try? fm.removeItem(at: temp) }
+        try fm.copyItem(at: src, to: temp)
+        if fm.fileExists(atPath: dst.path) {
+            _ = try fm.replaceItemAt(dst, withItemAt: temp)
+        } else {
+            try fm.moveItem(at: temp, to: dst)
+        }
+        excludeFromBackup(dst)
+        return (try? fm.attributesOfItem(atPath: dst.path)[.size] as? NSNumber)?.int64Value ?? max(0, srcSize)
+    }
+
+    /// Copies a newly imported audio file into the local media vault so iPad retains
+    /// permanent offline access after temporary document-picker permissions expire.
+    static func copyImportedAudioToLocalVault(url: URL, projectKey: String) throws -> URL {
+        let started = url.startAccessingSecurityScopedResource()
+        defer { if started { url.stopAccessingSecurityScopedResource() } }
+        let dir = projectMediaDirectory(for: projectKey)
+        try ensureDirectoryExcluded(dir)
+        let baseName = safeFileName(url.lastPathComponent)
+        let fm = FileManager.default
+        let srcSize = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? -1
+        var candidate = dir.appendingPathComponent(baseName)
+        if fm.fileExists(atPath: candidate.path) {
+            let existingSize = (try? fm.attributesOfItem(atPath: candidate.path)[.size] as? NSNumber)?.int64Value ?? -2
+            if srcSize > 0 && existingSize == srcSize {
+                excludeFromBackup(candidate)
+                return candidate
+            }
+            let stem = candidate.deletingPathExtension().lastPathComponent
+            let ext = candidate.pathExtension
+            var idx = 2
+            while fm.fileExists(atPath: candidate.path) {
+                let nextName = ext.isEmpty ? "\(stem)_\(idx)" : "\(stem)_\(idx).\(ext)"
+                candidate = dir.appendingPathComponent(nextName)
+                idx += 1
+            }
+        }
+        _ = try copyFileAtomically(from: url, to: candidate)
+        return candidate
+    }
+
+    /// Matches user-selected audio files/folders to project sources and copies them into
+    /// the device-local media vault (deduplicating split-stereo L/R sources to one file copy).
+    static func copySourcesToLocalVault(
+        sources: [[String: Any]],
+        selectedURLs: [URL],
+        projectKey: String,
+        projectDirectory: URL? = nil,
+        progress: ((String, Double) -> Void)? = nil
+    ) throws -> [String: Any] {
+        var accessed = [URL]()
+        for url in selectedURLs {
+            if url.startAccessingSecurityScopedResource() {
+                accessed.append(url)
+            }
+        }
+        defer {
+            for url in accessed { url.stopAccessingSecurityScopedResource() }
+        }
+
+        let fm = FileManager.default
+        var candidateFiles = [URL]()
+        var seenFilePaths = Set<String>()
+        func addFile(_ u: URL) {
+            let std = u.resolvingSymlinksInPath().standardizedFileURL
+            if seenFilePaths.insert(std.path).inserted {
+                candidateFiles.append(u)
+            }
+        }
+        for url in selectedURLs {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
+            if !isDir.boolValue {
+                addFile(url)
+            } else if let enumerator = fm.enumerator(
+                at: url,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) {
+                var count = 0
+                for case let item as URL in enumerator {
+                    count += 1
+                    if count > 2000 { break }
+                    let vals = try? item.resourceValues(forKeys: [.isDirectoryKey])
+                    if vals?.isDirectory != true {
+                        addFile(item)
+                    }
+                }
+            }
+        }
+
+        let existingLocal = localSourcePaths(for: projectKey)
+        let missingSources = sources.filter { src in
+            guard let sid = src["id"] as? String else { return false }
+            if let lp = existingLocal[sid], fm.fileExists(atPath: lp) { return false }
+            if let p = src["path"] as? String, fm.fileExists(atPath: p) { return false }
+            return true
+        }
+        let missingUniqueBaseNames: Set<String> = Set(missingSources.compactMap { src in
+            let raw = (src["canonicalPath"] as? String) ?? (src["path"] as? String) ?? (src["name"] as? String) ?? ""
+            let base = URL(fileURLWithPath: raw).lastPathComponent
+            return base.isEmpty ? nil : base.precomposedStringWithCanonicalMapping
+        })
+        let allMissingShareSingleFile = !missingSources.isEmpty && (missingSources.count == 1 || missingUniqueBaseNames.count == 1)
+
+        let vaultDir = projectMediaDirectory(for: projectKey)
+        try ensureDirectoryExcluded(vaultDir)
+
+        var copiedByPickedPath = [String: URL]()
+        var resolvedById = [String: [String: Any]]()
+        var copiedCount = 0
+        var copiedBytes: Int64 = 0
+        var remainingMissing = [String]()
+        var remainingMissingIds = [String]()
+
+        for (index, src) in sources.enumerated() {
+            guard let sid = src["id"] as? String else { continue }
+            if let lp = existingLocal[sid], fm.fileExists(atPath: lp) {
+                continue
+            }
+            let expectedSize = (src["fileSize"] as? NSNumber)?.int64Value
+            let canonicalPath = (src["canonicalPath"] as? String) ?? (src["path"] as? String)
+            let canonicalRelPath = (src["canonicalRelativePath"] as? String) ?? (src["relativePath"] as? String)
+            let rawBaseName = canonicalPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? ""
+            let displayName = (src["name"] as? String) ?? ""
+            let targetName = (src["channelIndex"] != nil && !rawBaseName.isEmpty) ? rawBaseName : (!displayName.isEmpty ? displayName : rawBaseName)
+            let targetNFC = targetName.precomposedStringWithCanonicalMapping
+            let altNFC = rawBaseName.precomposedStringWithCanonicalMapping
+
+            var matchedURL: URL?
+            var fallbackURL: URL?
+            for f in candidateFiles {
+                let fNFC = f.lastPathComponent.precomposedStringWithCanonicalMapping
+                if fNFC == targetNFC || (!altNFC.isEmpty && fNFC == altNFC) {
+                    let size = (try? fm.attributesOfItem(atPath: f.path)[.size] as? NSNumber)?.int64Value
+                    if expectedSize == nil || size == expectedSize {
+                        matchedURL = f
+                        break
+                    }
+                    if fallbackURL == nil { fallbackURL = f }
+                }
+            }
+            if matchedURL == nil, let fallbackURL {
+                matchedURL = fallbackURL
+            }
+            if matchedURL == nil, allMissingShareSingleFile, candidateFiles.count == 1 {
+                matchedURL = candidateFiles[0]
+            }
+
+            guard let picked = matchedURL else {
+                remainingMissing.append(canonicalPath ?? targetName)
+                remainingMissingIds.append(sid)
+                continue
+            }
+
+            let pickedStdPath = picked.resolvingSymlinksInPath().standardizedFileURL.path
+            let localDst: URL
+            if let alreadyCopied = copiedByPickedPath[pickedStdPath] {
+                localDst = alreadyCopied
+            } else {
+                progress?(picked.lastPathComponent, Double(index) / Double(max(1, sources.count)))
+                let dstName = safeFileName(picked.lastPathComponent)
+                let dst = vaultDir.appendingPathComponent(dstName)
+                let bytes = try copyFileAtomically(from: picked, to: dst)
+                copiedByPickedPath[pickedStdPath] = dst
+                copiedCount += 1
+                copiedBytes += bytes
+                localDst = dst
+            }
+
+            try recordLocalSource(
+                sourceId: sid,
+                localURL: localDst,
+                projectKey: projectKey,
+                canonicalPath: canonicalPath,
+                canonicalRelativePath: canonicalRelPath
+            )
+
+            var entry: [String: Any] = [
+                "path": localDst.path,
+                "localCopyCached": true
+            ]
+            if let canonicalPath, !canonicalPath.isEmpty, !isInsideVault(canonicalPath) {
+                entry["canonicalPath"] = canonicalPath
+            }
+            if let canonicalRelPath, !canonicalRelPath.isEmpty {
+                entry["canonicalRelativePath"] = canonicalRelPath
+            }
+            if let attrs = try? fm.attributesOfItem(atPath: localDst.path) {
+                if let size = attrs[.size] as? NSNumber { entry["fileSize"] = size }
+                if let mdate = attrs[.modificationDate] as? Date { entry["modifiedAt"] = ISO8601DateFormatter().string(from: mdate) }
+            }
+
+            // Ensure waveform peaks exist if missing
+            let existingPeaks = src["peaks"] as? [Any]
+            if existingPeaks == nil || existingPeaks!.isEmpty {
+                let channelIndex = (src["channelIndex"] as? NSNumber)?.intValue
+                if let dir = projectDirectory,
+                   let compact = ProjectStore.readCompactPeaks(at: dir.appendingPathComponent("cache/peaks/\(sid).u16")),
+                   !compact.isEmpty {
+                    entry["peaks"] = compact.map { Double($0) }
+                } else if let inspected = try? AudioEngine.inspect(url: localDst, channelIndex: channelIndex),
+                          let regenerated = inspected["peaks"] as? [Any], !regenerated.isEmpty {
+                    entry["peaks"] = regenerated
+                    if let dir = projectDirectory {
+                        let pU16 = dir.appendingPathComponent("cache/peaks/\(sid).u16")
+                        try? ProjectStore.writeCompactPeaks(regenerated, to: pU16, coordinated: true)
+                    }
+                }
+            }
+            resolvedById[sid] = entry
+        }
+        progress?("", 1.0)
+
+        let updatedSources: [[String: Any]] = sources.map { src in
+            guard let sid = src["id"] as? String, let patch = resolvedById[sid] else { return src }
+            var copy = src
+            for (k, v) in patch { copy[k] = v }
+            return copy
+        }
+
+        return [
+            "resolved": resolvedById,
+            "relinkedCount": resolvedById.count,
+            "copiedCount": copiedCount,
+            "copiedBytes": copiedBytes,
+            "remainingMissing": remainingMissing,
+            "remainingMissingIds": remainingMissingIds,
+            "localMedia": mediaStatus(for: updatedSources, projectKey: projectKey)
+        ]
+    }
+
+    static func mediaStatus(for sources: [[String: Any]], projectKey: String) -> [String: Any] {
+        let fm = FileManager.default
+        let localPaths = localSourcePaths(for: projectKey)
+        var items = [[String: Any]]()
+        var cachedCount = 0
+        var seenLocalPaths = Set<String>()
+        var totalLocalBytes: Int64 = 0
+
+        for src in sources {
+            guard let sid = src["id"] as? String else { continue }
+            let canonicalPath = (src["canonicalPath"] as? String) ?? (src["path"] as? String) ?? ""
+            let rawBase = URL(fileURLWithPath: canonicalPath).lastPathComponent
+            let name = (src["name"] as? String) ?? rawBase
+            let fileName = (src["channelIndex"] != nil && !rawBase.isEmpty) ? rawBase : (!rawBase.isEmpty ? rawBase : name)
+            let expectedBytes = (src["fileSize"] as? NSNumber)?.int64Value ?? 0
+
+            let localPath: String?
+            if let mapped = localPaths[sid], fm.fileExists(atPath: mapped) {
+                localPath = mapped
+            } else if let current = src["path"] as? String, fm.fileExists(atPath: current) {
+                localPath = current
+            } else {
+                localPath = nil
+            }
+            let cached = localPath != nil
+            var localBytes: Int64 = 0
+            if let localPath {
+                cachedCount += 1
+                localBytes = (try? fm.attributesOfItem(atPath: localPath)[.size] as? NSNumber)?.int64Value ?? 0
+                let std = URL(fileURLWithPath: localPath).resolvingSymlinksInPath().standardizedFileURL.path
+                if seenLocalPaths.insert(std).inserted {
+                    totalLocalBytes += localBytes
+                }
+            }
+            var item: [String: Any] = [
+                "id": sid,
+                "name": name,
+                "fileName": fileName,
+                "expectedBytes": expectedBytes,
+                "localBytes": localBytes,
+                "cached": cached
+            ]
+            if let localPath { item["localPath"] = localPath }
+            if let ch = src["channelIndex"] { item["channelIndex"] = ch }
+            items.append(item)
+        }
+
+        return [
+            "projectKey": sanitizeKey(projectKey),
+            "cachedCount": cachedCount,
+            "totalCount": items.count,
+            "totalLocalBytes": totalLocalBytes,
+            "allCached": items.isEmpty || cachedCount == items.count,
+            "sources": items
+        ]
+    }
+
+    static func removeLocalCopies(for projectKey: String) throws -> Int64 {
+        let key = sanitizeKey(projectKey)
+        let fm = FileManager.default
+        let dir = projectMediaDirectory(for: key)
+        var freed: Int64 = 0
+        if let enumerator = fm.enumerator(at: dir, includingPropertiesForKeys: [.fileSizeKey]) {
+            for case let file as URL in enumerator {
+                if let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
+                    freed += Int64(size)
+                }
+            }
+        }
+        if fm.fileExists(atPath: dir.path) {
+            try fm.removeItem(at: dir)
+        }
+        mapLock.lock()
+        defer { mapLock.unlock() }
+        var map = readMapLocked()
+        var projects = (map["projects"] as? [String: [String: Any]]) ?? [:]
+        if var projEntry = projects[key], var srcMap = projEntry["sources"] as? [String: [String: Any]] {
+            // Preserve canonical Mac paths so future saves still won't clobber them!
+            for (sid, var rec) in srcMap {
+                rec.removeValue(forKey: "localRelativePath")
+                rec.removeValue(forKey: "localSize")
+                rec.removeValue(forKey: "copiedAt")
+                srcMap[sid] = rec
+            }
+            projEntry["sources"] = srcMap
+            projects[key] = projEntry
+            map["projects"] = projects
+            try? writeMapLocked(map)
+        }
+        return freed
+    }
+}
+
+/// Coordinates Mac ↔ iPad edit syncing over iCloud Drive (ubiquity container or linked iCloud Drive folder)
+/// while keeping raw source recordings and large processed WAV caches strictly device-local.
+enum CloudSyncManager {
+    static let defaultContainerIdentifier = "iCloud.com.twoofcoins.studio"
+    static let fallbackDriveFolderName = "Two Of Coins Studio"
+    static let projectsSubpath = "projects"
+
+    private static let deviceIdDefaultsKey = "studio.cloudSync.deviceId"
+    private static let customFolderBookmarkKey = "studio.cloudSync.customFolderBookmark"
+    private static let customFolderPathKey = "studio.cloudSync.customFolderPath"
+    private static let rootLock = NSLock()
+    private static var cachedUbiquityContainerURL: URL?
+    private static var didProbeUbiquityContainer = false
+    private static var activeSecurityScopedRoot: URL?
+
+    struct RootInfo {
+        let rootURL: URL?
+        let projectsURL: URL?
+        let mode: String
+        let available: Bool
+        let displayPath: String
+        let containerId: String
+
+        var dictionary: [String: Any] {
+            [
+                "available": available,
+                "mode": mode,
+                "displayPath": displayPath,
+                "rootPath": rootURL?.path ?? "",
+                "projectsPath": projectsURL?.path ?? "",
+                "containerId": containerId,
+                "deviceName": CloudSyncManager.deviceName,
+                "platform": CloudSyncManager.platformName
+            ]
+        }
+    }
+
+    static var deviceId: String {
+        if let existing = UserDefaults.standard.string(forKey: deviceIdDefaultsKey), !existing.isEmpty {
+            return existing
+        }
+        let id = UUID().uuidString
+        UserDefaults.standard.set(id, forKey: deviceIdDefaultsKey)
+        return id
+    }
+
+    static var platformName: String {
+        #if os(iOS)
+        return "iPadOS"
+        #else
+        return "macOS"
+        #endif
+    }
+
+    private static var cachedDeviceName: String = {
+        #if os(iOS)
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated { UIDevice.current.name }
+        }
+        return "iPad"
+        #else
+        return Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+        #endif
+    }()
+
+    static var deviceName: String {
+        #if os(iOS)
+        if Thread.isMainThread {
+            let name = MainActor.assumeIsolated { UIDevice.current.name }
+            if !name.isEmpty { cachedDeviceName = name }
+        }
+        return cachedDeviceName
+        #else
+        return cachedDeviceName
+        #endif
+    }
+
+    static func warmDeviceNameOnMainThread() {
+        #if os(iOS)
+        if Thread.isMainThread {
+            cachedDeviceName = MainActor.assumeIsolated { UIDevice.current.name }
+        }
+        #endif
+    }
+
+    static func invalidateCachedRoot() {
+        rootLock.lock()
+        didProbeUbiquityContainer = false
+        cachedUbiquityContainerURL = nil
+        rootLock.unlock()
+    }
+
+    static func linkCustomFolder(url: URL) throws -> RootInfo {
+        let started = url.startAccessingSecurityScopedResource()
+        defer { if started { url.stopAccessingSecurityScopedResource() } }
+        #if os(iOS)
+        let bookmark = try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
+        #else
+        let bookmark = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+        #endif
+        UserDefaults.standard.set(bookmark, forKey: customFolderBookmarkKey)
+        UserDefaults.standard.set(url.path, forKey: customFolderPathKey)
+        invalidateCachedRoot()
+        let info = resolveCloudRoot()
+        if let projectsURL = info.projectsURL {
+            try? FileManager.default.createDirectory(at: projectsURL, withIntermediateDirectories: true)
+        }
+        return info
+    }
+
+    static func unlinkCustomFolder() -> RootInfo {
+        rootLock.lock()
+        if let prev = activeSecurityScopedRoot {
+            prev.stopAccessingSecurityScopedResource()
+            activeSecurityScopedRoot = nil
+        }
+        rootLock.unlock()
+        UserDefaults.standard.removeObject(forKey: customFolderBookmarkKey)
+        UserDefaults.standard.removeObject(forKey: customFolderPathKey)
+        invalidateCachedRoot()
+        return resolveCloudRoot()
+    }
+
+    private static func resolveCustomBookmarkURL() -> URL? {
+        guard let data = UserDefaults.standard.data(forKey: customFolderBookmarkKey) else { return nil }
+        var stale = false
+        #if os(iOS)
+        guard let url = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else {
+            return nil
+        }
+        #else
+        guard let url = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else {
+            if let path = UserDefaults.standard.string(forKey: customFolderPathKey), !path.isEmpty {
+                return URL(fileURLWithPath: path, isDirectory: true)
+            }
+            return nil
+        }
+        #endif
+        rootLock.lock()
+        if activeSecurityScopedRoot?.path != url.path {
+            activeSecurityScopedRoot?.stopAccessingSecurityScopedResource()
+            if url.startAccessingSecurityScopedResource() {
+                activeSecurityScopedRoot = url
+            }
+        }
+        rootLock.unlock()
+        if stale {
+            #if os(iOS)
+            if let fresh = try? url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil) {
+                UserDefaults.standard.set(fresh, forKey: customFolderBookmarkKey)
+            }
+            #else
+            if let fresh = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
+                UserDefaults.standard.set(fresh, forKey: customFolderBookmarkKey)
+            }
+            #endif
+        }
+        return url
+    }
+
+    private static func probeUbiquityDocumentsURL() -> URL? {
+        rootLock.lock()
+        if didProbeUbiquityContainer {
+            let cached = cachedUbiquityContainerURL
+            rootLock.unlock()
+            return cached
+        }
+        rootLock.unlock()
+        let url = FileManager.default
+            .url(forUbiquityContainerIdentifier: defaultContainerIdentifier)?
+            .appendingPathComponent("Documents", isDirectory: true)
+        rootLock.lock()
+        cachedUbiquityContainerURL = url
+        didProbeUbiquityContainer = true
+        rootLock.unlock()
+        return url
+    }
+
+    static func resolveCloudRoot() -> RootInfo {
+        let fm = FileManager.default
+
+        // 1. Explicit env override (used in automated tests and custom setups)
+        if let override = ProcessInfo.processInfo.environment["TWOOFCOINS_ICLOUD_DIR"], !override.isEmpty {
+            let root = URL(fileURLWithPath: override, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL
+            let projects = root.appendingPathComponent(projectsSubpath, isDirectory: true)
+            return RootInfo(
+                rootURL: root,
+                projectsURL: projects,
+                mode: "override",
+                available: true,
+                displayPath: root.path,
+                containerId: defaultContainerIdentifier
+            )
+        }
+
+        // 2. User-linked custom folder (iCloud Drive folder bookmark)
+        if let custom = resolveCustomBookmarkURL() {
+            let projects = custom.appendingPathComponent(projectsSubpath, isDirectory: true)
+            return RootInfo(
+                rootURL: custom,
+                projectsURL: projects,
+                mode: "custom_bookmark",
+                available: true,
+                displayPath: custom.lastPathComponent,
+                containerId: defaultContainerIdentifier
+            )
+        }
+
+        // 3. Native Apple iCloud ubiquity container (works automatically on signed iPad & Mac builds)
+        if let ubiquityDocs = probeUbiquityDocumentsURL() {
+            let projects = ubiquityDocs.appendingPathComponent(projectsSubpath, isDirectory: true)
+            return RootInfo(
+                rootURL: ubiquityDocs,
+                projectsURL: projects,
+                mode: "ubiquity_container",
+                available: true,
+                displayPath: "iCloud Drive / Two Of Coins Studio",
+                containerId: defaultContainerIdentifier
+            )
+        }
+
+        #if os(macOS)
+        // 4. On unsandboxed/CLI macOS builds, check the live ubiquity container directory managed by bird first
+        let mobileDocs = fm.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Mobile Documents", isDirectory: true)
+        let containerFolderName = defaultContainerIdentifier.replacingOccurrences(of: ".", with: "~")
+        let directContainerDocs = mobileDocs
+            .appendingPathComponent(containerFolderName, isDirectory: true)
+            .appendingPathComponent("Documents", isDirectory: true)
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: directContainerDocs.path, isDirectory: &isDir), isDir.boolValue {
+            let projects = directContainerDocs.appendingPathComponent(projectsSubpath, isDirectory: true)
+            return RootInfo(
+                rootURL: directContainerDocs,
+                projectsURL: projects,
+                mode: "ubiquity_container",
+                available: true,
+                displayPath: "iCloud Drive / Two Of Coins Studio",
+                containerId: defaultContainerIdentifier
+            )
+        }
+
+        // 5. Fallback to standard iCloud Drive folder on macOS when iCloud Drive is mounted
+        let cloudDocs = mobileDocs.appendingPathComponent("com~apple~CloudDocs", isDirectory: true)
+        var cloudDocsIsDir: ObjCBool = false
+        if fm.fileExists(atPath: cloudDocs.path, isDirectory: &cloudDocsIsDir), cloudDocsIsDir.boolValue {
+            let folder = cloudDocs.appendingPathComponent(fallbackDriveFolderName, isDirectory: true)
+            let projects = folder.appendingPathComponent(projectsSubpath, isDirectory: true)
+            return RootInfo(
+                rootURL: folder,
+                projectsURL: projects,
+                mode: "icloud_drive_folder",
+                available: true,
+                displayPath: "iCloud Drive / \(fallbackDriveFolderName)",
+                containerId: defaultContainerIdentifier
+            )
+        }
+        return RootInfo(
+            rootURL: nil,
+            projectsURL: nil,
+            mode: "unavailable",
+            available: false,
+            displayPath: "",
+            containerId: defaultContainerIdentifier
+        )
+        #else
+        // On iPad Simulator or signed-out iPad, provide a graceful local fallback so the app remains usable
+        #if targetEnvironment(simulator)
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
+        let fallbackRoot = docs.appendingPathComponent("TwoOfCoinsCloudLocal", isDirectory: true)
+        let projects = fallbackRoot.appendingPathComponent(projectsSubpath, isDirectory: true)
+        return RootInfo(
+            rootURL: fallbackRoot,
+            projectsURL: projects,
+            mode: "simulator_local",
+            available: true,
+            displayPath: "Simulator Local Sync Folder",
+            containerId: defaultContainerIdentifier
+        )
+        #else
+        return RootInfo(
+            rootURL: nil,
+            projectsURL: nil,
+            mode: "unavailable",
+            available: false,
+            displayPath: "",
+            containerId: defaultContainerIdentifier
+        )
+        #endif
+        #endif
+    }
+
+    static func isCloudProjectDirectory(_ directory: URL) -> Bool {
+        let std = directory.resolvingSymlinksInPath().standardizedFileURL.path
+        let root = resolveCloudRoot()
+        if let projectsURL = root.projectsURL {
+            let prefix = projectsURL.resolvingSymlinksInPath().standardizedFileURL.path
+            if std == prefix || std.hasPrefix(prefix + "/") {
+                return true
+            }
+        }
+        if let rootURL = root.rootURL, root.mode != "simulator_local" {
+            let prefix = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
+            if std.hasPrefix(prefix + "/") {
+                return true
+            }
+        }
+        return std.contains("/Library/Mobile Documents/")
+    }
+
+    static func projectKey(for directory: URL?, project: [String: Any]? = nil) -> String {
+        if let cloudSync = project?["cloudSync"] as? [String: Any],
+           let syncId = cloudSync["syncId"] as? String, !syncId.isEmpty {
+            return LocalMediaVault.sanitizeKey(syncId)
+        }
+        if let directory,
+           let manifestURL = ProjectStore.findManifest(in: directory),
+           let data = try? Data(contentsOf: manifestURL),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let cloudSync = obj["cloudSync"] as? [String: Any],
+           let syncId = cloudSync["syncId"] as? String, !syncId.isEmpty {
+            return LocalMediaVault.sanitizeKey(syncId)
+        }
+        if let directory {
+            return LocalMediaVault.sanitizeKey(directory.lastPathComponent)
+        }
+        return "local_project"
+    }
+
+    static func nextCloudSyncMetadata(existing: [String: Any]?, syncIdOverride: String? = nil) -> [String: Any] {
+        let existingSyncId = (existing?["syncId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let syncId = syncIdOverride ?? existingSyncId ?? UUID().uuidString
+        let prevRev = (existing?["revision"] as? NSNumber)?.intValue ?? 0
+        return [
+            "syncId": syncId,
+            "revision": prevRev + 1,
+            "lastEditedByDevice": deviceName,
+            "lastEditedByDeviceId": deviceId,
+            "lastEditedByPlatform": platformName,
+            "lastEditedAt": ProjectStore.nowISO()
+        ]
+    }
+
+    /// Triggers iCloud download for lightweight project files (.podcaststudio, transcripts, sync, peaks).
+    static func ensureDownloaded(projectDirectory: URL, waitSeconds: TimeInterval = 4.0) {
+        let fm = FileManager.default
+        func triggerDownloadIfNeeded(_ url: URL) {
+            var actualURL = url
+            let name = url.lastPathComponent
+            if name.hasPrefix(".") && name.hasSuffix(".icloud") {
+                let trimmed = String(name.dropFirst().dropLast(".icloud".count))
+                actualURL = url.deletingLastPathComponent().appendingPathComponent(trimmed)
+            }
+            if let values = try? actualURL.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]),
+               let status = values.ubiquitousItemDownloadingStatus,
+               status == .current {
+                return
+            }
+            try? fm.startDownloadingUbiquitousItem(at: actualURL)
+        }
+
+        let topFiles = ["project.podcaststudio", "sync.json", "audio-processing.json", "history.jsonl"]
+        for f in topFiles {
+            triggerDownloadIfNeeded(projectDirectory.appendingPathComponent(f))
+            let placeholder = projectDirectory.appendingPathComponent(".\(f).icloud")
+            if fm.fileExists(atPath: placeholder.path) {
+                triggerDownloadIfNeeded(placeholder)
+            }
+        }
+        for sub in ["transcripts", "cache/peaks"] {
+            let subDir = projectDirectory.appendingPathComponent(sub, isDirectory: true)
+            if let items = try? fm.contentsOfDirectory(at: subDir, includingPropertiesForKeys: [.ubiquitousItemDownloadingStatusKey], options: []) {
+                for item in items {
+                    triggerDownloadIfNeeded(item)
+                }
+            }
+        }
+
+        // Briefly wait if the primary manifest is still materializing from iCloud
+        let manifestURL = projectDirectory.appendingPathComponent("project.podcaststudio")
+        let deadline = Date().addingTimeInterval(waitSeconds)
+        while !fm.fileExists(atPath: manifestURL.path) && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+    }
+
+    static func checkConflicts(in projectDirectory: URL) -> [[String: Any]] {
+        let manifestURL = ProjectStore.findManifest(in: projectDirectory)
+            ?? projectDirectory.appendingPathComponent("project.podcaststudio")
+        guard let conflicts = NSFileVersion.unresolvedConflictVersionsOfItem(at: manifestURL), !conflicts.isEmpty else {
+            return []
+        }
+        return conflicts.enumerated().map { idx, version in
+            var info: [String: Any] = [
+                "id": version.url.lastPathComponent + "_\(idx)",
+                "url": version.url.path,
+                "localizedName": version.localizedName ?? "Conflict version",
+                "modifiedAt": version.modificationDate.map { ISO8601DateFormatter().string(from: $0) } ?? "",
+                "device": version.localizedNameOfSavingComputer ?? "Another device"
+            ]
+            if let data = try? Data(contentsOf: version.url),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if let cs = obj["cloudSync"] as? [String: Any] {
+                    if let dev = cs["lastEditedByDevice"] as? String { info["device"] = dev }
+                    if let rev = cs["revision"] { info["revision"] = rev }
+                    if let editedAt = cs["lastEditedAt"] as? String { info["modifiedAt"] = editedAt }
+                }
+                if let clips = obj["clips"] as? [Any] { info["clipCount"] = clips.count }
+            }
+            return info
+        }
+    }
+
+    static func resolveConflicts(in projectDirectory: URL, choice: String, conflictURLPath: String? = nil) throws -> [String: Any] {
+        let manifestURL = ProjectStore.findManifest(in: projectDirectory)
+            ?? projectDirectory.appendingPathComponent("project.podcaststudio")
+        let conflicts = NSFileVersion.unresolvedConflictVersionsOfItem(at: manifestURL) ?? []
+        guard !conflicts.isEmpty else { return ["resolved": true, "reloaded": false] }
+
+        let chosenVersion: NSFileVersion? = {
+            if let path = conflictURLPath {
+                return conflicts.first { $0.url.path == path } ?? conflicts.first
+            }
+            return conflicts.sorted { ($0.modificationDate ?? .distantPast) > ($1.modificationDate ?? .distantPast) }.first
+        }()
+
+        var conflictCopyDir: URL? = nil
+        if choice == "useConflict", let chosenVersion {
+            var coordErr: NSError?
+            var replaceErr: Error?
+            let coordinator = NSFileCoordinator(filePresenter: nil)
+            coordinator.coordinate(writingItemAt: manifestURL, options: .forReplacing, error: &coordErr) { targetURL in
+                do {
+                    _ = try chosenVersion.replaceItem(at: targetURL, options: [])
+                } catch {
+                    replaceErr = error
+                }
+            }
+            if let replaceErr { throw replaceErr }
+            if let coordErr { throw coordErr }
+        } else if choice == "keepBoth", let chosenVersion {
+            let parent = projectDirectory.deletingLastPathComponent()
+            let baseName = projectDirectory.lastPathComponent + "_conflict"
+            var candidate = parent.appendingPathComponent(baseName, isDirectory: true)
+            var idx = 2
+            while FileManager.default.fileExists(atPath: candidate.path) {
+                candidate = parent.appendingPathComponent("\(baseName)_\(idx)", isDirectory: true)
+                idx += 1
+            }
+            try ProjectStore.ensureSubdirectories(in: candidate)
+            try ProjectStore.copyProjectArtifacts(from: projectDirectory, to: candidate)
+            let conflictData = try Data(contentsOf: chosenVersion.url)
+            if var obj = try JSONSerialization.jsonObject(with: conflictData) as? [String: Any] {
+                var cs = (obj["cloudSync"] as? [String: Any]) ?? [:]
+                cs["syncId"] = UUID().uuidString
+                obj["cloudSync"] = cs
+                obj["name"] = ((obj["name"] as? String) ?? candidate.lastPathComponent) + " (Conflict Copy)"
+                let outData = try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys])
+                try outData.write(to: candidate.appendingPathComponent("project.podcaststudio"), options: .atomic)
+            } else {
+                try conflictData.write(to: candidate.appendingPathComponent("project.podcaststudio"), options: .atomic)
+            }
+            conflictCopyDir = candidate
+        }
+
+        for v in conflicts { v.isResolved = true }
+        try? NSFileVersion.removeOtherVersionsOfItem(at: manifestURL)
+        var res: [String: Any] = ["resolved": true, "reloaded": choice == "useConflict"]
+        if let conflictCopyDir { res["conflictCopyDirectory"] = conflictCopyDir.path }
+        return res
+    }
+
+    static func loadProject(url: URL, isIPad: Bool) throws -> [String: Any] {
+        var isDir: ObjCBool = false
+        let fm = FileManager.default
+        let targetDir: URL?
+        if fm.fileExists(atPath: url.path, isDirectory: &isDir) {
+            targetDir = isDir.boolValue ? url : (url.lastPathComponent == "project.podcaststudio" ? url.deletingLastPathComponent() : nil)
+        } else if url.lastPathComponent == "project.podcaststudio" {
+            targetDir = url.deletingLastPathComponent()
+        } else {
+            targetDir = nil
+        }
+
+        let isCloud = targetDir.map { isCloudProjectDirectory($0) } ?? false
+        if isCloud, let dir = targetDir {
+            ensureDownloaded(projectDirectory: dir)
+        }
+
+        let pKey = projectKey(for: targetDir)
+        var loadOpts = ProjectStore.LoadOptions()
+        loadOpts.coordinated = isCloud
+        if isCloud {
+            loadOpts.externalProcessedCacheDir = LocalMediaVault.processedCacheDirectory(for: pKey)
+        }
+        if isIPad {
+            loadOpts.localSourcePathsById = LocalMediaVault.localSourcePaths(for: pKey)
+            loadOpts.extraSearchDirs = [LocalMediaVault.projectMediaDirectory(for: pKey)]
+            loadOpts.preserveCanonicalPaths = true
+        }
+
+        var loaded = try ProjectStore.load(url: url, options: loadOpts)
+        if let proj = loaded["project"] as? [String: Any] {
+            let resolvedKey = projectKey(for: targetDir, project: proj)
+            if isIPad, let sources = proj["sources"] as? [[String: Any]] {
+                LocalMediaVault.rememberCanonicalSources(from: sources, projectKey: resolvedKey)
+            }
+            loaded["projectKey"] = resolvedKey
+            loaded["isCloud"] = isCloud
+            if let cloudSync = proj["cloudSync"] as? [String: Any] {
+                loaded["cloudSync"] = cloudSync
+            }
+            if let sources = proj["sources"] as? [[String: Any]] {
+                loaded["localMedia"] = LocalMediaVault.mediaStatus(for: sources, projectKey: resolvedKey)
+            }
+        }
+        if isCloud, let dir = targetDir {
+            let conflicts = checkConflicts(in: dir)
+            if !conflicts.isEmpty {
+                loaded["conflicts"] = conflicts
+            }
+        }
+        return loaded
+    }
+
+    static func saveProject(
+        project: [String: Any],
+        to directory: URL,
+        isIPad: Bool,
+        historyEntry: [String: Any]? = nil,
+        syncDetails: [String: Any]? = nil,
+        uiState: [String: Any]? = nil,
+        forceWriteTranscripts: Bool = false
+    ) throws -> [String: Any] {
+        let isCloud = isCloudProjectDirectory(directory)
+        let pKey = projectKey(for: directory, project: project)
+        var saveOpts = ProjectStore.SaveOptions()
+        saveOpts.coordinated = isCloud
+        saveOpts.deviceName = deviceName
+        saveOpts.preferCompactPeaks = isCloud
+
+        if isCloud {
+            saveOpts.externalProcessedCacheDir = LocalMediaVault.processedCacheDirectory(for: pKey)
+            let existingCloudMeta: [String: Any]? = {
+                if let inProj = project["cloudSync"] as? [String: Any] { return inProj }
+                if let manifestURL = ProjectStore.findManifest(in: directory),
+                   let data = try? Data(contentsOf: manifestURL),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    return obj["cloudSync"] as? [String: Any]
+                }
+                return nil
+            }()
+            saveOpts.cloudSync = nextCloudSyncMetadata(existing: existingCloudMeta)
+        }
+
+        if isIPad {
+            var canonical = LocalMediaVault.canonicalSources(for: pKey)
+            if let sources = project["sources"] as? [[String: Any]] {
+                for src in sources {
+                    guard let sid = src["id"] as? String else { continue }
+                    if canonical[sid] == nil, let cPath = src["canonicalPath"] as? String, !cPath.isEmpty, !LocalMediaVault.isInsideVault(cPath) {
+                        var entry: [String: Any] = ["path": cPath]
+                        if let rel = src["canonicalRelativePath"] as? String, !rel.isEmpty { entry["relativePath"] = rel }
+                        if let fs = src["fileSize"] { entry["fileSize"] = fs }
+                        if let mod = src["modifiedAt"] { entry["modifiedAt"] = mod }
+                        canonical[sid] = entry
+                    }
+                }
+            }
+            saveOpts.canonicalSourcesById = canonical
+        }
+
+        var result = try ProjectStore.save(
+            project: project,
+            to: directory,
+            historyEntry: historyEntry,
+            syncDetails: syncDetails,
+            uiState: uiState,
+            forceWriteTranscripts: forceWriteTranscripts,
+            options: saveOpts
+        )
+        result["isCloud"] = isCloud
+        result["projectKey"] = pKey
+        if let cs = saveOpts.cloudSync {
+            result["cloudSync"] = cs
+        }
+        return result
+    }
+
+    /// Publishes an existing local project (or unsaved project) into the iCloud Sync Projects folder
+    /// without copying raw audio files or huge preprocessed WAV caches into iCloud.
+    static func publishToCloud(
+        project: [String: Any],
+        from currentDirectory: URL?,
+        isIPad: Bool,
+        uiState: [String: Any]? = nil,
+        historyEntry: [String: Any]? = nil
+    ) throws -> [String: Any] {
+        let root = resolveCloudRoot()
+        guard root.available, let projectsURL = root.projectsURL else {
+            throw StudioError.message("iCloud Drive is not available. Sign in to iCloud Drive in System Settings and try again.")
+        }
+        let fm = FileManager.default
+        try fm.createDirectory(at: projectsURL, withIntermediateDirectories: true)
+
+        if let currentDir = currentDirectory, isCloudProjectDirectory(currentDir) {
+            return try saveProject(
+                project: project,
+                to: currentDir,
+                isIPad: isIPad,
+                historyEntry: historyEntry,
+                uiState: uiState,
+                forceWriteTranscripts: true
+            )
+        }
+
+        let existingCS = project["cloudSync"] as? [String: Any]
+        let syncId = (existingCS?["syncId"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
+        let preferredSlug = ProjectStore.slugify((project["name"] as? String) ?? "new_project")
+        var targetDir = projectsURL.appendingPathComponent(preferredSlug, isDirectory: true)
+        var suffix = 2
+        while fm.fileExists(atPath: targetDir.path) {
+            if let existingManifest = ProjectStore.findManifest(in: targetDir),
+               let data = try? Data(contentsOf: existingManifest),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               ((obj["cloudSync"] as? [String: Any])?["syncId"] as? String) == syncId {
+                break
+            }
+            targetDir = projectsURL.appendingPathComponent("\(preferredSlug)_\(suffix)", isDirectory: true)
+            suffix += 1
+        }
+        try ProjectStore.ensureSubdirectories(in: targetDir)
+
+        var remappedProcessedPaths = [String: String]()
+        var updatedProject = project
+        let localProcDir = LocalMediaVault.processedCacheDirectory(for: syncId)
+
+        if let oldDir = currentDirectory,
+           oldDir.resolvingSymlinksInPath().standardizedFileURL != targetDir.resolvingSymlinksInPath().standardizedFileURL {
+            // Copy lightweight transcripts and history (never copy huge cache/processed/*.wav into iCloud!)
+            let oldTranscripts = oldDir.appendingPathComponent("transcripts", isDirectory: true)
+            let newTranscripts = targetDir.appendingPathComponent("transcripts", isDirectory: true)
+            if let files = try? fm.contentsOfDirectory(at: oldTranscripts, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                for f in files {
+                    let dst = newTranscripts.appendingPathComponent(f.lastPathComponent)
+                    if !fm.fileExists(atPath: dst.path) { try? fm.copyItem(at: f, to: dst) }
+                }
+            }
+            let oldHistory = oldDir.appendingPathComponent("history.jsonl")
+            let newHistory = targetDir.appendingPathComponent("history.jsonl")
+            if fm.fileExists(atPath: oldHistory.path) && !fm.fileExists(atPath: newHistory.path) {
+                try? fm.copyItem(at: oldHistory, to: newHistory)
+            }
+            // Convert existing JSON peaks into compact .u16 for fast iCloud syncing
+            let oldPeaksDir = oldDir.appendingPathComponent("cache/peaks", isDirectory: true)
+            let newPeaksDir = targetDir.appendingPathComponent("cache/peaks", isDirectory: true)
+            if let peakFiles = try? fm.contentsOfDirectory(at: oldPeaksDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                for f in peakFiles {
+                    if f.pathExtension.lowercased() == "u16" {
+                        let dst = newPeaksDir.appendingPathComponent(f.lastPathComponent)
+                        if !fm.fileExists(atPath: dst.path) { try? fm.copyItem(at: f, to: dst) }
+                    } else if f.pathExtension.lowercased() == "json",
+                              let data = try? Data(contentsOf: f),
+                              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                              let rawPeaks = obj["peaks"] {
+                        let dstName = f.deletingPathExtension().lastPathComponent + ".u16"
+                        let dst = newPeaksDir.appendingPathComponent(dstName)
+                        if !fm.fileExists(atPath: dst.path) {
+                            try? ProjectStore.writeCompactPeaks(rawPeaks, to: dst, coordinated: true)
+                        }
+                    }
+                }
+            }
+            // Move/copy any existing processed WAVs to the device-local ProcessedCache (outside iCloud)
+            let oldProcDir = oldDir.appendingPathComponent("cache/processed", isDirectory: true)
+            if let procFiles = try? fm.contentsOfDirectory(at: oldProcDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]), !procFiles.isEmpty {
+                try? fm.createDirectory(at: localProcDir, withIntermediateDirectories: true)
+                for f in procFiles {
+                    let dst = localProcDir.appendingPathComponent(f.lastPathComponent)
+                    if !fm.fileExists(atPath: dst.path) { try? fm.copyItem(at: f, to: dst) }
+                }
+                let oldPrefix = oldProcDir.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+                func remap(_ raw: String) -> String {
+                    let std = URL(fileURLWithPath: raw).resolvingSymlinksInPath().standardizedFileURL.path
+                    if std.hasPrefix(oldPrefix) {
+                        return localProcDir.appendingPathComponent(URL(fileURLWithPath: raw).lastPathComponent).path
+                    }
+                    return raw
+                }
+                if var srcs = updatedProject["sources"] as? [[String: Any]] {
+                    for i in srcs.indices {
+                        if let p = srcs[i]["processedPath"] as? String, !p.isEmpty {
+                            let remapped = remap(p)
+                            srcs[i]["processedPath"] = remapped
+                            if remapped != p, let sid = srcs[i]["id"] as? String {
+                                remappedProcessedPaths[sid] = remapped
+                            }
+                        }
+                    }
+                    updatedProject["sources"] = srcs
+                }
+                if var ap = updatedProject["audioProcessing"] as? [String: Any],
+                   var perSource = ap["perSource"] as? [String: [String: Any]] {
+                    for (sid, var info) in perSource {
+                        if let p = info["processedPath"] as? String, !p.isEmpty {
+                            let remapped = remap(p)
+                            info["processedPath"] = remapped
+                            if remapped != p { remappedProcessedPaths[sid] = remapped }
+                        }
+                        perSource[sid] = info
+                    }
+                    ap["perSource"] = perSource
+                    updatedProject["audioProcessing"] = ap
+                }
+            }
+        }
+
+        var baseCS = existingCS ?? [:]
+        baseCS["syncId"] = syncId
+        if baseCS["revision"] == nil { baseCS["revision"] = 0 }
+        updatedProject["cloudSync"] = baseCS
+        var result = try saveProject(
+            project: updatedProject,
+            to: targetDir,
+            isIPad: isIPad,
+            historyEntry: historyEntry ?? ["action": "cloud_sync_enable", "summary": "Synced project to iCloud"],
+            uiState: uiState,
+            forceWriteTranscripts: true
+        )
+        if !remappedProcessedPaths.isEmpty {
+            result["remappedProcessedPaths"] = remappedProcessedPaths
+        }
+        result["cloudRoot"] = root.dictionary
+        return result
+    }
+
+    /// Exports copies of unique source audio files referenced by a project into a transfer folder
+    /// (for easy AirDrop / Files transfer to iPad). Never modifies original recordings.
+    static func exportSourceCopiesForTransfer(sources: [[String: Any]], to destinationDir: URL) throws -> [String: Any] {
+        let fm = FileManager.default
+        try fm.createDirectory(at: destinationDir, withIntermediateDirectories: true)
+        var seenSourcePaths = Set<String>()
+        var copiedFiles = [String]()
+        var missingFiles = [String]()
+        var totalBytes: Int64 = 0
+
+        for src in sources {
+            guard let rawPath = src["path"] as? String, !rawPath.isEmpty else { continue }
+            let stdPath = URL(fileURLWithPath: rawPath).resolvingSymlinksInPath().standardizedFileURL.path
+            guard seenSourcePaths.insert(stdPath).inserted else { continue }
+            guard fm.fileExists(atPath: stdPath) else {
+                missingFiles.append((src["name"] as? String) ?? URL(fileURLWithPath: rawPath).lastPathComponent)
+                continue
+            }
+            let srcURL = URL(fileURLWithPath: stdPath)
+            var dstURL = destinationDir.appendingPathComponent(srcURL.lastPathComponent)
+            if fm.fileExists(atPath: dstURL.path) {
+                let srcSize = (try? fm.attributesOfItem(atPath: srcURL.path)[.size] as? NSNumber)?.int64Value ?? -1
+                let dstSize = (try? fm.attributesOfItem(atPath: dstURL.path)[.size] as? NSNumber)?.int64Value ?? -2
+                if srcSize != dstSize {
+                    let stem = dstURL.deletingPathExtension().lastPathComponent
+                    let ext = dstURL.pathExtension
+                    var idx = 2
+                    while fm.fileExists(atPath: dstURL.path) {
+                        let nextName = ext.isEmpty ? "\(stem)_\(idx)" : "\(stem)_\(idx).\(ext)"
+                        dstURL = destinationDir.appendingPathComponent(nextName)
+                        idx += 1
+                    }
+                    try fm.copyItem(at: srcURL, to: dstURL)
+                }
+            } else {
+                try fm.copyItem(at: srcURL, to: dstURL)
+            }
+            let bytes = (try? fm.attributesOfItem(atPath: dstURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+            totalBytes += bytes
+            copiedFiles.append(dstURL.path)
+        }
+
+        return [
+            "destination": destinationDir.path,
+            "copiedFiles": copiedFiles,
+            "copiedCount": copiedFiles.count,
+            "totalBytes": totalBytes,
+            "missingFiles": missingFiles
+        ]
+    }
+
+    static func listAllRecentProjects(limit: Int = 20, isIPad: Bool) -> [[String: Any]] {
+        let root = resolveCloudRoot()
+        var extraRoots = [(url: URL, isCloud: Bool)]()
+        if let projectsURL = root.projectsURL {
+            extraRoots.append((projectsURL, true))
+        }
+        var items = ProjectStore.listRecentProjects(limit: limit, extraRoots: extraRoots)
+        if isIPad {
+            for i in items.indices {
+                let dirPath = items[i]["directory"] as? String
+                let syncId = items[i]["syncId"] as? String
+                let pKey = syncId ?? dirPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? ""
+                if !pKey.isEmpty, let manifestPath = items[i]["path"] as? String,
+                   let data = try? Data(contentsOf: URL(fileURLWithPath: manifestPath)),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let sources = obj["sources"] as? [[String: Any]] {
+                    let status = LocalMediaVault.mediaStatus(for: sources, projectKey: pKey)
+                    items[i]["localMediaCached"] = status["cachedCount"] ?? 0
+                    items[i]["localMediaTotal"] = status["totalCount"] ?? 0
+                    items[i]["localMediaBytes"] = status["totalLocalBytes"] ?? 0
+                }
+            }
+        }
+        return items
+    }
+}
+
+/// Watches the currently open iCloud project's manifest for edits synced from another device
+/// (Mac ↔ iPad) and detects unresolved iCloud conflict versions.
+final class CloudProjectWatcher: NSObject, NSFilePresenter {
+    private let queue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "com.twoofcoins.studio.cloudwatcher"
+        q.maxConcurrentOperationCount = 1
+        return q
+    }()
+    private let lock = NSLock()
+    private var watchedURL: URL?
+    private var lastKnownRevision: Int = 0
+    private var lastKnownUpdatedAt: String = ""
+    private var debounceWork: DispatchWorkItem?
+    private var isRegistered = false
+
+    var onRemoteChange: (([String: Any]) -> Void)?
+    var onConflict: (([[String: Any]]) -> Void)?
+
+    var presentedItemURL: URL? {
+        lock.lock()
+        defer { lock.unlock() }
+        return watchedURL
+    }
+
+    var presentedItemOperationQueue: OperationQueue { queue }
+
+    deinit {
+        stop()
+    }
+
+    func watch(projectDirectory: URL, revision: Int, updatedAt: String) {
+        stop()
+        guard CloudSyncManager.isCloudProjectDirectory(projectDirectory) else { return }
+        let manifestURL = ProjectStore.findManifest(in: projectDirectory)
+            ?? projectDirectory.appendingPathComponent("project.podcaststudio")
+        lock.lock()
+        watchedURL = manifestURL
+        lastKnownRevision = revision
+        lastKnownUpdatedAt = updatedAt
+        isRegistered = true
+        lock.unlock()
+        NSFileCoordinator.addFilePresenter(self)
+    }
+
+    func noteLocalSave(revision: Int, updatedAt: String) {
+        lock.lock()
+        lastKnownRevision = max(lastKnownRevision, revision)
+        lastKnownUpdatedAt = updatedAt
+        lock.unlock()
+    }
+
+    func stop() {
+        lock.lock()
+        let wasRegistered = isRegistered
+        isRegistered = false
+        watchedURL = nil
+        debounceWork?.cancel()
+        debounceWork = nil
+        lock.unlock()
+        if wasRegistered {
+            NSFileCoordinator.removeFilePresenter(self)
+        }
+    }
+
+    func presentedItemDidChange() {
+        scheduleInspect()
+    }
+
+    func presentedItemDidGain(_ version: NSFileVersion) {
+        scheduleInspect()
+    }
+
+    func checkNow() {
+        inspectManifest()
+    }
+
+    private func scheduleInspect() {
+        lock.lock()
+        debounceWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.inspectManifest() }
+        debounceWork = work
+        lock.unlock()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.45, execute: work)
+    }
+
+    private func inspectManifest() {
+        lock.lock()
+        guard let manifestURL = watchedURL else { lock.unlock(); return }
+        let knownRev = lastKnownRevision
+        let knownUpdated = lastKnownUpdatedAt
+        lock.unlock()
+
+        let dir = manifestURL.deletingLastPathComponent()
+        let conflicts = CloudSyncManager.checkConflicts(in: dir)
+        if !conflicts.isEmpty {
+            DispatchQueue.main.async { [weak self] in self?.onConflict?(conflicts) }
+        }
+
+        var coordErr: NSError?
+        var manifestData: Data?
+        let coordinator = NSFileCoordinator(filePresenter: self)
+        coordinator.coordinate(readingItemAt: manifestURL, options: [], error: &coordErr) { targetURL in
+            manifestData = try? Data(contentsOf: targetURL)
+        }
+        guard let manifestData,
+              let obj = try? JSONSerialization.jsonObject(with: manifestData) as? [String: Any] else {
+            return
+        }
+        let updatedAt = (obj["updatedAt"] as? String) ?? ""
+        let cs = obj["cloudSync"] as? [String: Any]
+        let rev = (cs?["revision"] as? NSNumber)?.intValue ?? 0
+        let editorDeviceId = (cs?["lastEditedByDeviceId"] as? String) ?? ""
+        let editorDevice = (cs?["lastEditedByDevice"] as? String) ?? "Another device"
+        let editorPlatform = (cs?["lastEditedByPlatform"] as? String) ?? ""
+
+        // Ignore our own writes
+        if editorDeviceId == CloudSyncManager.deviceId && rev <= knownRev {
+            return
+        }
+        let isNewer = (rev > knownRev) || (rev == 0 && !updatedAt.isEmpty && updatedAt > knownUpdated)
+        guard isNewer else { return }
+
+        lock.lock()
+        lastKnownRevision = max(lastKnownRevision, rev)
+        if !updatedAt.isEmpty { lastKnownUpdatedAt = updatedAt }
+        lock.unlock()
+
+        let payload: [String: Any] = [
+            "directory": dir.path,
+            "path": manifestURL.path,
+            "revision": rev,
+            "updatedAt": updatedAt,
+            "device": editorDevice,
+            "platform": editorPlatform,
+            "sameDevice": editorDeviceId == CloudSyncManager.deviceId
+        ]
+        DispatchQueue.main.async { [weak self] in self?.onRemoteChange?(payload) }
+    }
+}
