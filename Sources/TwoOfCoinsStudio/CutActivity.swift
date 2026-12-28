@@ -8,6 +8,16 @@ enum CutActivity {
               let ranges = payload["ranges"] as? [[String: Any]], !ranges.isEmpty, ranges.count <= 64 else {
             throw StudioError.message("Invalid cut timing request.")
         }
+        let channelIndex: Int?
+        if let rawCh = payload["channelIndex"] as? NSNumber, CFGetTypeID(rawCh) != CFBooleanGetTypeID() {
+            let val = rawCh.doubleValue
+            guard val.isFinite, floor(val) == val, val >= 0, val <= 31 else {
+                throw StudioError.message("Invalid cut timing channel index.")
+            }
+            channelIndex = Int(val)
+        } else {
+            channelIndex = nil
+        }
         let asset = AVURLAsset(url: URL(fileURLWithPath: path))
         let duration = CMTimeGetSeconds(asset.duration)
         guard duration.isFinite, duration > 0, let track = asset.tracks(withMediaType: .audio).first else {
@@ -42,6 +52,9 @@ enum CutActivity {
                 }
                 let rate = format.pointee.mSampleRate, channels = Int(format.pointee.mChannelsPerFrame)
                 guard rate.isFinite, rate > 0, channels > 0 else { throw StudioError.message("Invalid source audio format.") }
+                if let chIdx = channelIndex, chIdx >= channels {
+                    throw StudioError.message("Source audio does not contain the requested speaker channel.")
+                }
                 if sums.isEmpty { sums = Array(repeating: Array(repeating: 0, count: channels), count: binCount) }
                 guard sums[0].count == channels else { throw StudioError.message("Source audio format changed during cut timing.") }
                 let timestamp = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample))
@@ -67,7 +80,15 @@ enum CutActivity {
             guard reader.status == .completed, !sums.isEmpty, counts.allSatisfy({ $0 > 0 }) else {
                 throw reader.error ?? StudioError.message("Source audio ended before cut timing could be checked.")
             }
-            let rms = sums.enumerated().map { index, channels in sqrt((channels.max() ?? 0) / Double(counts[index])) }
+            let rms = sums.enumerated().map { index, channels in
+                let energy: Double
+                if let chIdx = channelIndex, chIdx < channels.count {
+                    energy = channels[chIdx]
+                } else {
+                    energy = channels.max() ?? 0
+                }
+                return sqrt(energy / Double(counts[index]))
+            }
             windows.append(["start": first, "step": step, "rms": rms])
         }
         return ["windows": windows]

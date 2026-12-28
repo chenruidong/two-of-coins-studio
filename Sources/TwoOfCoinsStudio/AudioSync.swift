@@ -10,6 +10,14 @@ enum AudioSync {
         let id: String
         let name: String
         let path: String
+        let channelIndex: Int?
+
+        init(id: String, name: String, path: String, channelIndex: Int? = nil) {
+            self.id = id
+            self.name = name
+            self.path = path
+            self.channelIndex = channelIndex
+        }
     }
 
     static func handle(payload: [String: Any], progress: ((String, Double) -> Void)? = nil) throws -> [String: Any] {
@@ -25,7 +33,17 @@ enum AudioSync {
                 throw StudioError.message("A speaker track is missing its audio file.")
             }
             let name = (item["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? URL(fileURLWithPath: path).lastPathComponent
-            return TrackInput(id: id, name: name, path: path)
+            let channelIndex: Int?
+            if let rawCh = item["channelIndex"] as? NSNumber, CFGetTypeID(rawCh) != CFBooleanGetTypeID() {
+                let val = rawCh.doubleValue
+                guard val.isFinite, floor(val) == val, val >= 0, val <= 31 else {
+                    throw StudioError.message("A speaker track has an invalid channel index.")
+                }
+                channelIndex = Int(val)
+            } else {
+                channelIndex = nil
+            }
+            return TrackInput(id: id, name: name, path: path, channelIndex: channelIndex)
         }
         if method == "clap" {
             guard tracks.count >= 2 else {
@@ -61,7 +79,7 @@ enum AudioSync {
         for (idx, track) in tracks.enumerated() {
             progress?("Scanning \(track.name) for clap…", Double(idx) / Double(tracks.count))
             let url = URL(fileURLWithPath: track.path)
-            let result = try detectClaps(url: url, searchWindowSeconds: clampedWindow)
+            let result = try detectClaps(url: url, channelIndex: track.channelIndex, searchWindowSeconds: clampedWindow)
             let chosenTime: Double
             let chosenConfidence: Double
             let lowConfidence: Bool
@@ -108,8 +126,8 @@ enum AudioSync {
         let duration: Double
     }
 
-    private static func detectClaps(url: URL, searchWindowSeconds: Double) throws -> (candidates: [[String: Any]], lowConfidence: Bool) {
-        let summary = try scanImpulseFrames(url: url, maxSeconds: searchWindowSeconds)
+    private static func detectClaps(url: URL, channelIndex: Int? = nil, searchWindowSeconds: Double) throws -> (candidates: [[String: Any]], lowConfidence: Bool) {
+        let summary = try scanImpulseFrames(url: url, channelIndex: channelIndex, maxSeconds: searchWindowSeconds)
         let count = summary.rms.count
         guard count > 0 else { return ([], true) }
         let frameDur = 0.005 // 5 ms frames at 16 kHz (80 samples)
@@ -173,7 +191,7 @@ enum AudioSync {
         var candidates = [[String: Any]]()
         for (rank, cand) in rawCandidates.enumerated() {
             let approxTime = Double(cand.index) * frameDur
-            let refined = (try? refineClapOnset(url: url, around: approxTime)) ?? approxTime
+            let refined = (try? refineClapOnset(url: url, channelIndex: channelIndex, around: approxTime)) ?? approxTime
             let dominance = rank == 0 ? min(1.0, (topScore / max(secondScore, 1e-6)) / 5.0) : max(0.05, cand.score / topScore)
             let conf = lowConfidence ? min(0.45, dominance) : max(0.1, min(1.0, dominance))
             candidates.append([
@@ -187,7 +205,7 @@ enum AudioSync {
         return (candidates, lowConfidence)
     }
 
-    private static func scanImpulseFrames(url: URL, maxSeconds: Double) throws -> ClapFrameSummary {
+    private static func scanImpulseFrames(url: URL, channelIndex: Int? = nil, maxSeconds: Double) throws -> ClapFrameSummary {
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw StudioError.message("Audio file not found: \(url.path)")
         }
@@ -199,7 +217,7 @@ enum AudioSync {
         let readDur = min(duration, maxSeconds)
         let reader = try AVAssetReader(asset: asset)
         reader.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: readDur, preferredTimescale: 48_000))
-        let output = AVAssetReaderTrackOutput(track: track, outputSettings: monoFloatSettings(sampleRate: 16_000))
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: floatSettings(sampleRate: 16_000, preserveChannels: channelIndex != nil))
         output.alwaysCopiesSampleData = false
         guard reader.canAdd(output) else { throw StudioError.message("This audio format cannot be decoded.") }
         reader.add(output)
@@ -222,15 +240,27 @@ enum AudioSync {
 
         while let sample = output.copyNextSampleBuffer() {
             guard let block = CMSampleBufferGetDataBuffer(sample) else { continue }
+            let chCount: Int
+            if let desc = CMSampleBufferGetFormatDescription(sample),
+               let fmt = CMAudioFormatDescriptionGetStreamBasicDescription(desc) {
+                chCount = max(1, Int(fmt.pointee.mChannelsPerFrame))
+            } else {
+                chCount = 1
+            }
+            if let chIdx = channelIndex, chIdx < 0 || chIdx >= chCount {
+                reader.cancelReading()
+                throw StudioError.message("This audio file does not contain channel \(chIdx + 1).")
+            }
+            let selectedCh = channelIndex ?? 0
             let frames = CMSampleBufferGetNumSamples(sample)
             var pointer: UnsafeMutablePointer<Int8>?
             var totalLength = 0
             guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLength, dataPointerOut: &pointer) == kCMBlockBufferNoErr,
                   let pointer else { continue }
             pointer.withMemoryRebound(to: Float.self, capacity: totalLength / 4) { samples in
-                let safeFrames = min(frames, totalLength / 4)
+                let safeFrames = min(frames, totalLength / 4 / chCount)
                 for i in 0..<safeFrames {
-                    let s = samples[i]
+                    let s = samples[i * chCount + selectedCh]
                     let clean = s.isFinite ? s : 0
                     let absVal = abs(clean)
                     let diff = clean - prevSample
@@ -255,10 +285,10 @@ enum AudioSync {
         return ClapFrameSummary(rms: rms, peak: peak, hfe: hfe, globalPeak: globalPeak, duration: duration)
     }
 
-    private static func refineClapOnset(url: URL, around time: Double) throws -> Double {
+    private static func refineClapOnset(url: URL, channelIndex: Int? = nil, around time: Double) throws -> Double {
         let sr = 16_000.0
         let winStart = max(0, time - 0.04)
-        let pcm = try decodeMonoWindow(url: url, start: winStart, duration: 0.09, sampleRate: sr)
+        let pcm = try decodeMonoWindow(url: url, channelIndex: channelIndex, start: winStart, duration: 0.09, sampleRate: sr)
         guard !pcm.samples.isEmpty else { return time }
         var maxIdx = 0
         var maxVal: Float = 0
@@ -287,14 +317,14 @@ enum AudioSync {
     ) throws -> [String: Any] {
         let totalSteps = Double(tracks.count * 2 + 1)
         progress?("Analyzing reference \(reference.name)…", 0.0)
-        let refEnv = try extractEnvelope(url: URL(fileURLWithPath: reference.path), sampleRate: 8000.0, hop: 80) // 100 Hz
+        let refEnv = try extractEnvelope(url: URL(fileURLWithPath: reference.path), channelIndex: reference.channelIndex, sampleRate: 8000.0, hop: 80) // 100 Hz
 
         var rawResults = [(track: TrackInput, rawOffset: Double, coarseOffset: Double, confidence: Double, driftPpm: Double?, driftSeconds: Double?, windows: [[String: Any]])]()
         for (idx, track) in tracks.enumerated() {
             let baseProgress = Double(1 + idx * 2) / totalSteps
             progress?("Coarse aligning \(track.name)…", baseProgress)
             let url = URL(fileURLWithPath: track.path)
-            let spkEnv = try extractEnvelope(url: url, sampleRate: 8000.0, hop: 80)
+            let spkEnv = try extractEnvelope(url: url, channelIndex: track.channelIndex, sampleRate: 8000.0, hop: 80)
             let coarse = try correlate1D(a: spkEnv.logRms, b: refEnv.logRms, sampleRate: 100.0, minSeparationSeconds: 5.0)
             let coarseOffset = coarse.lagSeconds // ref_t - spk_t
 
@@ -317,8 +347,8 @@ enum AudioSync {
                     let rEnd = min(refEnv.duration, req.start + coarseOffset + req.duration + 3.0)
                     return (rStart, max(0.0, rEnd - rStart))
                 }
-                let spkWindows = try extractLinearWindows(url: url, windows: spkRequests, sampleRate: 8000.0)
-                let refWindows = try extractLinearWindows(url: refURL, windows: refRequests, sampleRate: 8000.0)
+                let spkWindows = try extractLinearWindows(url: url, channelIndex: track.channelIndex, windows: spkRequests, sampleRate: 8000.0)
+                let refWindows = try extractLinearWindows(url: refURL, channelIndex: reference.channelIndex, windows: refRequests, sampleRate: 8000.0)
                 for i in spkRequests.indices {
                     let wDur = spkRequests[i].duration
                     let spkPCM = spkWindows[i]
@@ -434,7 +464,7 @@ enum AudioSync {
         let duration: Double
     }
 
-    private static func extractEnvelope(url: URL, sampleRate: Double, hop: Int) throws -> EnvelopeData {
+    private static func extractEnvelope(url: URL, channelIndex: Int? = nil, sampleRate: Double, hop: Int) throws -> EnvelopeData {
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw StudioError.message("Audio file not found: \(url.path)")
         }
@@ -444,7 +474,7 @@ enum AudioSync {
             throw StudioError.message("\(url.lastPathComponent) does not contain readable audio.")
         }
         let reader = try AVAssetReader(asset: asset)
-        let output = AVAssetReaderTrackOutput(track: track, outputSettings: monoFloatSettings(sampleRate: sampleRate))
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: floatSettings(sampleRate: sampleRate, preserveChannels: channelIndex != nil))
         output.alwaysCopiesSampleData = false
         guard reader.canAdd(output) else { throw StudioError.message("This audio format cannot be decoded.") }
         reader.add(output)
@@ -460,15 +490,27 @@ enum AudioSync {
         var accumCount = 0
         while let sample = output.copyNextSampleBuffer() {
             guard let block = CMSampleBufferGetDataBuffer(sample) else { continue }
+            let chCount: Int
+            if let desc = CMSampleBufferGetFormatDescription(sample),
+               let fmt = CMAudioFormatDescriptionGetStreamBasicDescription(desc) {
+                chCount = max(1, Int(fmt.pointee.mChannelsPerFrame))
+            } else {
+                chCount = 1
+            }
+            if let chIdx = channelIndex, chIdx < 0 || chIdx >= chCount {
+                reader.cancelReading()
+                throw StudioError.message("This audio file does not contain channel \(chIdx + 1).")
+            }
+            let selectedCh = channelIndex ?? 0
             let frames = CMSampleBufferGetNumSamples(sample)
             var pointer: UnsafeMutablePointer<Int8>?
             var totalLength = 0
             guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLength, dataPointerOut: &pointer) == kCMBlockBufferNoErr,
                   let pointer else { continue }
             pointer.withMemoryRebound(to: Float.self, capacity: totalLength / 4) { samples in
-                let safeFrames = min(frames, totalLength / 4)
+                let safeFrames = min(frames, totalLength / 4 / chCount)
                 for i in 0..<safeFrames {
-                    let s = samples[i]
+                    let s = samples[i * chCount + selectedCh]
                     let clean = s.isFinite ? s : 0
                     accumSq += clean * clean
                     accumCount += 1
@@ -536,6 +578,7 @@ enum AudioSync {
 
     private static func extractLinearWindows(
         url: URL,
+        channelIndex: Int? = nil,
         windows: [(start: Double, duration: Double)],
         sampleRate: Double
     ) throws -> [(samples: [Float], actualStart: Double)] {
@@ -562,7 +605,7 @@ enum AudioSync {
             return ranges.map { ([], $0.actualStart) }
         }
         let reader = try AVAssetReader(asset: asset)
-        let output = AVAssetReaderTrackOutput(track: track, outputSettings: monoFloatSettings(sampleRate: sampleRate))
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: floatSettings(sampleRate: sampleRate, preserveChannels: channelIndex != nil))
         output.alwaysCopiesSampleData = false
         guard reader.canAdd(output) else { throw StudioError.message("This audio format cannot be decoded.") }
         reader.add(output)
@@ -571,12 +614,24 @@ enum AudioSync {
         var cursor: Int64 = 0
         while cursor < maxEndSample, let sample = output.copyNextSampleBuffer() {
             guard let block = CMSampleBufferGetDataBuffer(sample) else { continue }
+            let chCount: Int
+            if let desc = CMSampleBufferGetFormatDescription(sample),
+               let fmt = CMAudioFormatDescriptionGetStreamBasicDescription(desc) {
+                chCount = max(1, Int(fmt.pointee.mChannelsPerFrame))
+            } else {
+                chCount = 1
+            }
+            if let chIdx = channelIndex, chIdx < 0 || chIdx >= chCount {
+                reader.cancelReading()
+                throw StudioError.message("This audio file does not contain channel \(chIdx + 1).")
+            }
+            let selectedCh = channelIndex ?? 0
             let frames = CMSampleBufferGetNumSamples(sample)
             var pointer: UnsafeMutablePointer<Int8>?
             var totalLength = 0
             guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLength, dataPointerOut: &pointer) == kCMBlockBufferNoErr,
                   let pointer else { continue }
-            let safeFrames = min(frames, totalLength / 4)
+            let safeFrames = min(frames, totalLength / 4 / chCount)
             let bufStart = cursor
             let bufEnd = cursor + Int64(safeFrames)
             pointer.withMemoryRebound(to: Float.self, capacity: totalLength / 4) { samples in
@@ -584,7 +639,7 @@ enum AudioSync {
                     let lo = Int(max(bufStart, r.startSample) - bufStart)
                     let hi = Int(min(bufEnd, r.endSample) - bufStart)
                     for i in lo..<hi {
-                        let s = samples[i]
+                        let s = samples[i * chCount + selectedCh]
                         buffers[wIdx].append(s.isFinite ? s : 0)
                     }
                 }
@@ -599,21 +654,24 @@ enum AudioSync {
         return zip(buffers, ranges).map { ($0, $1.actualStart) }
     }
 
-    private static func decodeMonoWindow(url: URL, start: Double, duration: Double, sampleRate: Double) throws -> (samples: [Float], actualStart: Double) {
-        let res = try extractLinearWindows(url: url, windows: [(start, duration)], sampleRate: sampleRate)
+    private static func decodeMonoWindow(url: URL, channelIndex: Int? = nil, start: Double, duration: Double, sampleRate: Double) throws -> (samples: [Float], actualStart: Double) {
+        let res = try extractLinearWindows(url: url, channelIndex: channelIndex, windows: [(start, duration)], sampleRate: sampleRate)
         return res.first ?? ([], start)
     }
 
-    private static func monoFloatSettings(sampleRate: Double) -> [String: Any] {
-        [
+    private static func floatSettings(sampleRate: Double, preserveChannels: Bool) -> [String: Any] {
+        var settings: [String: Any] = [
             AVFormatIDKey: kAudioFormatLinearPCM,
             AVSampleRateKey: sampleRate,
-            AVNumberOfChannelsKey: 1,
             AVLinearPCMBitDepthKey: 32,
             AVLinearPCMIsFloatKey: true,
             AVLinearPCMIsBigEndianKey: false,
             AVLinearPCMIsNonInterleaved: false
         ]
+        if !preserveChannels {
+            settings[AVNumberOfChannelsKey] = 1
+        }
+        return settings
     }
 
     // MARK: - Accelerate vDSP Correlation & GCC-PHAT

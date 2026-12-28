@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${PODCAST_VERSION:-3.8.9}"
+VERSION="${PODCAST_VERSION:-3.9.0}"
 ARCH="${PODCAST_ARCH:-$(uname -m)}"
 SIGN_IDENTITY="${PODCAST_SIGN_IDENTITY:--}"
 NOTARY_PROFILE="${PODCAST_NOTARY_PROFILE:-}"

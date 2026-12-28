@@ -127,6 +127,51 @@ import AVFoundation
         let peaksA = results[0]["processedPeaks"] as? [Double] ?? []
         assert(peaksA.count == 400 && (peaksA.max() ?? 0) > 0.1)
 
-        print("PASS: STFT Wiener denoising (\(String(format: "%.1f", noiseReductionDb)) dB reduction), cross-speaker equalization (\(String(format: "%.2f", diffDb)) dB delta), zero-latency alignment, limiter.")
+        // Split-stereo preprocessing: single stereo file with Left active [0.5, 1.5] and Right active [2.2, 3.2]
+        let stereoURL = dir.appendingPathComponent("split_stereo.wav")
+        let stereoFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Double(sr), channels: 2, interleaved: false)!
+        let stereoBuf = AVAudioPCMBuffer(pcmFormat: stereoFmt, frameCapacity: AVAudioFrameCount(totalFrames))!
+        stereoBuf.frameLength = AVAudioFrameCount(totalFrames)
+        for i in 0..<totalFrames {
+            let t = Double(i) / Double(sr)
+            stereoBuf.floatChannelData![0][i] = (t >= 0.5 && t <= 1.5) ? Float(0.12 * sin(2 * .pi * 320 * t)) : 0
+            stereoBuf.floatChannelData![1][i] = (t >= 2.2 && t <= 3.2) ? Float(0.45 * sin(2 * .pi * 440 * t)) : 0
+        }
+        var stSettings = stereoFmt.settings
+        stSettings[AVLinearPCMIsNonInterleaved] = false
+        do { let f = try AVAudioFile(forWriting: stereoURL, settings: stSettings); try f.write(from: stereoBuf) }
+
+        let splitOutDir = dir.appendingPathComponent("processed_split", isDirectory: true)
+        let splitResp = try AudioPreprocess.handle(payload: [
+            "outputDir": splitOutDir.path,
+            "denoise": true,
+            "denoiseStrength": 0.5,
+            "highPassHz": 80.0,
+            "equalizeLoudness": true,
+            "targetLufs": -18.0,
+            "sources": [
+                ["id": "spL", "name": "Left", "path": stereoURL.path, "role": "speaker", "channelIndex": 0],
+                ["id": "spR", "name": "Right", "path": stereoURL.path, "role": "speaker", "channelIndex": 1]
+            ]
+        ])
+        let splitResults = splitResp["results"] as! [[String: Any]]
+        assert(splitResults.count == 2)
+        let splitOutLURL = URL(fileURLWithPath: splitResults[0]["processedPath"] as! String)
+        let splitOutRURL = URL(fileURLWithPath: splitResults[1]["processedPath"] as! String)
+        let splitFileL = try AVAudioFile(forReading: splitOutLURL)
+        let splitFileR = try AVAudioFile(forReading: splitOutRURL)
+        assert(splitFileL.processingFormat.channelCount == 1 && splitFileR.processingFormat.channelCount == 1, "Split-stereo processed WAVs must be 1-channel mono")
+        let splitSamplesL = try readMonoFloat(url: splitOutLURL).samples
+        let splitSamplesR = try readMonoFloat(url: splitOutRURL).samples
+        let lInL = rms(splitSamplesL, startSec: 0.7, endSec: 1.3, sr: Double(sr))
+        let lInR = rms(splitSamplesL, startSec: 2.4, endSec: 3.0, sr: Double(sr))
+        let rInL = rms(splitSamplesR, startSec: 0.7, endSec: 1.3, sr: Double(sr))
+        let rInR = rms(splitSamplesR, startSec: 2.4, endSec: 3.0, sr: Double(sr))
+        assert(lInL > 0.05 && lInR < 0.002, "Split Left processed WAV leaked Right channel (lInL=\(lInL), lInR=\(lInR))")
+        assert(rInR > 0.05 && rInL < 0.002, "Split Right processed WAV leaked Left channel (rInL=\(rInL), rInR=\(rInR))")
+        let splitLevelDiffDb = abs(20.0 * log10(max(lInL, 1e-6) / max(rInR, 1e-6)))
+        assert(splitLevelDiffDb < 2.5, "Split-stereo speakers should equalize to similar loudness (diff=\(splitLevelDiffDb) dB)")
+
+        print("PASS: STFT Wiener denoising (\(String(format: "%.1f", noiseReductionDb)) dB reduction), cross-speaker equalization (\(String(format: "%.2f", diffDb)) dB delta), zero-latency alignment, limiter, and split-stereo mono preprocessing.")
     }
 }

@@ -146,5 +146,42 @@ protocol NativeTranscribing: AnyObject {
             }
             fatalError("Alignment must honor cancellation")
         } catch is CancellationError {}
+
+        // Verify TranscriptionAudio.prepare extracts only the requested channel for split-stereo sources
+        let splitStereoURL = directory.appendingPathComponent("split-lr.wav")
+        let stereoFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 44100, channels: 2, interleaved: false)!
+        let stereoFrames = AVAudioFrameCount(44100 * 2)
+        let stereoBuf = AVAudioPCMBuffer(pcmFormat: stereoFormat, frameCapacity: stereoFrames)!
+        stereoBuf.frameLength = stereoFrames
+        for i in 0..<Int(stereoFrames) {
+            let t = Double(i) / 44100.0
+            stereoBuf.floatChannelData![0][i] = t < 1.0 ? 0.3 * Float(sin(2 * .pi * 350 * t)) : 0
+            stereoBuf.floatChannelData![1][i] = t >= 1.0 ? 0.3 * Float(sin(2 * .pi * 700 * t)) : 0
+        }
+        var stereoSettings = stereoFormat.settings
+        stereoSettings[AVLinearPCMIsNonInterleaved] = false
+        do { let f = try AVAudioFile(forWriting: splitStereoURL, settings: stereoSettings); try f.write(from: stereoBuf) }
+
+        let prepL = directory.appendingPathComponent("prep-l.wav")
+        let prepR = directory.appendingPathComponent("prep-r.wav")
+        _ = try TranscriptionAudio.prepare(splitStereoURL, to: prepL, channelIndex: 0, checkCancellation: {}) { _ in }
+        _ = try TranscriptionAudio.prepare(splitStereoURL, to: prepR, channelIndex: 1, checkCancellation: {}) { _ in }
+        func wavRms(_ url: URL, from: Double, to: Double) throws -> Double {
+            let f = try AVAudioFile(forReading: url)
+            assert(f.processingFormat.sampleRate == 16000 && f.processingFormat.channelCount == 1)
+            let b = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: AVAudioFrameCount(f.length))!
+            try f.read(into: b)
+            let data = b.floatChannelData![0]
+            let a = Int(from * 16000), z = min(Int(b.frameLength), Int(to * 16000))
+            var sum = 0.0
+            for i in a..<z { sum += Double(data[i] * data[i]) }
+            return sqrt(sum / Double(max(1, z - a)))
+        }
+        let l0 = try wavRms(prepL, from: 0.2, to: 0.8)
+        let l1 = try wavRms(prepL, from: 1.2, to: 1.8)
+        let r0 = try wavRms(prepR, from: 0.2, to: 0.8)
+        let r1 = try wavRms(prepR, from: 1.2, to: 1.8)
+        assert(l0 > 0.15 && l1 < 0.005, "TranscriptionAudio Left channel leaked Right (l0=\(l0), l1=\(l1))")
+        assert(r0 < 0.005 && r1 > 0.15, "TranscriptionAudio Right channel leaked Left (r0=\(r0), r1=\(r1))")
     }
 }
