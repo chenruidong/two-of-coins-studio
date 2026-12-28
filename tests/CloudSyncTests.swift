@@ -229,6 +229,108 @@ import CoreMedia
         try expect(LocalMediaVault.localSourcePaths(for: syncId).isEmpty, "Local media paths should be empty after removal")
         try expect(LocalMediaVault.canonicalSources(for: syncId).count == 4, "Canonical Mac paths must remain preserved after clearing local iPad copies")
 
-        print("PASS: Mac ↔ iPad iCloud sync, LocalMediaVault (excluded from backup + split-stereo dedup), canonical Mac path preservation, processed cache isolation, mute edit round-trip, and local cache cleanup.")
+        // 9. Second Mac (e.g. family member's Mac with different home directory/audio paths) on shared iCloud folder:
+        //    locates audio once, remembers its own localExternalPath, edits & saves WITHOUT clobbering Mac A's paths!
+        let macBRawDir = root.appendingPathComponent("mac-b-raw", isDirectory: true)
+        let macBLocalMediaDir = root.appendingPathComponent("mac-b-local-media", isDirectory: true)
+        try fm.createDirectory(at: macBRawDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: macBLocalMediaDir, withIntermediateDirectories: true)
+        try fm.copyItem(at: aliceURL, to: macBRawDir.appendingPathComponent("Alice.wav"))
+        try fm.copyItem(at: bobURL, to: macBRawDir.appendingPathComponent("Bob.wav"))
+        try fm.copyItem(at: stereoURL, to: macBRawDir.appendingPathComponent("StereoHosts.wav"))
+
+        // Switch environment to Mac B and hide Mac A's raw directory
+        try fm.moveItem(at: macRawDir, to: macRawHidden)
+        setenv("TWOOFCOINS_LOCAL_MEDIA_DIR", macBLocalMediaDir.path, 1)
+
+        let macBFirstLoad = try CloudSyncManager.loadProject(url: cloudProjDir, isIPad: false)
+        try expect(((macBFirstLoad["missingSourceIds"] as? [String]) ?? []).count == 4, "Mac B first load should report 4 missing sources before locating")
+        var macBProj = macBFirstLoad["project"] as! [String: Any]
+        let macBSources = macBProj["sources"] as! [[String: Any]]
+        let macBRelink = ProjectStore.relinkSources(sources: macBSources, in: cloudProjDir, selectedURLs: [macBRawDir])
+        let macBResolved = (macBRelink["resolved"] as? [String: [String: Any]]) ?? [:]
+        try expect(macBResolved.count == 4, "Mac B should relink all 4 sources from mac-b-raw")
+
+        // Record Mac B's external local paths (mirrors App.swift relinkSources) and update runtime sources
+        var updatedMacBSources = macBSources
+        for i in updatedMacBSources.indices {
+            guard let sid = updatedMacBSources[i]["id"] as? String,
+                  let patch = macBResolved[sid],
+                  let newPath = patch["path"] as? String else { continue }
+            let cPath = (updatedMacBSources[i]["canonicalPath"] as? String) ?? (updatedMacBSources[i]["path"] as? String)
+            let cRel = (updatedMacBSources[i]["canonicalRelativePath"] as? String) ?? (updatedMacBSources[i]["relativePath"] as? String)
+            LocalMediaVault.recordExternalSourcePath(
+                sourceId: sid,
+                localPath: newPath,
+                projectKey: syncId,
+                canonicalPath: cPath,
+                canonicalRelativePath: cRel
+            )
+            updatedMacBSources[i]["path"] = newPath
+        }
+        macBProj["sources"] = updatedMacBSources
+        var macBClips = macBProj["clips"] as! [[String: Any]]
+        macBClips[1]["muted"] = true
+        macBProj["clips"] = macBClips
+
+        // Mac B saves edit to the shared iCloud project
+        let macBSave = try CloudSyncManager.saveProject(
+            project: macBProj,
+            to: cloudProjDir,
+            isIPad: false,
+            historyEntry: ["action": "mute_segment", "summary": "Muted c1 on Mac B"]
+        )
+        try expect(((macBSave["cloudSync"] as? [String: Any])?["revision"] as? Int) == 3, "Mac B save must bump revision to 3")
+
+        // Shared manifest must STILL preserve Mac A's canonical paths (no Mac A <-> Mac B path ping-pong!)
+        let manifestAfterMacBData = try Data(contentsOf: cloudProjDir.appendingPathComponent("project.podcaststudio"))
+        let manifestAfterMacB = try JSONSerialization.jsonObject(with: manifestAfterMacBData) as! [String: Any]
+        for rs in (manifestAfterMacB["sources"] as! [[String: Any]]) {
+            let p = (rs["path"] as? String) ?? ""
+            try expect(p.hasPrefix(macRawDir.resolvingSymlinksInPath().standardizedFileURL.path) || p.hasPrefix(macRawDir.path), "Mac B save must preserve Mac A's canonical source path in shared manifest, got: \(p)")
+        }
+
+        // Mac B reloads later (with Mac A's dir still absent) -> ZERO missing files!
+        let macBSecondLoad = try CloudSyncManager.loadProject(url: cloudProjDir, isIPad: false)
+        try expect(((macBSecondLoad["missingSourceIds"] as? [String]) ?? []).isEmpty, "Mac B reload must auto-resolve all 4 sources from its per-Mac local path map")
+        let macBSecondSources = (macBSecondLoad["project"] as! [String: Any])["sources"] as! [[String: Any]]
+        for s in macBSecondSources {
+            let p = (s["path"] as? String) ?? ""
+            try expect(p.hasPrefix(macBRawDir.resolvingSymlinksInPath().standardizedFileURL.path) || p.hasPrefix(macBRawDir.path), "Mac B reload must resolve runtime path to mac-b-raw: \(p)")
+        }
+
+        // Switch back to Mac A (Mac A's dir restored, Mac B's dir hidden) -> ZERO missing files AND sees Mac B's mute edit!
+        let macBRawHidden = root.appendingPathComponent("mac-b-raw-hidden", isDirectory: true)
+        try fm.moveItem(at: macBRawDir, to: macBRawHidden)
+        try fm.moveItem(at: macRawHidden, to: macRawDir)
+        setenv("TWOOFCOINS_LOCAL_MEDIA_DIR", ipadLocalMediaDir.path, 1)
+
+        let macAReloadAfterMacB = try CloudSyncManager.loadProject(url: cloudProjDir, isIPad: false)
+        try expect(((macAReloadAfterMacB["missingSourceIds"] as? [String]) ?? []).isEmpty, "Mac A must reload with zero missing files after Mac B edit")
+        let macAReloadedClips = (macAReloadAfterMacB["project"] as! [String: Any])["clips"] as! [[String: Any]]
+        let c1OnMacA = macAReloadedClips.first { ($0["id"] as? String) == "c1" }!
+        try expect((c1OnMacA["muted"] as? Bool) == true, "Mac B's mute edit on c1 must sync cleanly to Mac A")
+
+        // 10. Shared custom folder root resolution handles both parent folder and directly-linked `projects/` folder,
+        //     and recent listing surfaces evicted `.project.podcaststudio.icloud` placeholders cleanly.
+        let sharedParent = root.appendingPathComponent("SharedParent", isDirectory: true)
+        let sharedProjects = sharedParent.appendingPathComponent("projects", isDirectory: true)
+        try fm.createDirectory(at: sharedProjects, withIntermediateDirectories: true)
+        try expect(
+            CloudSyncManager.projectsDirectory(for: sharedParent).standardizedFileURL.path == sharedProjects.standardizedFileURL.path,
+            "Parent shared folder should resolve to nested projects/ directory"
+        )
+        try expect(
+            CloudSyncManager.projectsDirectory(for: sharedProjects).standardizedFileURL.path == sharedProjects.standardizedFileURL.path,
+            "Directly linking projects/ folder must not nest projects/projects/"
+        )
+        let evictedProjDir = icloudDir.appendingPathComponent("projects/evicted_episode", isDirectory: true)
+        try fm.createDirectory(at: evictedProjDir, withIntermediateDirectories: true)
+        try Data("stub".utf8).write(to: evictedProjDir.appendingPathComponent(".project.podcaststudio.icloud"))
+        let recentWithPlaceholder = CloudSyncManager.listAllRecentProjects(limit: 20, isIPad: true)
+        let evictedEntry = recentWithPlaceholder.first { ($0["name"] as? String) == "evicted_episode" }
+        try expect(evictedEntry != nil && (evictedEntry?["cloudStatus"] as? String) == "cloudOnly", "Evicted .icloud manifest placeholder must appear as cloudOnly in recent projects")
+
+        print("PASS: Mac ↔ iPad & multi-Mac iCloud sync, LocalMediaVault (excluded from backup + split-stereo dedup + per-Mac external path map), canonical path preservation, processed cache isolation, mute edit round-trip, shared folder root resolution, evicted placeholder detection, and local cache cleanup.")
     }
 }

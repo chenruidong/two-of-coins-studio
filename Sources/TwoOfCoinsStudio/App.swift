@@ -59,7 +59,7 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var documentTitle: String?
     private let saveQueue = DispatchQueue(label: "com.twoofcoins.studio.save", qos: .utility)
     private var saveGeneration: UInt64 = 0
-    private var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.0.0" }
+    private var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.0.1" }
     private static let hideExportAckDefaultsKey = "studio.hideExportAckPrompt"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -851,9 +851,39 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 return
             }
             let urls = panel.urls
+            let projectKeySnapshot = self.currentProjectKey
             DispatchQueue.global(qos: .userInitiated).async {
                 defer { DispatchQueue.main.async { self.pendingOperations -= 1 } }
-                let result = ProjectStore.relinkSources(sources: sources, in: dir, selectedURLs: urls)
+                var result = ProjectStore.relinkSources(sources: sources, in: dir, selectedURLs: urls)
+                if let dir, CloudSyncManager.isCloudProjectDirectory(dir),
+                   var resolved = result["resolved"] as? [String: [String: Any]], !resolved.isEmpty {
+                    let pKey = projectKeySnapshot ?? CloudSyncManager.projectKey(for: dir)
+                    var sourceById = [String: [String: Any]]()
+                    for s in sources {
+                        if let sid = s["id"] as? String { sourceById[sid] = s }
+                    }
+                    for (sid, var patch) in resolved {
+                        guard let newPath = patch["path"] as? String, !newPath.isEmpty else { continue }
+                        let orig = sourceById[sid]
+                        let canonicalPath = (orig?["canonicalPath"] as? String) ?? (orig?["path"] as? String)
+                        let canonicalRel = (orig?["canonicalRelativePath"] as? String) ?? (orig?["relativePath"] as? String)
+                        LocalMediaVault.recordExternalSourcePath(
+                            sourceId: sid,
+                            localPath: newPath,
+                            projectKey: pKey,
+                            canonicalPath: canonicalPath,
+                            canonicalRelativePath: canonicalRel
+                        )
+                        if let canonicalPath, !canonicalPath.isEmpty {
+                            patch["canonicalPath"] = canonicalPath
+                        }
+                        if let canonicalRel, !canonicalRel.isEmpty {
+                            patch["canonicalRelativePath"] = canonicalRel
+                        }
+                        resolved[sid] = patch
+                    }
+                    result["resolved"] = resolved
+                }
                 self.resolve(id: id, result: result)
             }
         }
