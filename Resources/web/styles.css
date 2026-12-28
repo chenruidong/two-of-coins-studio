@@ -572,9 +572,9 @@ button.danger:hover:enabled{background:#a6443b;color:#fff}
 .narrow-words .word.muted-clip{opacity:.189}
 
 /* v3.8.6: Multi-channel box drag selection without blue shading */
-.tracks-container,.timeline,.lane,.clip,.clip-header,.clip-caption,.clip-caption .word,.track-labels,.ruler{-webkit-user-select:none;user-select:none}
+.editor,.tracks-container,.timeline,.lane,.clip,.clip-header,.clip-caption,.clip-caption .word,.track-labels,.ruler{-webkit-user-select:none;user-select:none}
 #projectName,input[type="text"],input[type="number"],textarea{-webkit-user-select:text;user-select:text}
-.marquee-box{position:absolute;border:1.5px dashed var(--amber);background:transparent;border-radius:3px;pointer-events:none;z-index:6}
+.marquee-box{position:absolute;border:1.5px dashed var(--amber);background:transparent;border-radius:3px;pointer-events:none;z-index:15}
 .platform-ipad .marquee-box{border-width:2px;background:rgba(237,193,110,.14)}
 .touch-hold-indicator{position:absolute;width:72px;height:72px;margin-left:-36px;margin-top:-36px;border-radius:50%;border:2.5px solid var(--amber);background:rgba(237,193,110,.18);box-shadow:0 0 0 8px rgba(237,193,110,.12);pointer-events:none;z-index:9;animation:touchHoldPulse .2s ease-out}
 .touch-hold-pill{position:absolute;left:50%;bottom:calc(100% + 10px);transform:translateX(-50%);padding:4px 10px;border-radius:999px;background:#2f291c;border:1px solid var(--amber);color:#ffe7b5;font-size:11px;font-weight:600;white-space:nowrap;box-shadow:0 4px 14px rgba(0,0,0,.45)}
@@ -640,6 +640,9 @@ button.danger:hover:enabled{background:#a6443b;color:#fff}
 .lane.combined-lane.muted-lane{opacity:.48}
 .lane.combined-lane .clip{background:linear-gradient(180deg,#2c454e,#22363d);border-color:#5d9dad}
 .lane.combined-lane .clip.muted{opacity:.42;filter:saturate(.45)}
+.lane.combined-lane.shared-wave .clip.muted:not(.selected):not(.starred){filter:none;background:linear-gradient(180deg,#364246,#2a3538)}
+.lane.combined-lane.shared-wave .clip.muted.selected{z-index:2}
+.lane.combined-lane.shared-wave .clip:not(.selected){contain:layout style paint}
 .lane.combined-lane .clip.starred{background:linear-gradient(180deg,#642428,#47191d);border-color:#eb5e5e}
 .lane.combined-lane .clip canvas,.tracks-container.multispeaker .lane.combined-lane .clip canvas{top:26px;height:var(--wave-h,64px)}
 .lane.combined-lane .edge-handle{top:27px;height:calc(var(--wave-h,64px) - 4px);bottom:auto}
@@ -749,6 +752,7 @@ body.platform-ipad{display:flex;flex-direction:column;height:100dvh}
 .platform-ipad .timeline-hscroll-thumb{min-width:64px;border-radius:13px}
 .platform-ipad .tracks-container{margin:0 12px 0 8px}
 .platform-ipad .timeline,.platform-ipad .timeline-scroll{touch-action:none}
+.platform-ipad .editor.spacious-layout{touch-action:none}
 .platform-ipad .timeline,.platform-ipad .lane,.platform-ipad .clip,.platform-ipad .ruler{-webkit-touch-callout:none}
 .platform-ipad .transcribe-row{display:none!important}
 .platform-ipad .workspace:not(.library-hidden):not(.transcript-hidden){grid-template-columns:210px minmax(320px,1fr) 310px}

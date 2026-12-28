@@ -266,18 +266,34 @@ function collapsedSegState(clipsRef=project.clips){
 function collapsedSegmentsFor(groupId,clipsRef=drag?.preview||project.clips){
   return collapsedSegState(clipsRef).byGroup.get(groupId)||[];
 }
+function collapsedSegmentsInWindow(segs,startTime,endTime){
+  if(!segs||!segs.length)return [];
+  let lo=0,hi=segs.length;
+  while(lo<hi){
+    const mid=(lo+hi)>>1;
+    if(segs[mid].end<startTime)lo=mid+1;else hi=mid;
+  }
+  const out=[];
+  for(let i=lo;i<segs.length&&segs[i].start<=endTime;i++)out.push(segs[i]);
+  return out;
+}
 function collapsedSegmentById(id,clipsRef=project.clips){
   if(!isCollapsedSegId(id))return null;
   return collapsedSegState(clipsRef).byId.get(id)||null;
 }
 function collapsedSegmentAtPoint(groupId,t,clipsRef=drag?.preview||project.clips){
   const segs=collapsedSegmentsFor(groupId,clipsRef);
+  if(!segs.length)return null;
   const tol=4/Math.max(scale,0.001);
-  for(const s of segs){
-    if(t>=s.start&&t<=s.end)return s;
+  let lo=0,hi=segs.length;
+  while(lo<hi){
+    const mid=(lo+hi)>>1;
+    if(segs[mid].end<t-tol)lo=mid+1;else hi=mid;
   }
   let best=null,bestDist=tol;
-  for(const s of segs){
+  for(let i=lo;i<segs.length&&segs[i].start<=t+tol;i++){
+    const s=segs[i];
+    if(t>=s.start&&t<=s.end)return s;
     const d=t<s.start?s.start-t:t-s.end;
     if(d>=0&&d<=bestDist){bestDist=d;best=s;}
   }
@@ -1452,39 +1468,65 @@ function captionLane(clip,scroll,viewport){
   const visWords=[...C.wordsIn(index,visStart-shift,visEnd-shift)];
   return '<div class="clip-caption">'+layoutCaptionButtons(visWords,index.origin,clip.duration*scale)+'</div>';
 }
+let transcribedTracksRev=-1,transcribedTracksSet=new Set();
+function trackHasTranscriptWords(trackId){
+  if(transcribedTracksRev!==transcriptRevision){
+    transcribedTracksSet=new Set();
+    for(const idx of wordsByClip.values()){
+      if(idx?.list?.length&&idx.clip)transcribedTracksSet.add(idx.clip.track);
+    }
+    transcribedTracksRev=transcriptRevision;
+  }
+  return transcribedTracksSet.has(trackId);
+}
+function desaturateHexColor(value){
+  if(!/^#[0-9a-f]{6}$/i.test(value))return value;
+  const rgb=[1,3,5].map(i=>parseInt(value.slice(i,i+2),16));
+  const y=rgb[0]*.213+rgb[1]*.715+rgb[2]*.072;
+  return 'rgb('+rgb.map(n=>Math.round(n*.45+y*.55)).join(',')+')';
+}
+function buildSourcePeakMap(sourcesById,useProcessed){
+  const map=new Map();
+  for(const [id,src] of sourcesById){
+    if(!src||!src.duration)continue;
+    const peaks=useProcessed&&src.processedPeaks?.length?src.processedPeaks:src.peaks;
+    if(!peaks?.length)continue;
+    map.set(id,{peaks,len:peaks.length,pps:peaks.length/src.duration});
+  }
+  return map;
+}
 function combinedCaptionLinesHtml(seg,speakerTracks,spatial,scroll,viewport){
   if(!speakerTracks.length)return '';
   const visStart=Math.max(seg.start,scroll/scale-.5),visEnd=Math.min(seg.end,(scroll+viewport)/scale+.5);
   const segEndPx=seg.duration*scale;
   let anyTranscribed=false;
   const rowsData=speakerTracks.map(tMeta=>{
-    const trackClips=inWindow(spatial,tMeta.id,visStart,visEnd).sort((a,b)=>a.start-b.start);
+    const hasWords=trackHasTranscriptWords(tMeta.id);
+    if(hasWords)anyTranscribed=true;
     const visWords=[];
-    for(const c of trackClips){
-      if(c.start+c.duration<=seg.start+0.000001||c.start>=seg.end-0.000001)continue;
-      const index=wordsByClip.get(c.id);
-      if(!index?.list.length)continue;
-      anyTranscribed=true;
-      const shift=c.start-index.origin;
-      const qStart=Math.max(seg.start,visStart,c.start)-shift;
-      const qEnd=Math.min(seg.end,visEnd,c.start+c.duration)-shift;
-      if(qEnd<=qStart)continue;
-      for(const w of C.wordsIn(index,qStart,qEnd)){
-        const ws=w.start+shift,we=w.end+shift;
-        if(we<=seg.start+0.000001||ws>=seg.end-0.000001)continue;
-        visWords.push(shift?{...w,start:ws,end:we}:w);
+    if(hasWords){
+      const trackClips=inWindow(spatial,tMeta.id,visStart,visEnd);
+      let prevWs=-Infinity,needsSort=false;
+      for(const c of trackClips){
+        if(c.start+c.duration<=seg.start+0.000001||c.start>=seg.end-0.000001)continue;
+        const index=wordsByClip.get(c.id);
+        if(!index?.list.length)continue;
+        const shift=c.start-index.origin;
+        const qStart=Math.max(seg.start,visStart,c.start)-shift;
+        const qEnd=Math.min(seg.end,visEnd,c.start+c.duration)-shift;
+        if(qEnd<=qStart)continue;
+        for(const w of C.wordsIn(index,qStart,qEnd)){
+          const ws=w.start+shift,we=w.end+shift;
+          if(we<=seg.start+0.000001||ws>=seg.end-0.000001)continue;
+          if(ws<prevWs)needsSort=true;
+          prevWs=ws;
+          visWords.push(shift?{...w,start:ws,end:we}:w);
+        }
       }
+      if(needsSort)visWords.sort((a,b)=>a.start-b.start);
     }
-    visWords.sort((a,b)=>a.start-b.start);
     return {tMeta,visWords};
   });
-  if(!anyTranscribed){
-    // Check if any member clip across the full segment has words (even outside viewport)
-    for(const tMeta of speakerTracks){
-      const segClips=inWindow(spatial,tMeta.id,seg.start,seg.end);
-      if(segClips.some(c=>wordsByClip.get(c.id)?.list?.length)){anyTranscribed=true;break;}
-    }
-  }
   const rowsHtml=rowsData.map(({tMeta,visWords},idx)=>{
     const inner=visWords.length
       ?layoutCaptionButtons(visWords,seg.start,segEndPx)
@@ -1493,26 +1535,30 @@ function combinedCaptionLinesHtml(seg,speakerTracks,spatial,scroll,viewport){
   }).join('');
   return `<div class="clip-caption-multi" style="height:${speakerTracks.length*COMBINED_CAPTION_ROW_HEIGHT}px">${rowsHtml}</div>`;
 }
-function drawCombinedWave(canvas,group,memberTracks,seg,spatial,sourcesById,scroll,viewport){
-  const laneKey='group:'+group.id;
-  const lm=laneMetrics(laneKey);
-  const height=lm.waveHeight,dpr=window.devicePixelRatio||1;
+function drawCombinedWave(canvas,group,memberTracks,seg,spatial,sourcesById,scroll,viewport,lm=laneMetrics('group:'+group.id)){
+  const height=lm.collapsed?16:lm.waveHeight,dpr=window.devicePixelRatio||1;
   const color=seg.starred?'#f07575':(group.color||'#7bb6c7');
-  const offset=Math.max(0,Math.floor((scroll-seg.start*scale-48)/96)*96);
-  const width=Math.max(1,Math.min(seg.duration*scale-offset,viewport+192));
+  const cached=waveCache.get(canvas);
+  const segPx=seg.duration*scale;
+  const stride=cached?.scale===scale&&segPx>viewport+192?Math.min(576,Math.max(96,Math.ceil(viewport/96)*96)):96;
+  const relScroll=Math.min(segPx,Math.max(0,scroll-seg.start*scale));
+  const relVisEnd=Math.min(segPx,Math.max(0,scroll+viewport-seg.start*scale));
+  const offset=Math.max(0,Math.floor((relScroll-48)/stride)*stride);
+  const width=Math.max(1,Math.min(segPx-offset,viewport+stride+96));
   const useProcessed=Boolean(project.audioProcessing?.enabled);
   const previewGroup=(localVol&&localVol.groupId===group.id)
     ?{...group,volumeRegions:[...(group.volumeRegions||[]).filter(r=>r.id!==localVol.regionId),{id:localVol.regionId||'__preview__',start:localVol.start,end:localVol.end,gain:localVol.gain,ramp:localVol.ramp}]}
     :group;
   const activeMembers=memberTracks.filter(t=>!t.muted);
-  const key=[group.id,seg.start,seg.end,seg.muted,seg.starred,scale,offset,width,height,dpr,color,useProcessed,
+  const key=[group.id,seg.start,seg.end,seg.muted,seg.starred,scale,height,dpr,color,useProcessed,
     group.gain,group.volumeRegions,project.sources,drag?.preview||project.clips,
     localVol?.groupId===group.id?localVol.regionId:null,localVol?.groupId===group.id?localVol.start:null,
     localVol?.groupId===group.id?localVol.end:null,localVol?.groupId===group.id?localVol.gain:null,
+    localVol?.groupId===group.id?localVol.ramp:null,
     ...activeMembers.map(t=>t.id+':'+(t.gain??1)+':'+(t.volumeRegions?.length||0))];
-  const cached=waveCache.get(canvas);
-  if(cached&&cached.key.length===key.length&&key.every((v,i)=>v===cached.key[i]))return;
-  waveCache.set(canvas,{key});
+  if(cached&&cached.scale===scale&&relScroll>=cached.left&&relVisEnd<=cached.right&&
+      cached.key.length===key.length&&key.every((v,i)=>v===cached.key[i]))return;
+  waveCache.set(canvas,{scale,left:offset,right:offset+width,key});
   const bufferWidth=Math.max(24,width);
   canvas.style.left=offset+'px';canvas.style.width=bufferWidth+'px';canvas.style.height=height+'px';
   const w=Math.ceil(bufferWidth*dpr),h=Math.ceil(height*dpr);
@@ -1527,14 +1573,17 @@ function drawCombinedWave(canvas,group,memberTracks,seg,spatial,sourcesById,scro
     ctx.clearRect(0,0,w/dpr,h/dpr);
   }
   ctx.strokeStyle=color;ctx.lineWidth=1;
+  const peakMap=buildSourcePeakMap(sourcesById,useProcessed);
   const winStart=seg.start+offset/scale,winEnd=seg.start+(offset+width)/scale;
+  const gBaseGain=Number.isFinite(previewGroup.gain)?previewGroup.gain:1;
+  const gHasRegions=Boolean(previewGroup.volumeRegions?.length);
   const memberSlices=activeMembers.map(tMeta=>{
     const clips=inWindow(spatial,tMeta.id,winStart,winEnd).filter(c=>{
       if(c.kind==='silence')return false;
       if(!seg.muted&&c.muted)return false;
       return true;
-    }).sort((a,b)=>a.start-b.start);
-    return {tMeta,clips,cursor:0};
+    });
+    return {tMeta,clips,cursor:0,baseGain:Number.isFinite(tMeta.gain)?tMeta.gain:1,hasRegions:Boolean(tMeta.volumeRegions?.length)};
   });
   ctx.beginPath();
   for(let x=0;x<width;x+=3){
@@ -1546,60 +1595,386 @@ function drawCombinedWave(canvas,group,memberTracks,seg,spatial,sourcesById,scro
       const ms=memberSlices[m],clips=ms.clips;
       while(ms.cursor<clips.length&&clips[ms.cursor].start+clips[ms.cursor].duration<=colStart)ms.cursor++;
       let trackPeak=0;
+      const tGain=ms.hasRegions?C.trackGainAt(ms.tMeta,midTl):ms.baseGain;
       for(let j=ms.cursor;j<clips.length&&clips[j].start<colEnd;j++){
         const c=clips[j];
-        const source=sourcesById.get(c.sourceId);
-        if(!source||!source.duration)continue;
-        const peaks=useProcessed&&source.processedPeaks?.length?source.processedPeaks:source.peaks;
-        if(!peaks?.length)continue;
+        const info=peakMap.get(c.sourceId);
+        if(!info)continue;
         const a=Math.max(c.start,colStart),b=Math.min(c.start+c.duration,colEnd);
         if(b<=a)continue;
-        const pps=peaks.length/source.duration;
         const rel=a-c.start;
         const srcA=c.sourceStart+rel,srcB=c.sourceStart+(b-c.start);
-        const from=Math.max(0,Math.floor(srcA*pps));
-        const endLim=Math.min(peaks.length,Math.ceil((c.sourceStart+c.duration)*pps));
-        const to=Math.min(endLim,Math.max(from+1,Math.ceil(srcB*pps)));
-        const v=peakMax(peaks,from,to)*C.normalizedClipGain(clipEffect(c),rel)*C.trackGainAt(ms.tMeta,midTl);
+        const from=Math.max(0,Math.floor(srcA*info.pps));
+        const endLim=Math.min(info.len,Math.ceil((c.sourceStart+c.duration)*info.pps));
+        const to=Math.min(endLim,Math.max(from+1,Math.ceil(srcB*info.pps)));
+        const eff=clipEffect(c);
+        const cGain=(!eff.fadeIn&&!eff.fadeOut)?eff.gain:C.normalizedClipGain(eff,rel);
+        const v=peakMax(info.peaks,from,to)*cGain*tGain;
         if(v>trackPeak)trackPeak=v;
         anySample=true;
       }
       if(trackPeak>0)sumSq+=trackPeak*trackPeak;
     }
-    const combined=Math.sqrt(sumSq)*C.collapsedGroupGainAt(previewGroup,midTl);
+    const gGain=gHasRegions?C.collapsedGroupGainAt(previewGroup,midTl):gBaseGain;
+    const combined=Math.sqrt(sumSq)*gGain;
     const amp=anySample?Math.max(1,Math.min(height*.47,combined*height*.48)):1;
     ctx.moveTo(x+.5,height/2-amp);ctx.lineTo(x+.5,height/2+amp);
   }
   ctx.stroke();
 }
-function renderCombinedSegmentContent(el,group,memberTracks,speakerTracks,seg,spatial,sourcesById,header,controls,scroll,viewport){
-  const captionsHtml=combinedCaptionLinesHtml(seg,speakerTracks,spatial,scroll,viewport);
+function drawCollapsedWaveStrip(canvas,group,memberTracks,allSegs,spatial,sourcesById,scroll,viewport,totalWidth,lm,laneSelSig){
+  const prevCache=waveCache.get(canvas);
+  const stride=prevCache?.scale===scale?Math.min(576,Math.max(96,Math.ceil(viewport/96)*96)):96;
+  const offset=Math.max(0,Math.floor((scroll-48)/stride)*stride);
+  const width=Math.max(1,Math.min(totalWidth-offset,viewport+stride+96));
+  const height=lm.collapsed?16:lm.waveHeight,dpr=window.devicePixelRatio||1;
+  const baseColor=group.color||'#7bb6c7';
+  const useProcessed=Boolean(project.audioProcessing?.enabled);
+  const previewGroup=(localVol&&localVol.groupId===group.id)
+    ?{...group,volumeRegions:[...(group.volumeRegions||[]).filter(r=>r.id!==localVol.regionId),{id:localVol.regionId||'__preview__',start:localVol.start,end:localVol.end,gain:localVol.gain,ramp:localVol.ramp}]}
+    :group;
+  const activeMembers=memberTracks.filter(t=>!t.muted);
+  const key=[group.id,scale,height,dpr,baseColor,useProcessed,group.gain,group.volumeRegions,
+    project.sources,allSegs,laneSelSig,
+    localVol?.groupId===group.id?localVol.regionId:null,localVol?.groupId===group.id?localVol.start:null,
+    localVol?.groupId===group.id?localVol.end:null,localVol?.groupId===group.id?localVol.gain:null,
+    localVol?.groupId===group.id?localVol.ramp:null,
+    ...activeMembers.flatMap(t=>[t.id,t.gain??1,t.volumeRegions,spatial.tracks.get(t.id)])];
+  if(prevCache&&prevCache.scale===scale&&scroll>=prevCache.left&&Math.min(totalWidth,scroll+viewport)<=prevCache.right&&
+      prevCache.key.length===key.length&&key.every((v,i)=>v===prevCache.key[i]))return;
+  waveCache.set(canvas,{scale,left:offset,right:offset+width,key});
+  const ctx=canvas.getContext('2d');
+  if(!ctx)return;
+  canvas.style.left=offset+'px';
+  canvas.style.width=width+'px';
+  canvas.style.height=height+'px';
+  const w=Math.ceil(width*dpr),h=Math.ceil(height*dpr);
+  if(canvas.width!==w||canvas.height!==h||!ctx.setTransform){
+    if(canvas.width!==w)canvas.width=w;
+    if(canvas.height!==h)canvas.height=h;
+    ctx.scale(dpr,dpr);
+  }else{
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+    ctx.clearRect(0,0,width,height);
+  }
+  const winStart=offset/scale,winEnd=(offset+width)/scale;
+  const winSegs=collapsedSegmentsInWindow(allSegs,winStart,winEnd);
+  if(!winSegs.length)return;
+  const peakMap=buildSourcePeakMap(sourcesById,useProcessed);
+  const gBaseGain=Number.isFinite(previewGroup.gain)?previewGroup.gain:1;
+  const gHasRegions=Boolean(previewGroup.volumeRegions?.length);
+  const memberSlices=activeMembers.map(tMeta=>{
+    const clips=inWindow(spatial,tMeta.id,winStart,winEnd).filter(c=>c.kind!=='silence');
+    return {tMeta,clips,cursor:0,baseGain:Number.isFinite(tMeta.gain)?tMeta.gain:1,hasRegions:Boolean(tMeta.volumeRegions?.length)};
+  });
+  const bars=[[],[],[],[]];
+  const colors=[baseColor,desaturateHexColor(baseColor),'#f07575',desaturateHexColor('#f07575')];
+  let segCursor=0;
+  for(let x=0;x<width;x+=3){
+    const colStart=(offset+x)/scale;
+    const colEnd=(offset+x+3)/scale;
+    while(segCursor<winSegs.length&&winSegs[segCursor].end<=colStart)segCursor++;
+    if(segCursor>=winSegs.length||winSegs[segCursor].start>=colEnd)continue;
+    let seg=winSegs[segCursor];
+    // If multiple tiny segments share this 3px column, prefer an unmuted/starred non-skipped one.
+    if(segCursor+1<winSegs.length&&winSegs[segCursor+1].start<colEnd){
+      for(let s=segCursor+1;s<winSegs.length&&winSegs[s].start<colEnd;s++){
+        const cand=winSegs[s];
+        if(cand.starred||(!cand.muted&&seg.muted))seg=cand;
+      }
+    }
+    if(seg.muted&&isClipSelected(seg.id))continue;
+    const midTl=(colStart+colEnd)/2;
+    let sumSq=0,anySample=false;
+    for(let m=0;m<memberSlices.length;m++){
+      const ms=memberSlices[m],clips=ms.clips;
+      while(ms.cursor<clips.length&&clips[ms.cursor].start+clips[ms.cursor].duration<=colStart)ms.cursor++;
+      let trackPeak=0;
+      const tGain=ms.hasRegions?C.trackGainAt(ms.tMeta,midTl):ms.baseGain;
+      for(let j=ms.cursor;j<clips.length&&clips[j].start<colEnd;j++){
+        const c=clips[j];
+        if(!seg.muted&&c.muted)continue;
+        const info=peakMap.get(c.sourceId);
+        if(!info)continue;
+        const a=Math.max(c.start,colStart),b=Math.min(c.start+c.duration,colEnd);
+        if(b<=a)continue;
+        const rel=a-c.start;
+        const srcA=c.sourceStart+rel,srcB=c.sourceStart+(b-c.start);
+        const from=Math.max(0,Math.floor(srcA*info.pps));
+        const endLim=Math.min(info.len,Math.ceil((c.sourceStart+c.duration)*info.pps));
+        const to=Math.min(endLim,Math.max(from+1,Math.ceil(srcB*info.pps)));
+        const eff=clipEffect(c);
+        const cGain=(!eff.fadeIn&&!eff.fadeOut)?eff.gain:C.normalizedClipGain(eff,rel);
+        const v=peakMax(info.peaks,from,to)*cGain*tGain;
+        if(v>trackPeak)trackPeak=v;
+        anySample=true;
+      }
+      if(trackPeak>0)sumSq+=trackPeak*trackPeak;
+    }
+    const gGain=gHasRegions?C.collapsedGroupGainAt(previewGroup,midTl):gBaseGain;
+    const combined=Math.sqrt(sumSq)*gGain;
+    const amp=anySample?Math.max(1,Math.min(height*.47,combined*height*.48)):1;
+    const style=(seg.muted?1:0)+(seg.starred?2:0);
+    bars[style].push(x+.5,amp);
+  }
+  for(let i=0;i<bars.length;i++){
+    const path=bars[i];
+    if(!path.length)continue;
+    ctx.strokeStyle=colors[i];
+    ctx.globalAlpha=i%2?.42:1;
+    ctx.lineWidth=1;
+    ctx.beginPath();
+    for(let j=0;j<path.length;j+=2){
+      ctx.moveTo(path[j],height/2-path[j+1]);ctx.lineTo(path[j],height/2+path[j+1]);
+    }
+    ctx.stroke();
+  }
+  ctx.globalAlpha=1;
+}
+function drawCollapsedLaneOverview(canvas,group,memberTracks,allSegs,spatial,sourcesById,scroll,viewport,totalWidth,lm,laneSelSig){
+  const prevCache=laneOverviewCache.get(canvas);
+  const stride=prevCache?.scale===scale?Math.min(768,Math.max(96,Math.ceil(viewport/96)*96)):96;
+  const offset=Math.max(0,Math.floor((scroll-48)/stride)*stride);
+  const width=Math.max(1,Math.min(totalWidth-offset,viewport+stride+96));
+  const laneH=Math.max(24,lm.height);
+  const waveTop=lm.collapsed?19:33;
+  const waveH=Math.max(10,lm.collapsed?16:lm.waveHeight);
+  const dpr=window.devicePixelRatio||1;
+  const baseColor=group.color||'#7bb6c7';
+  const useProcessed=Boolean(project.audioProcessing?.enabled);
+  const previewGroup=(localVol&&localVol.groupId===group.id)
+    ?{...group,volumeRegions:[...(group.volumeRegions||[]).filter(r=>r.id!==localVol.regionId),{id:localVol.regionId||'__preview__',start:localVol.start,end:localVol.end,gain:localVol.gain,ramp:localVol.ramp}]}
+    :group;
+  const activeMembers=memberTracks.filter(t=>!t.muted);
+  const cacheSig=[group.id,scale,laneH,waveH,dpr,baseColor,useProcessed,
+    group.gain,group.volumeRegions,
+    localVol?.groupId===group.id?localVol.regionId:null,localVol?.groupId===group.id?localVol.gain:null,
+    localVol?.groupId===group.id?localVol.start:null,localVol?.groupId===group.id?localVol.end:null,
+    localVol?.groupId===group.id?localVol.ramp:null,
+    project.sources,allSegs,laneSelSig,
+    ...activeMembers.flatMap(t=>[t.id,t.gain??1,t.volumeRegions,spatial.tracks.get(t.id)])];
+  if(prevCache&&prevCache.scale===scale&&scroll>=prevCache.left&&Math.min(totalWidth,scroll+viewport)<=prevCache.right&&
+      prevCache.key.length===cacheSig.length&&cacheSig.every((v,i)=>v===prevCache.key[i]))return;
+  laneOverviewCache.set(canvas,{scale,left:offset,right:offset+width,key:cacheSig});
+
+  canvas.style.left=offset+'px';
+  canvas.style.width=width+'px';
+  canvas.style.height=laneH+'px';
+  const cw=Math.ceil(width*dpr),ch=Math.ceil(laneH*dpr);
+  const ctx=canvas.getContext('2d');
+  if(!ctx)return;
+  if(canvas.width!==cw||canvas.height!==ch||!ctx.setTransform){
+    if(canvas.width!==cw)canvas.width=cw;
+    if(canvas.height!==ch)canvas.height=ch;
+    ctx.scale(dpr,dpr);
+  }else{
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+    ctx.clearRect(0,0,width,laneH);
+  }
+
+  const winStart=offset/scale,winEnd=(offset+width)/scale;
+  const winSegs=collapsedSegmentsInWindow(allSegs,winStart,winEnd);
+  if(!winSegs.length)return;
+  const boxTop=lm.collapsed?3:6;
+  const boxH=Math.max(8,laneH-boxTop*2);
+  const normalFill='#283f47';
+  const mutedFill='rgba(40,63,71,0.42)';
+  const starredFill='#5a2024';
+  const silenceFill='#252c2f';
+
+  // Pass 1: Coalesced segment backgrounds + top accent line
+  let runStart=-1,runEnd=-1,runKind='';
+  const flushRun=()=>{
+    if(runStart<0)return;
+    const rx=Math.max(0,runStart),rw=Math.max(1,Math.min(width,runEnd)-rx);
+    if(rw<=0){runStart=-1;return;}
+    ctx.fillStyle=runKind==='starred'?starredFill:runKind==='muted'?mutedFill:runKind==='silence'?silenceFill:normalFill;
+    ctx.fillRect(rx,boxTop,rw,boxH);
+    ctx.fillStyle=runKind==='starred'?'#eb5e5e':runKind==='muted'?'rgba(123,182,199,0.32)':baseColor;
+    ctx.fillRect(rx,boxTop,rw,2);
+    runStart=-1;
+  };
+  for(const seg of winSegs){
+    const x0=Math.floor(seg.start*scale-offset);
+    const x1=Math.ceil(seg.end*scale-offset);
+    if(x1<=0||x0>=width)continue;
+    const kind=seg.starred?'starred':seg.muted?'muted':seg.allSilence?'silence':'normal';
+    if(runStart>=0&&kind===runKind&&x0<=runEnd+1){
+      if(x1>runEnd)runEnd=x1;
+    }else{
+      flushRun();
+      runStart=x0;runEnd=Math.max(x0+1,x1);runKind=kind;
+    }
+  }
+  flushRun();
+
+  // Pass 2: Single-sweep combined RMS waveform bars (O(N + width/3))
+  const waveMid=waveTop+waveH/2;
+  const peakMap=buildSourcePeakMap(sourcesById,useProcessed);
+  const gBaseGain=Number.isFinite(previewGroup.gain)?previewGroup.gain:1;
+  const gHasRegions=Boolean(previewGroup.volumeRegions?.length);
+  const memberSlices=activeMembers.map(tMeta=>{
+    const clips=inWindow(spatial,tMeta.id,winStart,winEnd).filter(c=>c.kind!=='silence');
+    return {tMeta,clips,cursor:0,baseGain:Number.isFinite(tMeta.gain)?tMeta.gain:1,hasRegions:Boolean(tMeta.volumeRegions?.length)};
+  });
+  const normalBars=[],mutedBars=[],starredBars=[];
+  let segCursor=0;
+  for(let x=0;x<width;x+=3){
+    const colStart=(offset+x)/scale;
+    const colEnd=(offset+x+3)/scale;
+    while(segCursor<winSegs.length&&winSegs[segCursor].end<=colStart)segCursor++;
+    if(segCursor>=winSegs.length||winSegs[segCursor].start>=colEnd)continue;
+    let hasNormalSeg=false,hasMutedSeg=false,hasStarredSeg=false;
+    for(let s=segCursor;s<winSegs.length&&winSegs[s].start<colEnd;s++){
+      const sg=winSegs[s];
+      if(sg.starred)hasStarredSeg=true;
+      if(sg.muted)hasMutedSeg=true;
+      else hasNormalSeg=true;
+    }
+    const midTl=(colStart+colEnd)/2;
+    let sumSqUnmuted=0,sumSqMuted=0,sumSqStarred=0,anyUnmuted=false,anyMuted=false,anyStarred=false;
+    for(let m=0;m<memberSlices.length;m++){
+      const ms=memberSlices[m],clips=ms.clips;
+      while(ms.cursor<clips.length&&clips[ms.cursor].start+clips[ms.cursor].duration<=colStart)ms.cursor++;
+      let pkUnmuted=0,pkMuted=0,pkStarred=0;
+      const tGain=ms.hasRegions?C.trackGainAt(ms.tMeta,midTl):ms.baseGain;
+      for(let j=ms.cursor;j<clips.length&&clips[j].start<colEnd;j++){
+        const c=clips[j];
+        const info=peakMap.get(c.sourceId);
+        if(!info)continue;
+        const a=Math.max(c.start,colStart),b=Math.min(c.start+c.duration,colEnd);
+        if(b<=a)continue;
+        const rel=a-c.start;
+        const srcA=c.sourceStart+rel,srcB=c.sourceStart+(b-c.start);
+        const from=Math.max(0,Math.floor(srcA*info.pps));
+        const endLim=Math.min(info.len,Math.ceil((c.sourceStart+c.duration)*info.pps));
+        const to=Math.min(endLim,Math.max(from+1,Math.ceil(srcB*info.pps)));
+        const eff=clipEffect(c);
+        const cGain=(!eff.fadeIn&&!eff.fadeOut)?eff.gain:C.normalizedClipGain(eff,rel);
+        const v=peakMax(info.peaks,from,to)*cGain*tGain;
+        if(c.starred){if(v>pkStarred)pkStarred=v;anyStarred=true;}
+        if(c.muted){if(v>pkMuted)pkMuted=v;anyMuted=true;}
+        else{if(v>pkUnmuted)pkUnmuted=v;anyUnmuted=true;}
+      }
+      if(pkUnmuted>0)sumSqUnmuted+=pkUnmuted*pkUnmuted;
+      if(pkMuted>0)sumSqMuted+=pkMuted*pkMuted;
+      if(pkStarred>0)sumSqStarred+=pkStarred*pkStarred;
+    }
+    const gGain=gHasRegions?C.collapsedGroupGainAt(previewGroup,midTl):gBaseGain;
+    if(hasNormalSeg&&(anyUnmuted||!hasMutedSeg)){
+      const amp=anyUnmuted?Math.max(1,Math.min(waveH*.47,Math.sqrt(sumSqUnmuted)*gGain*waveH*.48)):1;
+      normalBars.push(x+.5,amp);
+    }else if(hasMutedSeg){
+      const amp=anyMuted?Math.max(1,Math.min(waveH*.47,Math.sqrt(sumSqMuted)*gGain*waveH*.48)):1;
+      mutedBars.push(x+.5,amp);
+    }
+    if(hasStarredSeg){
+      const sq=anyStarred?sumSqStarred:(anyUnmuted?sumSqUnmuted:sumSqMuted);
+      const amp=sq>0?Math.max(1,Math.min(waveH*.47,Math.sqrt(sq)*gGain*waveH*.48)):1;
+      starredBars.push(x+.5,amp);
+    }
+  }
+  const strokeBars=(bars,strokeStyle,alpha)=>{
+    if(!bars.length)return;
+    ctx.save();
+    ctx.globalAlpha=alpha;
+    ctx.strokeStyle=strokeStyle;
+    ctx.lineWidth=1;
+    ctx.beginPath();
+    for(let i=0;i<bars.length;i+=2){
+      const x=bars[i],amp=bars[i+1];
+      ctx.moveTo(x,waveMid-amp);
+      ctx.lineTo(x,waveMid+amp);
+    }
+    ctx.stroke();
+    ctx.restore();
+  };
+  strokeBars(normalBars,baseColor,1);
+  strokeBars(mutedBars,baseColor,0.38);
+  strokeBars(starredBars,'#f07575',1);
+
+  // Pass 3: Warm amber highlight for selected segments
+  if(selectedClips.size||selectedClip){
+    let selStart=-1,selEnd=-1;
+    const flushSel=()=>{
+      if(selStart<0)return;
+      const rx=Math.max(0,selStart),rw=Math.max(2,Math.min(width,selEnd)-rx);
+      if(rw>0){
+        ctx.fillStyle='rgba(237,193,110,0.16)';
+        ctx.fillRect(rx,boxTop,rw,boxH);
+        ctx.fillStyle='#edc16e';
+        ctx.fillRect(rx,boxTop,rw,2);
+        ctx.fillRect(rx,boxTop+boxH-2,rw,2);
+      }
+      selStart=-1;
+    };
+    for(const seg of winSegs){
+      if(!isClipSelected(seg.id))continue;
+      const x0=Math.floor(seg.start*scale-offset);
+      const x1=Math.ceil(seg.end*scale-offset);
+      if(x1<=0||x0>=width)continue;
+      if(selStart>=0&&x0<=selEnd+1){
+        if(x1>selEnd)selEnd=x1;
+      }else{
+        flushSel();
+        selStart=x0;selEnd=Math.max(x0+2,x1);
+      }
+    }
+    flushSel();
+  }
+}
+function registerCombinedCaption(view){
+  if(!view?.wordButtons?.length)return;
+  for(let i=0;i<view.wordButtons.length;i++){
+    const btn=view.wordButtons[i];
+    captionNodes.set(btn.dataset.wordKey,btn);
+  }
+}
+function renderCombinedSegmentContent(el,group,memberTracks,speakerTracks,seg,spatial,sourcesById,header,controls,scroll,viewport,lm,ownWave=true,headerTitle='',headerLabel=''){
   if(!el.insertAdjacentHTML){
-    el.innerHTML=header+controls+'<canvas></canvas>'+captionsHtml;
-    const canvas=el.querySelector('canvas');
-    if(canvas)drawCombinedWave(canvas,group,memberTracks,seg,spatial,sourcesById,scroll,viewport);
+    const captionsHtml=lm.collapsed?'':combinedCaptionLinesHtml(seg,speakerTracks,spatial,scroll,viewport);
+    el.innerHTML=header+controls+(ownWave?'<canvas></canvas>':'')+captionsHtml;
+    if(ownWave){
+      const canvas=el.querySelector('canvas');
+      if(canvas)drawCombinedWave(canvas,group,memberTracks,seg,spatial,sourcesById,scroll,viewport,lm);
+    }
     return;
   }
   let view=el.combinedView;
-  if(!view||!view.canvas){
-    el.innerHTML='<div class="clip-header"></div><canvas></canvas><div class="clip-tools"></div>';
-    view=el.combinedView={canvas:el.querySelector('canvas'),tools:el.querySelector('.clip-tools')};
+  if(!view||!!ownWave!==!!view.canvas){
+    el.innerHTML='<div class="clip-header"></div>'+(ownWave?'<canvas></canvas>':'')+'<div class="clip-tools"></div>';
+    view=el.combinedView={canvas:ownWave?el.querySelector('canvas'):null,tools:el.querySelector('.clip-tools'),wordButtons:[]};
   }
   if(view.header!==header){
-    el.firstElementChild.outerHTML=header;
+    if(!seg.muted&&!seg.starred&&headerLabel&&el.firstElementChild?.style?.setProperty){
+      el.firstElementChild.title=headerTitle;
+      el.firstElementChild.textContent=headerLabel;
+    }else el.firstElementChild.outerHTML=header;
     view.header=header;
   }
   if(view.controls!==controls){view.tools.innerHTML=controls;view.controls=controls;}
-  if(view.caption!==captionsHtml||view.revision!==captionRevision){
-    view.band?.remove();
-    if(captionsHtml)el.insertAdjacentHTML('beforeend',captionsHtml);
-    view.band=captionsHtml?el.lastElementChild:null;
-    view.caption=captionsHtml;view.revision=captionRevision;
+  if(lm.collapsed||!speakerTracks.length){
+    if(view.band){view.band.remove();view.band=null;}
+    view.wordButtons=[];view.caption='';view.captionKey=null;
+  }else{
+    const left=seg.start*scale,right=seg.end*scale;
+    const capStart=Math.max(left,Math.floor((scroll-48)/96)*96);
+    const capEnd=Math.min(right,Math.ceil((scroll+viewport+48)/96)*96);
+    const capKey=[seg.id,seg.start,seg.end,seg.allSilence,left,right,capStart,capEnd,scale,captionRevision,transcriptRevision,displayLanguage,drag?.preview||project.clips];
+    if(!view.captionKey||view.captionKey.length!==capKey.length||capKey.some((v,i)=>v!==view.captionKey[i])){
+      const captionsHtml=combinedCaptionLinesHtml(seg,speakerTracks,spatial,capStart,Math.max(0,capEnd-capStart));
+      if(captionsHtml!==view.caption||view.revision!==captionRevision){
+        view.band?.remove();
+        if(captionsHtml)el.insertAdjacentHTML('beforeend',captionsHtml);
+        view.band=captionsHtml?el.lastElementChild:null;
+        view.wordButtons=view.band?[...view.band.querySelectorAll('[data-word-key]')]:[];
+        view.caption=captionsHtml;view.revision=captionRevision;
+      }
+      view.captionKey=capKey;
+    }
+    registerCombinedCaption(view);
   }
-  if(view.band){
-    for(const button of view.band.querySelectorAll('[data-word-key]'))captionNodes.set(button.dataset.wordKey,button);
-  }
-  drawCombinedWave(view.canvas,group,memberTracks,seg,spatial,sourcesById,scroll,viewport);
+  if(ownWave&&view.canvas)drawCombinedWave(view.canvas,group,memberTracks,seg,spatial,sourcesById,scroll,viewport,lm);
 }
 function horizontalScrollMetrics(width){
   const sc=$('timelineScroll'),hScroll=$('timelineHScroll');
@@ -1657,7 +2032,7 @@ function beginLane(lane,visible){
   }
   for(const [key,el] of view.nodes)if(!visible.has(key)){
     el.remove();view.nodes.delete(key);
-    if(el.dataset.clip&&view.pool.length<(el.clipView?.canvas?4:96))view.pool.push(el);
+    if(el.dataset.clip&&view.pool.length<((el.clipView?.canvas||el.combinedView?.canvas)?4:96))view.pool.push(el);
   }
   let cursor=lane.firstElementChild;
   return (key,recycle=false)=>{
@@ -2115,6 +2490,15 @@ function renderTimeline({layout=true,scrollOnly=false,viewport,scroll}={}){
     if(seg)selectedLaneSet.add('group:'+seg.groupId);
   }
   const dragIds=drag?.kind==='slide-group'?new Set(drag.ids||[]):null;
+  const laneMetricsByKey=new Map();
+  {
+    const lanes=visualLanes(),multi=C.isMultiSpeaker(project),gap=multi?12:14;
+    let y=32;
+    for(const l of lanes){
+      laneMetricsByKey.set(l.laneKey,{top:y,height:l.height,waveHeight:l.waveHeight,collapsed:l.collapsed,captionLines:l.captionLines||0,captionRowHeight:l.captionRowHeight||0});
+      y+=l.height+gap;
+    }
+  }
   for(const lane of document.querySelectorAll('.lane')){
     if(lane.dataset.collapsedGroup){
       const gid=lane.dataset.collapsedGroup;
@@ -2125,36 +2509,77 @@ function renderTimeline({layout=true,scrollOnly=false,viewport,scroll}={}){
       const speakerTracks=memberTracks.filter(t=>t.role==='speaker');
       lane.classList?.toggle?.('active-track',laneKey===activeLaneKey);
       lane.classList?.toggle?.('selected-track',selectedLaneSet.has(laneKey));
+      const lm=laneMetricsByKey.get(laneKey)||laneMetrics(laneKey);
       const region=localVol?.groupId===gid?localVol:null;
       const laneSelSig=multiSelected?(selectedLaneSet.has(laneKey)?'m:'+selectedClipsRevision:''):(isCollapsedSegId(selectedClip)&&selectedClip.startsWith('cseg:'+gid+':')?selectedClip:null);
       const clipsRef=drag?.preview||project.clips;
       const allSegs=collapsedSegmentsFor(gid,clipsRef);
-      const inView=(a,b)=>b*scale>=scroll-100&&a*scale<=scroll+viewport+100;
-      const visibleSegs=allSegs.filter(s=>inView(s.start,s.end));
-      const gaps=memberTracks.some(t=>t.role==='speaker'||t.role==='reference')?syncOpenings.filter(g=>inView(g.start,g.end)):[];
-      const regions=(group.volumeRegions||[]).filter(r=>inView(r.start,r.end)&&!(localVol?.groupId===gid&&localVol.regionId===r.id));
-      const visibleSelected=visibleSegs.filter(s=>isClipSelected(s.id));
-      const showGroupMoveBar=!project.review&&multiSelected&&visibleSelected.length>0;
-      const keys=new Set(visibleSegs.map(s=>'cseg:'+s.id));
-      if(!allSegs.length)keys.add('placeholder');
-      for(const gap of gaps)keys.add('gap:'+gap.start);
-      for(const reg of regions)keys.add('volume:'+reg.id);
-      if(showGroupMoveBar)keys.add('group-move-bar');
+      const isGroupDragging=Boolean(drag?.moved&&drag.kind==='collapsed-slide'&&drag.groupIds?.has(gid));
+      const signature=[allSegs,project.sources,project.audioProcessing?.enabled,project.sync,
+        group.name,group.color,group.gain,group.muted,group.volumeRegions,
+        lm.collapsed,lm.height,lm.waveHeight,
+        region?.regionId,region?.start,region?.end,region?.gain,region?.ramp,
+        scroll,viewport,width,scale,window.devicePixelRatio,
+        captionRevision,transcriptRevision,displayLanguage,project.review,playing,
+        laneSelSig,isGroupDragging,
+        ...memberTracks.flatMap(t=>[t.id,t.name,t.color,t.muted,t.gain,t.volumeRegions,spatial.tracks.get(t.id)])];
       const prior=laneViews.get(lane);
-      if(prior?.bands){
-        for(const [id,band] of prior.bands){
-          for(const button of band.querySelectorAll('[data-word-key]')){
+      if(prior?.signature&&prior.signature.length===signature.length&&signature.every((v,i)=>v===prior.signature[i])){
+        continue;
+      }
+      if(prior?.wordButtonSets){
+        for(const buttons of prior.wordButtonSets){
+          for(let i=0;i<buttons.length;i++){
+            const button=buttons[i];
             if(captionNodes.get(button.dataset.wordKey)===button)captionNodes.delete(button.dataset.wordKey);
           }
         }
       }
+      const inView=(a,b)=>b*scale>=scroll-100&&a*scale<=scroll+viewport+100;
+      const visibleSegs=collapsedSegmentsInWindow(allSegs,(scroll-100)/scale,(scroll+viewport+100)/scale);
+      const gaps=memberTracks.some(t=>t.role==='speaker'||t.role==='reference')?syncOpenings.filter(g=>inView(g.start,g.end)):[];
+      const regions=(group.volumeRegions||[]).filter(r=>inView(r.start,r.end)&&!(localVol?.groupId===gid&&localVol.regionId===r.id));
+      const canBatch=typeof lane.insertAdjacentHTML==='function';
+      const dense=(visibleSegs.length>DENSE_LANE_THRESHOLD||(visibleSegs.length>64&&visibleSegs.length*14>viewport))&&canBatch;
+      const strip=!dense&&allSegs.length>=32&&visibleSegs.length>0&&canBatch&&typeof lane.style.setProperty==='function';
+      if(strip!==!!prior?.strip)lane.classList.toggle('shared-wave',strip);
+      const visibleSelected=visibleSegs.filter(s=>isClipSelected(s.id));
+      const selectedInView=dense&&!multiSelected&&selectedClip?visibleSegs.find(s=>s.id===selectedClip):null;
+      const domSegs=dense?(selectedInView?[selectedInView]:[]):visibleSegs;
+      const showGroupMoveBar=!project.review&&multiSelected&&visibleSelected.length>0;
+      const keys=new Set(domSegs.map(s=>'cseg:'+s.id));
+      if(dense||strip)keys.add('overview');
+      if(!allSegs.length)keys.add('placeholder');
+      for(const gap of gaps)keys.add('gap:'+gap.start);
+      for(const reg of regions)keys.add('volume:'+reg.id);
+      if(showGroupMoveBar)keys.add('group-move-bar');
       const node=beginLane(lane,keys);
       const view=laneViews.get(lane);
-      if(view){view.signature=null;view.strip=false;view.bands=[];view.wordBand=null;}
+      if(view){view.signature=signature;view.strip=strip;view.bands=[];view.wordButtonSets=[];view.wordBand=null;}
       if(!allSegs.length){
         const el=node('placeholder');
         el.className='lane-placeholder';
         ui(el,'No audio segments in collapsed track');
+      }
+      if(dense||strip){
+        const ov=node('overview');
+        const layer=strip?'lane-wave':'lane-overview';
+        if(ov.className!==layer){
+          ov.className=layer;
+          if(ov.overviewCanvas){
+            waveCache.delete(ov.overviewCanvas);
+            laneOverviewCache.delete(ov.overviewCanvas);
+          }
+        }
+        let ovCanvas=ov.overviewCanvas;
+        if(!ovCanvas){
+          ov.innerHTML='<canvas></canvas>';
+          ovCanvas=ov.overviewCanvas=ov.querySelector('canvas');
+        }
+        if(ovCanvas){
+          if(strip)drawCollapsedWaveStrip(ovCanvas,group,memberTracks,allSegs,spatial,sourcesById,scroll,viewport,width,lm,laneSelSig);
+          else drawCollapsedLaneOverview(ovCanvas,group,memberTracks,allSegs,spatial,sourcesById,scroll,viewport,width,lm,laneSelSig);
+        }
       }
       for(const gap of gaps){
         const el=node('gap:'+gap.start);
@@ -2174,20 +2599,34 @@ function renderTimeline({layout=true,scrollOnly=false,viewport,scroll}={}){
         const html=`<span>${escape(gainDbLabel(reg.gain))}</span>`;
         if(el.innerHTML!==html)el.innerHTML=html;
       }
-      for(const seg of visibleSegs){
+      for(const seg of domSegs){
         const el=node('cseg:'+seg.id,true);
         const isSelected=isClipSelected(seg.id);
         const isSingleSelected=!multiSelected&&selectedClip===seg.id;
-        const isDragging=Boolean(drag?.moved&&drag.kind==='collapsed-slide'&&drag.groupIds?.has(gid));
-        const cls='clip combined-clip'+(seg.duration*scale<20?' narrow':'')+(isSelected?' selected':'')+(isSelected&&multiSelected?' group-selected':'')+(seg.muted?' muted':'')+(seg.starred?' starred':'')+(isDragging?' dragging':'');
+        const isDragging=isGroupDragging;
+        const segLeftPx=seg.start*scale,segRightPx=seg.end*scale;
+        const fullInView=segLeftPx>=scroll-48&&segRightPx<=scroll+viewport+48;
+        const state=el.renderState;
+        if(strip&&!isSelected&&!isDragging&&state&&state.seg===seg&&state.scale===scale&&
+            state.groupName===group.name&&state.collapsed===lm.collapsed&&
+            state.revision===captionRevision&&state.transcriptRev===transcriptRevision&&
+            state.language===displayLanguage&&state.clipsRef===clipsRef&&
+            ((state.scroll===scroll&&state.viewport===viewport)||(fullInView&&state.full))){
+          registerCombinedCaption(el.combinedView);
+          if(view&&el.combinedView?.wordButtons?.length)view.wordButtonSets.push(el.combinedView.wordButtons);
+          continue;
+        }
+        el.renderState=strip&&!isSelected&&!isDragging?{seg,scale,groupName:group.name,collapsed:lm.collapsed,
+          revision:captionRevision,transcriptRev:transcriptRevision,language:displayLanguage,clipsRef,
+          scroll,viewport,full:fullInView}:null;
+        const segWidth=seg.duration*scale;
+        const cls='clip combined-clip'+(segWidth<20?' narrow':'')+(isSelected?' selected':'')+(isSelected&&multiSelected?' group-selected':'')+(seg.muted?' muted':'')+(seg.starred?' starred':'')+(isDragging?' dragging':'');
         if(el.className!==cls)el.className=cls;
         if(el.dataset.clip!==seg.id)el.dataset.clip=seg.id;
         el.dataset.collapsedGroup=gid;
-        el.style.left=seg.start*scale+'px';el.style.width=Math.max(2,seg.duration*scale)+'px';
-        const segWidth=seg.duration*scale;
+        el.style.left=segLeftPx+'px';el.style.width=Math.max(2,segWidth)+'px';
         let moveBarHtml='';
         if(!project.review&&isSingleSelected){
-          const segLeftPx=seg.start*scale,segRightPx=segLeftPx+segWidth;
           const visLeft=Math.max(segLeftPx,scroll),visRight=Math.min(segRightPx,scroll+viewport);
           const visSpan=Math.max(0,visRight-visLeft);
           const barW=Math.max(14,Math.min(92,Math.floor(Math.min(Math.max(14,segWidth-4),visSpan>0?visSpan*0.45:segWidth*0.45))));
@@ -2199,9 +2638,11 @@ function renderTimeline({layout=true,scrollOnly=false,viewport,scroll}={}){
         const edgeHandles=!project.review&&isSingleSelected?`<button type="button" class="edge-handle left" data-edge="left" aria-label="${escape(L('Drag left boundary'))}" title="${escape(L('Drag left cut boundary'))}">Ⅱ</button><button type="button" class="edge-handle right" data-edge="right" aria-label="${escape(L('Drag right boundary'))}" title="${escape(L('Drag right cut boundary'))}">Ⅱ</button>`:'';
         const headerTitle=isSelected&&multiSelected?L('Drag to move selected segments together in time'):L('Combined track · drag header to move across all channels');
         const badges=(seg.starred?'<span class="clip-badge star" title="'+escape(L('Starred'))+'">★</span>':'')+(seg.muted?'<span class="clip-badge muted" title="'+escape(L('Muted (excluded from playback & export)'))+'">🔇</span>':'');
-        const header=`<div class="clip-header" title="${escape(headerTitle)}">${badges}${escape(group.name)} · ${fmt(seg.duration)}</div>`;
-        renderCombinedSegmentContent(el,group,memberTracks,speakerTracks,seg,spatial,sourcesById,header,moveBarHtml+edgeHandles,scroll,viewport);
-        if(view&&el.combinedView?.band)view.bands.push([seg.id,el.combinedView.band]);
+        const headerLabel=`${group.name} · ${fmt(seg.duration)}`;
+        const header=`<div class="clip-header" title="${escape(headerTitle)}">${badges}${escape(headerLabel)}</div>`;
+        const ownWave=!strip||(isSelected&&seg.muted);
+        renderCombinedSegmentContent(el,group,memberTracks,speakerTracks,seg,spatial,sourcesById,header,moveBarHtml+edgeHandles,scroll,viewport,lm,ownWave,headerTitle,headerLabel);
+        if(view&&el.combinedView?.wordButtons?.length)view.wordButtonSets.push(el.combinedView.wordButtons);
       }
       if(showGroupMoveBar){
         const el=node('group-move-bar');
@@ -2422,6 +2863,7 @@ function renderTimeline({layout=true,scrollOnly=false,viewport,scroll}={}){
     updateSelection();updateLocalVolumeUI();renderInsertionMarker();renderSnapGuide();renderMarqueeBox();
   }else{
     syncHorizontalScrollbar(width,scroll);
+    if(drag?.kind==='select'&&drag.moved)renderMarqueeBox();
   }
   if(playing||(!scrollOnly&&!drag?.changes))updatePlayback();
 }
@@ -3532,7 +3974,9 @@ function setFitScale(){
   const duration=timelineIndex(project.clips).duration,scroll=$('timelineScroll');
   scale=duration?Math.max(.002,(scroll.clientWidth-20)/duration):12;
   $('zoom').value=sliderValueForScale(scale);
+  syncingHScroll=true;
   scroll.scrollLeft=0;
+  syncingHScroll=false;
   hideZoomReadout();
 }
 function fit(){setFitScale();renderTimeline();}
@@ -3548,7 +3992,9 @@ function zoomToSeconds(seconds=zoomPresetSeconds){
   scale=Math.min(2048,Math.max(.002,timelineViewportWidth()/targetSec));
   $('zoom').value=sliderValueForScale(scale);
   $('timeline').style.width=timelineWidth()+'px';
+  syncingHScroll=true;
   scroll.scrollLeft=Math.max(0,anchorTime*scale-targetViewportX);
+  syncingHScroll=false;
   hideZoomReadout();
   renderTimeline({layout:false});
 }
@@ -3567,7 +4013,9 @@ function applyZoom(v){
   const targetViewportX=inView?anchorViewportX:scroll.clientWidth/2;
   scale=scaleForSliderValue(v);
   $('timeline').style.width=timelineWidth()+'px';
+  syncingHScroll=true;
   scroll.scrollLeft=Math.max(0,anchorTime*scale-targetViewportX);
+  syncingHScroll=false;
   if($('zoomReadout')&&!$('zoomReadout').hidden)updateZoomReadout(scale,v);
   renderTimeline({layout:false});
 }
@@ -5033,6 +5481,24 @@ function scheduleLaneClick(run){
   },180);
   pendingLaneClick=entry;
 }
+function rawTimelineTime(clientX){
+  const rect=$('timeline')?.getBoundingClientRect?.();
+  const left=Number.isFinite(rect?.left)?rect.left:0;
+  return (clientX-left)/Math.max(scale,0.0001);
+}
+function visibleTimelineTimeRange(){
+  const sc=$('timelineScroll'),scRect=sc?.getBoundingClientRect?.();
+  const tlRect=$('timeline')?.getBoundingClientRect?.();
+  if(scRect&&tlRect&&Number.isFinite(scRect.left)&&Number.isFinite(scRect.right)&&scRect.right>scRect.left&&Number.isFinite(tlRect.left)){
+    return {
+      hasBounds:true,
+      scRect,
+      minTime:Math.max(0,(scRect.left-tlRect.left)/Math.max(scale,0.0001)),
+      maxTime:Math.max(0,(scRect.right-tlRect.left)/Math.max(scale,0.0001))
+    };
+  }
+  return {hasBounds:false,scRect:scRect||null,minTime:0,maxTime:Infinity};
+}
 function timelineTime(clientX){return Math.max(0,(clientX-$('timeline').getBoundingClientRect().left)/scale);}
 function timelineTop(){const rect=$('timeline').getBoundingClientRect?.();return Number.isFinite(rect?.top)?rect.top:0;}
 function laneDescriptorForEl(lane){
@@ -5074,7 +5540,7 @@ function segmentsInSelectionBox(startTime,endTime,lanesOrTrackIds){
   const spatial=timelineIndex(project.clips),eps=1e-6,ids=[];
   for(const item of lanesOrTrackIds||[]){
     if(item&&typeof item==='object'&&item.kind==='collapsed-group'){
-      for(const seg of collapsedSegmentsFor(item.groupId,project.clips)){
+      for(const seg of collapsedSegmentsInWindow(collapsedSegmentsFor(item.groupId,project.clips),t0-eps,t1+eps)){
         const overlaps=(t1-t0)>eps?(seg.end>t0+eps&&seg.start<t1-eps):(seg.start<=t0+eps&&seg.end>=t0-eps);
         if(overlaps)ids.push(seg.id);
       }
@@ -5142,11 +5608,34 @@ function renderMarqueeBox(){
   const boxEl=$('marqueeBox');if(!boxEl)return;
   const box=drag?.kind==='select'&&drag.moved?drag.box:null;
   if(boxEl.hidden!==!box)boxEl.hidden=!box;
-  if(box){
+  if(!box)return;
+  const editor=document.querySelector?.('.editor');
+  const edRect=editor?.getBoundingClientRect?.();
+  const tlRect=$('timeline')?.getBoundingClientRect?.();
+  const rawStart=Number.isFinite(box.rawStart)?box.rawStart:box.start;
+  const rawEnd=Number.isFinite(box.rawEnd)?box.rawEnd:box.end;
+  if(edRect&&Number.isFinite(edRect.left)&&Number.isFinite(edRect.top)&&tlRect&&Number.isFinite(tlRect.left)&&Number.isFinite(tlRect.top)){
+    const edW=Number.isFinite(edRect.width)?edRect.width:(Number.isFinite(edRect.right)?edRect.right-edRect.left:Infinity);
+    const edH=Number.isFinite(edRect.height)?edRect.height:(Number.isFinite(edRect.bottom)?edRect.bottom-edRect.top:Infinity);
+    const scRect=$('timelineScroll')?.getBoundingClientRect?.();
+    const minLeft=(!box.startedLeft&&scRect&&Number.isFinite(scRect.left)&&Number.isFinite(scRect.right)&&scRect.right>scRect.left)
+      ?Math.max(0,scRect.left-edRect.left):0;
+    const x1=tlRect.left+rawStart*scale-edRect.left;
+    const x2=tlRect.left+rawEnd*scale-edRect.left;
+    const left=Math.max(minLeft,Math.min(x1,x2));
+    const right=Math.min(edW,Math.max(x1,x2));
+    const top=Math.max(0,(Number.isFinite(box.clientTop)?box.clientTop:(tlRect.top+box.top))-edRect.top);
+    const bottom=Math.min(edH,(Number.isFinite(box.clientBottom)?box.clientBottom:(tlRect.top+box.bottom))-edRect.top);
+    boxEl.style.left=left+'px';
+    boxEl.style.width=Math.max(2,right-left)+'px';
+    boxEl.style.top=top+'px';
+    boxEl.style.height=Math.max(2,bottom-top)+'px';
+  }else{
+    const top=Math.max(0,box.top);
     boxEl.style.left=(box.start*scale)+'px';
     boxEl.style.width=Math.max(2,(box.end-box.start)*scale)+'px';
-    boxEl.style.top=Math.max(32,box.top)+'px';
-    boxEl.style.height=Math.max(2,box.bottom-Math.max(32,box.top))+'px';
+    boxEl.style.top=top+'px';
+    boxEl.style.height=Math.max(2,box.bottom-top)+'px';
   }
 }
 function cancelDrag(){cancelTouchPanMomentum();cancelTouchLongPress();setTouchHoldArmedUI(false);if(!drag)return;drag=null;$('playhead')?.classList?.remove?.('scrubbing');renderSnapGuide();renderMarqueeBox();renderTimeline();}
@@ -5374,7 +5863,7 @@ $('timeline').onclick=e=>{
    if(w)selectWord(w,e.shiftKey,true);
  }
 };
-$('timeline').onpointermove=e=>{if(!drag||(e.pointerId!=null&&drag.pointer!=null&&e.pointerId!==drag.pointer))return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y,dist=Math.hypot(dx,dy);const moveThreshold=drag.kind==='touch-pan'?TOUCH_PAN_SLOP_PX:(drag.holdArmed?5:3);if(!drag.moved){drag.lastX=e.clientX;drag.lastY=e.clientY;}if(dist>moveThreshold)cancelTouchLongPress();if(!drag.moved&&dist>moveThreshold){drag.moved=true;cancelPendingLaneClick();hideTouchHoldIndicator();if(drag.kind!=='select'&&drag.kind!=='lvol-edge'&&drag.kind!=='lvol-range'&&drag.kind!=='scrub'&&drag.kind!=='touch-pan')stop();if(drag.kind==='scrub')$('playhead')?.classList?.add?.('scrubbing');if(drag.kind==='move'||drag.kind==='edge'){activeTrack=drag.track;activeLaneKey=laneKeyForTrack(drag.track);selected.clear();range=null;setSingleSelectedClip(drag.id);}else if(drag.kind==='collapsed-edge'){activeLaneKey='group:'+drag.groupId;activeTrack=collapsedGroupOf(drag.groupId)?.trackIds[0]??activeTrack;selected.clear();range=null;setSingleSelectedClip(drag.id);}else if((drag.kind==='slide-group'||drag.kind==='collapsed-slide')&&drag.wasAlreadySelected===false){if(drag.laneDesc){activeLaneKey=drag.laneDesc.laneKey;if(drag.laneDesc.kind==='track')activeTrack=drag.laneDesc.track;else activeTrack=collapsedGroupOf(drag.laneDesc.groupId)?.trackIds[0]??activeTrack;}else if(drag.track!=null){activeTrack=drag.track;activeLaneKey=laneKeyForTrack(drag.track);}selected.clear();range=null;anchor=null;setSelectedClips(drag.ids);}}if(!drag.moved)return;
+function handleTimelinePointerMove(e){if(!drag||(e.pointerId!=null&&drag.pointer!=null&&e.pointerId!==drag.pointer))return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y,dist=Math.hypot(dx,dy);const moveThreshold=drag.kind==='touch-pan'?TOUCH_PAN_SLOP_PX:(drag.holdArmed?5:3);if(!drag.moved){drag.lastX=e.clientX;drag.lastY=e.clientY;}if(dist>moveThreshold)cancelTouchLongPress();if(!drag.moved&&dist>moveThreshold){drag.moved=true;cancelPendingLaneClick();hideTouchHoldIndicator();if(drag.kind!=='select'&&drag.kind!=='lvol-edge'&&drag.kind!=='lvol-range'&&drag.kind!=='scrub'&&drag.kind!=='touch-pan')stop();if(drag.kind==='scrub')$('playhead')?.classList?.add?.('scrubbing');if(drag.kind==='move'||drag.kind==='edge'){activeTrack=drag.track;activeLaneKey=laneKeyForTrack(drag.track);selected.clear();range=null;setSingleSelectedClip(drag.id);}else if(drag.kind==='collapsed-edge'){activeLaneKey='group:'+drag.groupId;activeTrack=collapsedGroupOf(drag.groupId)?.trackIds[0]??activeTrack;selected.clear();range=null;setSingleSelectedClip(drag.id);}else if((drag.kind==='slide-group'||drag.kind==='collapsed-slide')&&drag.wasAlreadySelected===false){if(drag.laneDesc){activeLaneKey=drag.laneDesc.laneKey;if(drag.laneDesc.kind==='track')activeTrack=drag.laneDesc.track;else activeTrack=collapsedGroupOf(drag.laneDesc.groupId)?.trackIds[0]??activeTrack;}else if(drag.track!=null){activeTrack=drag.track;activeLaneKey=laneKeyForTrack(drag.track);}selected.clear();range=null;anchor=null;setSelectedClips(drag.ids);}}if(!drag.moved)return;
  if(drag.kind==='touch-pan'){
   const now=Date.now();
   if(drag.lastMoveTime>0){
@@ -5391,8 +5880,22 @@ $('timeline').onpointermove=e=>{if(!drag||(e.pointerId!=null&&drag.pointer!=null
   return;
  }
  const sc=$('timelineScroll'),rect=sc.getBoundingClientRect(),edgeZone=isIPad()?44:25;
- if(e.clientX<rect.left+edgeZone){sc.scrollLeft=Math.max(0,sc.scrollLeft-14);syncHorizontalScrollbar();}
- else if(e.clientX>rect.right-edgeZone){sc.scrollLeft+=14;syncHorizontalScrollbar();}
+ const hasScBounds=Boolean(rect&&Number.isFinite(rect.left)&&Number.isFinite(rect.right)&&rect.right>rect.left);
+ if(drag.kind==='select'&&drag.fromEmptySpace&&hasScBounds&&e.clientX>=rect.left&&e.clientX<=rect.right){
+  drag.enteredTimelineX=true;
+ }
+ const allowEdgeAutoScroll=drag.kind!=='select'||!drag.fromEmptySpace||drag.enteredTimelineX;
+ if(allowEdgeAutoScroll&&hasScBounds){
+  if(e.clientX<rect.left+edgeZone){
+    sc.scrollLeft=Math.max(0,sc.scrollLeft-14);
+    syncHorizontalScrollbar();
+    if(drag.startedLeft&&Number.isFinite(drag.initialScrollLeft)&&sc.scrollLeft<drag.initialScrollLeft)drag.minSelectTime=0;
+  }else if(e.clientX>rect.right-edgeZone){
+    sc.scrollLeft+=14;
+    syncHorizontalScrollbar();
+    if(drag.startedRight&&Number.isFinite(drag.initialScrollLeft)&&sc.scrollLeft>drag.initialScrollLeft)drag.maxSelectTime=Infinity;
+  }
+ }
  const x=timelineTime(e.clientX);
  if(drag.kind==='scrub'){
   let targetTime=x;
@@ -5527,12 +6030,22 @@ $('timeline').onpointermove=e=>{if(!drag||(e.pointerId!=null&&drag.pointer!=null
   renderTimeline({layout:false});
  }else{
   const tTop=timelineTop();
-  const startClientY=drag.startTimelineY+tTop;
+  const tc=document.querySelector?.('.tracks-container');
+  const startClientY=Number.isFinite(drag.startClientY)
+    ?(drag.startClientY-((tc?tc.scrollTop:0)-(drag.startTracksScrollTop||0)))
+    :(drag.startTimelineY+tTop);
   const curClientY=Number.isFinite(e.clientY)?e.clientY:startClientY;
-  const startTime=Math.max(0,Math.min(drag.start,x)),endTime=Math.max(0,Math.max(drag.start,x));
+  const rawStart=drag.start;
+  const rawCur=drag.fromEmptySpace?rawTimelineTime(e.clientX):x;
+  const loRaw=Math.min(rawStart,rawCur),hiRaw=Math.max(rawStart,rawCur);
+  const minBound=Number.isFinite(drag.minSelectTime)?drag.minSelectTime:0;
+  const maxBound=Number.isFinite(drag.maxSelectTime)?drag.maxSelectTime:Infinity;
+  const effStart=Math.max(0,minBound,loRaw),effEnd=Math.min(maxBound,hiRaw);
+  const hasHorizontalOverlap=effEnd>effStart+1e-6||(effEnd>=effStart-1e-6&&hiRaw>=minBound&&loRaw<=maxBound&&!drag.fromEmptySpace);
   let hitLanes=lanesInClientYRange(startClientY,curClientY);
   if(!hitLanes.length&&drag.laneDesc)hitLanes=[drag.laneDesc];
-  const rawHitIds=segmentsInSelectionBox(startTime,endTime,hitLanes);
+  const rawHitIds=(hasHorizontalOverlap&&hitLanes.length)
+    ?segmentsInSelectionBox(effStart,Math.max(effStart,effEnd),hitLanes):[];
   const hitIds=expandIdsWithGroups(drag.shiftKey?[...(drag.baseSelection||[]),...rawHitIds]:rawHitIds);
   if(hitLanes.length&&!hitLanes.some(l=>l.laneKey===activeLaneKey)){
     activeLaneKey=hitLanes[0].laneKey;
@@ -5540,12 +6053,23 @@ $('timeline').onpointermove=e=>{if(!drag||(e.pointerId!=null&&drag.pointer!=null
   }
   selected.clear();range=null;anchor=null;
   const selectionChanged=setSelectedClips(hitIds);
-  drag.box={start:startTime,end:endTime,top:Math.min(drag.startTimelineY,curClientY-tTop),bottom:Math.max(drag.startTimelineY,curClientY-tTop)};
+  drag.box={
+    start:Math.max(0,loRaw),
+    end:Math.max(0,hiRaw),
+    rawStart:loRaw,
+    rawEnd:hiRaw,
+    top:Math.min(startClientY-tTop,curClientY-tTop),
+    bottom:Math.max(startClientY-tTop,curClientY-tTop),
+    clientTop:Math.min(startClientY,curClientY),
+    clientBottom:Math.max(startClientY,curClientY),
+    fromEmptySpace:Boolean(drag.fromEmptySpace),
+    startedLeft:Boolean(drag.startedLeft)
+  };
   if(selectionChanged)renderTimeline({layout:false});
   else {updateActiveTrackClasses();renderMarqueeBox();}
  }
-};
-$('timeline').onpointerup=e=>{
+}
+function handleTimelinePointerUp(e){
   if(e&&e.pointerId!=null&&drag&&drag.pointer!=null&&e.pointerId!==drag.pointer)return;
   cancelTouchLongPress();
   setTouchHoldArmedUI(false);
@@ -5710,8 +6234,74 @@ $('timeline').onpointerup=e=>{
     return;
   }
   if(ended.moved)renderTimeline({layout:false});
-};
+}
+$('timeline').onpointermove=handleTimelinePointerMove;
+$('timeline').onpointerup=handleTimelinePointerUp;
 $('timeline').onpointercancel=cancelDrag;$('timeline').onlostpointercapture=cancelDrag;
+const EDITOR_MARQUEE_BLOCK_SEL='#timeline,#timelineHScroll,#spaciousTopMenu,#cloudSyncBanner,#ipadLocalAudioBanner,#empty,.selection-bar,#clipEffects,#localVolumeBar,.transport,.track-label-row:not(.header-spacer),button,input,select,textarea,a,label';
+function startEmptySpaceMarquee(e,captureEl){
+  if(busy||e.button!==0||pinchState||drag)return false;
+  if(!project.sources.length&&!project.clips.length)return false;
+  if(e.target?.closest?.(EDITOR_MARQUEE_BLOCK_SEL))return false;
+  const tc=document.querySelector?.('.tracks-container');
+  if(tc&&e.target===tc&&tc.scrollHeight>tc.clientHeight){
+    const tcRect=tc.getBoundingClientRect?.();
+    if(tcRect&&Number.isFinite(tcRect.left)&&Number.isFinite(tc.clientWidth)&&e.clientX>tcRect.left+tc.clientWidth)return false;
+  }
+  cancelTouchPanMomentum();
+  cancelPendingLaneClick();
+  e.preventDefault?.();
+  window.getSelection?.()?.removeAllRanges?.();
+  const rawX=rawTimelineTime(e.clientX);
+  const vis=visibleTimelineTimeRange();
+  const startedLeft=Boolean(vis.hasBounds&&e.clientX<vis.scRect.left);
+  const startedRight=Boolean(vis.hasBounds&&e.clientX>vis.scRect.right);
+  const startTop=timelineTop();
+  const currentIds=selectedClipIds();
+  const sc=$('timelineScroll');
+  drag={
+    kind:'select',
+    captureEl,
+    fromEmptySpace:true,
+    start:rawX,
+    minSelectTime:startedLeft?vis.minTime:0,
+    maxSelectTime:startedRight?vis.maxTime:Infinity,
+    startedLeft,
+    startedRight,
+    enteredTimelineX:!startedLeft&&!startedRight,
+    initialScrollLeft:sc?sc.scrollLeft:0,
+    startClientY:e.clientY,
+    startTracksScrollTop:tc?tc.scrollTop:0,
+    startTimelineY:e.clientY-startTop,
+    laneDesc:null,
+    track:null,
+    clipId:null,
+    clickedGroupId:null,
+    wasAlreadySelected:false,
+    hadMultiSelection:currentIds.length>1,
+    shiftKey:Boolean(e.shiftKey),
+    baseSelection:e.shiftKey?currentIds:[],
+    x:e.clientX,
+    y:e.clientY,
+    pointer:e.pointerId,
+    moved:false,
+    isDoubleClickFollowup:false,
+    detail:e.detail||0
+  };
+  captureEl?.setPointerCapture?.(e.pointerId);
+  return true;
+}
+{
+  const editorEl=document.querySelector?.('.editor');
+  if(editorEl){
+    editorEl.addEventListener?.('selectstart',e=>{if(!e.target?.closest?.('input,textarea'))e.preventDefault?.();});
+    editorEl.addEventListener?.('pointerdown',e=>{startEmptySpaceMarquee(e,editorEl);});
+    editorEl.addEventListener?.('pointermove',e=>{if(drag?.captureEl===editorEl)handleTimelinePointerMove(e);});
+    editorEl.addEventListener?.('pointerup',e=>{if(drag?.captureEl===editorEl)handleTimelinePointerUp(e);});
+    editorEl.addEventListener?.('pointercancel',()=>{if(drag?.captureEl===editorEl)cancelDrag();});
+    editorEl.addEventListener?.('lostpointercapture',()=>{if(drag?.captureEl===editorEl)cancelDrag();});
+  }
+}
 // Both native scrollbars and slider input share one paint. Keep the last
 // slider value and calculate the anchor against the last rendered scale.
 let pendingZoom=null;
