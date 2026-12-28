@@ -134,6 +134,7 @@ function createIPadHarness(fixture, options = {}) {
   };
   const timers = new Map();
   let nextTimer = 1;
+  let clock = 0;
   const ctx = vm.createContext({
     StudioCore: core,
     StudioReview: review,
@@ -142,7 +143,7 @@ function createIPadHarness(fixture, options = {}) {
     document: documentObj,
     confirm: () => true,
     CSS: { escape: s => s },
-    setTimeout: (fn, ms) => { const id = nextTimer++; timers.set(id, { fn, ms }); return id; },
+    setTimeout: (fn, ms = 0) => { const id = nextTimer++; timers.set(id, { fn, ms, due: clock + ms }); return id; },
     clearTimeout: id => timers.delete(id),
     requestAnimationFrame: fn => fn()
   });
@@ -155,6 +156,24 @@ function createIPadHarness(fixture, options = {}) {
     await new Promise(r => setTimeout(r, 0));
   }
 
+  function advanceTimers(deltaMs) {
+    const target = clock + deltaMs;
+    while (true) {
+      let nextId = null, nextEntry = null;
+      for (const [id, entry] of timers) {
+        if (entry.due <= target && (!nextEntry || entry.due < nextEntry.due)) {
+          nextId = id;
+          nextEntry = entry;
+        }
+      }
+      if (!nextEntry) break;
+      clock = nextEntry.due;
+      timers.delete(nextId);
+      nextEntry.fn();
+    }
+    clock = target;
+  }
+
   return {
     el,
     docElement,
@@ -165,14 +184,11 @@ function createIPadHarness(fixture, options = {}) {
     nativeCalls,
     window: windowObj,
     flushMicrotasks,
+    advanceTimers,
     load: data => { ctx._fixture = structuredClone(data); vm.runInContext('loadProject(_fixture)', ctx); },
     read: expr => JSON.parse(vm.runInContext(`JSON.stringify(${expr})`, ctx)),
     eval: expr => vm.runInContext(expr, ctx),
-    flushShortTimers: () => {
-      for (const [id, entry] of [...timers]) {
-        if (entry.ms <= 300) { timers.delete(id); entry.fn(); }
-      }
-    }
+    flushShortTimers: () => advanceTimers(300)
   };
 }
 
@@ -307,4 +323,110 @@ test('iCloud remote update auto-reloads when idle and shows banner when playing 
   ui.window.nativeEvent('cloudSyncConflict', { conflicts: [{ id: 'v1', device: 'iPad Pro', revision: 6, url: '/tmp/conflict' }] });
   assert.equal(ui.el('cloudSyncBanner').hidden, false);
   assert.equal(ui.el('cloudSyncResolveBtn').hidden, false);
+});
+
+test('iPad touch hold-then-drag activates marquee selection instead of panning timeline', async () => {
+  const ui = createIPadHarness(null, { platform: 'iPadOS' });
+  await ui.flushMicrotasks();
+
+  const payload = makeSampleCloudPayload(false);
+  payload.project.sources[0].duration = 120;
+  payload.project.clips = [
+    { id: 'c0', sourceId: 's0', sourceStart: 0, duration: 8, start: 0, track: 0 },
+    { id: 'c1', sourceId: 's0', sourceStart: 8, duration: 10, start: 10, track: 0 },
+    { id: 'c2', sourceId: 's0', sourceStart: 18, duration: 12, start: 22, track: 0 },
+    { id: 'c3', sourceId: 's0', sourceStart: 30, duration: 12, start: 8, track: 1 }
+  ];
+  ui.load(payload);
+  // Zoom in so timeline is wider than clientWidth (1024px) while t=0..25 stays inside viewport
+  ui.eval('scale = 35; renderTimeline();');
+  const scale = ui.read('scale');
+  const xFor = t => 100 - ui.el('timelineScroll').scrollLeft + t * scale;
+  const lane0Target = { closest: s => s === '.lane' ? ui.lanes[0] : (s === '#timeline' ? ui.el('timeline') : null) };
+  const clipTarget = (clipId, laneIdx = 0) => ({
+    closest: s => {
+      if (s === '[data-clip]') return { dataset: { clip: clipId } };
+      if (s === '.lane') return ui.lanes[laneIdx];
+      if (s === '#timeline') return ui.el('timeline');
+      return null;
+    }
+  });
+
+  // 1) Immediate swipe (< 240ms) pans the timeline and does NOT activate selection
+  ui.el('timelineScroll').scrollLeft = 100;
+  ui.el('timeline').onpointerdown({ button: 0, pointerId: 1, pointerType: 'touch', clientX: 300, clientY: 140, target: lane0Target, preventDefault() {} });
+  ui.el('timeline').onpointermove({ pointerId: 1, pointerType: 'touch', clientX: 220, clientY: 140 });
+  assert.equal(ui.el('timelineScroll').scrollLeft, 180, 'Immediate drag should pan timeline');
+  assert.equal(ui.el('touchHoldIndicator').hidden, true);
+  assert.equal(ui.el('marqueeBox').hidden, true);
+  ui.advanceTimers(800);
+  assert.equal(ui.el('touchHoldIndicator').hidden, true, 'Hold timer must stay cancelled after pan starts');
+  assert.equal(ui.el('segmentContextMenu').hidden, true);
+  ui.el('timeline').onpointerup({ pointerId: 1 });
+  assert.deepEqual(ui.read('selectedClipIds()'), []);
+
+  // 2) Brief rest (>= 240ms) with minor fingertip jitter (< 10px) arms selection, then dragging selects clips without panning
+  ui.el('timelineScroll').scrollLeft = 0;
+  const startX = xFor(4);
+  ui.el('timeline').onpointerdown({ button: 0, pointerId: 2, pointerType: 'touch', clientX: startX, clientY: 140, target: clipTarget('c0', 0), preventDefault() {} });
+  // Natural 4px fingertip tremble during hold must not cancel hold-to-select
+  ui.el('timeline').onpointermove({ pointerId: 2, pointerType: 'touch', clientX: startX + 4, clientY: 142 });
+  assert.equal(ui.el('timelineScroll').scrollLeft, 0);
+  ui.advanceTimers(240);
+
+  assert.equal(ui.read('drag.kind'), 'select');
+  assert.equal(ui.read('drag.holdArmed'), true);
+  assert.equal(ui.el('touchHoldIndicator').hidden, false, 'Hold indicator should appear once selection arms');
+  assert.equal(ui.el('touchHoldPill').textContent, '⬚ Select');
+  assert.equal(ui.el('ipadTouchModeBtn').classList.contains('hold-armed'), true);
+  assert.deepEqual(ui.read('selectedClipIds()'), ['c0'], 'Resting on a clip pre-selects it when armed');
+  assert.ok(ui.nativeCalls.some(c => c.action === 'haptic' && c.payload?.style === 'medium'));
+
+  // Now drag across c1 (and onto track 1's c3) -> marquee box selects all hit clips, timeline does NOT pan
+  ui.el('timeline').onpointermove({ pointerId: 2, pointerType: 'touch', clientX: xFor(15), clientY: 280 });
+  assert.equal(ui.el('timelineScroll').scrollLeft, 0, 'Hold-drag must NOT pan the timeline');
+  assert.equal(ui.el('touchHoldIndicator').hidden, true, 'Hold ring hides once marquee drag starts');
+  assert.equal(ui.el('marqueeBox').hidden, false, 'Marquee box should be visible while dragging');
+  assert.deepEqual(ui.read('selectedClipIds()').sort(), ['c0', 'c1', 'c3']);
+
+  // Advancing past context-menu threshold while dragging must NOT open context menu
+  ui.advanceTimers(700);
+  assert.equal(ui.el('segmentContextMenu').hidden, true);
+  ui.el('timeline').onpointerup({ pointerId: 2 });
+  assert.equal(ui.el('marqueeBox').hidden, true);
+  assert.equal(ui.el('ipadTouchModeBtn').classList.contains('hold-armed'), false);
+  assert.deepEqual(ui.read('selectedClipIds()').sort(), ['c0', 'c1', 'c3']);
+
+  // 3) Holding still (>= 780ms) on an already multi-selected clip preserves multi-selection and opens multi-segment context menu
+  ui.el('timeline').onpointerdown({ button: 0, pointerId: 3, pointerType: 'touch', clientX: xFor(4), clientY: 140, target: clipTarget('c0', 0), preventDefault() {} });
+  ui.advanceTimers(240);
+  assert.deepEqual(ui.read('selectedClipIds()').sort(), ['c0', 'c1', 'c3'], 'Multi-selection preserved while holding');
+  ui.advanceTimers(560);
+  assert.equal(ui.el('segmentContextMenu').hidden, false, 'Stationary long hold opens segment context menu');
+  assert.match(ui.el('segmentContextMenu').innerHTML, /3 segments/);
+  ui.el('timeline').onpointerup({ pointerId: 3 });
+
+  // 4) Hold on empty track space (>= 240ms) then drag across clips selects them without panning
+  ui.eval('clearSelection(); renderTimeline({layout:false});');
+  ui.el('segmentContextMenu').hidden = true;
+  ui.el('timeline').onpointerdown({ button: 0, pointerId: 4, pointerType: 'touch', clientX: xFor(9), clientY: 140, target: lane0Target, preventDefault() {} });
+  ui.advanceTimers(240);
+  assert.equal(ui.read('drag.kind'), 'select');
+  assert.equal(ui.el('touchHoldIndicator').hidden, false);
+  ui.el('timeline').onpointermove({ pointerId: 4, pointerType: 'touch', clientX: xFor(25), clientY: 140 });
+  assert.equal(ui.el('timelineScroll').scrollLeft, 0);
+  assert.deepEqual(ui.read('selectedClipIds()').sort(), ['c1', 'c2']);
+  ui.el('timeline').onpointerup({ pointerId: 4 });
+  assert.deepEqual(ui.read('selectedClipIds()').sort(), ['c1', 'c2']);
+
+  // 5) Short tap (< 240ms) on a single clip still selects it cleanly
+  ui.el('timeline').onpointerdown({ button: 0, pointerId: 5, pointerType: 'touch', clientX: xFor(4), clientY: 140, target: clipTarget('c0', 0), preventDefault() {} });
+  ui.advanceTimers(80);
+  ui.el('timeline').onpointerup({ pointerId: 5 });
+  ui.advanceTimers(260);
+  assert.deepEqual(ui.read('selectedClipIds()'), ['c0']);
+
+  // 6) Verify iPad CSS prevents WKWebView native scroll hijacking on timeline
+  const css = fs.readFileSync(path.join(web, 'styles.css'), 'utf8');
+  assert.match(css, /\.platform-ipad \.timeline,\.platform-ipad \.timeline-scroll\{touch-action:none\}/);
 });
