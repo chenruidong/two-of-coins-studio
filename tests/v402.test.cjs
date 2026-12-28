@@ -15,7 +15,7 @@ const html = fs.readFileSync(path.join(web, 'index.html'), 'utf8');
 const css = fs.readFileSync(path.join(web, 'styles.css'), 'utf8');
 const elementIds = [...html.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]);
 
-function createSpaciousHarness(editorHeight = 960) {
+function createSpaciousHarness(editorHeight = 960, options = {}) {
   const canvas = () => ({ style: {}, getContext: () => ({ scale() {}, setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {}, fillRect() {}, createLinearGradient: () => ({ addColorStop() {} }), save() {}, restore() {}, translate() {} }) });
   function makeNode() {
     const classes = new Set();
@@ -41,6 +41,9 @@ function createSpaciousHarness(editorHeight = 960) {
       removeAttribute(k) { delete this.attributes[k]; },
       addEventListener() {},
       setPointerCapture() {},
+      click() { if (!this.disabled) return this.onclick?.({ target: this, preventDefault() {} }); },
+      showModal() { this.open = true; },
+      close() { this.open = false; },
       appendChild(child) { this.children.push(child); },
       insertBefore(child) { this.children.push(child); },
       remove() {},
@@ -56,6 +59,8 @@ function createSpaciousHarness(editorHeight = 960) {
   el('silenceDuration').value = '1';
   el('cloudSyncBanner').hidden = true;
   el('ipadLocalAudioBanner').hidden = true;
+  el('spaciousTopMenu').hidden = true;
+  el('spaciousTopMenu').offsetHeight = 42;
   el('timelineHScrollWrap').offsetHeight = 22;
 
   const editorNode = makeNode();
@@ -63,17 +68,32 @@ function createSpaciousHarness(editorHeight = 960) {
   const transportNode = makeNode();
   transportNode.offsetHeight = 116;
   const selBarNode = makeNode();
-  selBarNode.offsetTop = 12;
   selBarNode.offsetHeight = 46;
   const tracksContainer = makeNode();
   const workspaceNode = makeNode();
   const libraryAside = makeNode();
+  const nativeCalls = [];
+  const platform = options.platform || 'macOS';
 
   const windowObj = {
     innerWidth: 1440,
     innerHeight: editorHeight,
     addEventListener() {},
-    getSelection: () => ({ isCollapsed: true, toString: () => '' })
+    getSelection: () => ({ isCollapsed: true, toString: () => '' }),
+    webkit: {
+      messageHandlers: {
+        studio: {
+          postMessage(msg) {
+            nativeCalls.push(JSON.parse(JSON.stringify(msg)));
+            let result = {};
+            if (msg.action === 'appInfo') {
+              result = { name: 'Two Of Coins Studio', version: '4.0.3', platform, language: 'en' };
+            }
+            queueMicrotask(() => windowObj.nativeResult(msg.id, structuredClone(result), null));
+          }
+        }
+      }
+    }
   };
   const docObj = {
     activeElement: { matches: () => false },
@@ -113,18 +133,22 @@ function createSpaciousHarness(editorHeight = 960) {
   return {
     el,
     editorNode,
-    selBarNode,
+    nativeCalls,
+    i18n: windowObj.StudioI18n,
+    flushMicrotasks: async () => { await new Promise(r => setTimeout(r, 0)); await new Promise(r => setTimeout(r, 0)); },
     load: data => { ctx._fixture = structuredClone(data); vm.runInContext('loadProject(_fixture)', ctx); },
     read: expr => JSON.parse(vm.runInContext(`JSON.stringify(${expr})`, ctx)),
     eval: expr => vm.runInContext(expr, ctx)
   };
 }
 
-test('v4.0.2: fullscreen spacious layout centers single/combined track, makes it taller, and positions top floating controls', () => {
-  const ui = createSpaciousHarness(960);
+test('v4.0.3: fullscreen spacious layout centers taller track, keeps zoom bar low, and shows top studio menu bar on macOS', async () => {
+  const ui = createSpaciousHarness(960, { platform: 'macOS' });
+  await ui.flushMicrotasks();
 
-  // Empty onboarding state must NOT activate spacious layout
+  // Empty onboarding state must NOT activate spacious layout or show top menu bar
   assert.equal(ui.editorNode.classList.contains('spacious-layout'), false);
+  assert.equal(ui.el('spaciousTopMenu').hidden, true);
 
   // Load 2-speaker project collapsed into 1 combined track
   ui.load({
@@ -147,21 +171,35 @@ test('v4.0.2: fullscreen spacious layout centers single/combined track, makes it
   });
 
   assert.equal(ui.editorNode.classList.contains('spacious-layout'), true, 'Fullscreen with 1 combined track must enable spacious-layout');
+  assert.equal(ui.el('spaciousTopMenu').hidden, false, 'Top studio menu bar should appear in macOS spacious layout');
   const lanes = ui.read('visualLanes()');
   assert.equal(lanes.length, 1);
   assert.ok(lanes[0].height > 182, `Combined track height (${lanes[0].height}px) should grow above baseline 182px`);
   assert.ok(lanes[0].waveHeight > 64, `Combined waveform height (${lanes[0].waveHeight}px) should grow above baseline 64px`);
-  assert.equal(ui.editorNode.style['--top-float-y'], '66px', 'Top floating offset should track below selection-bar');
 
   const combinedLaneEl = ui.el('timeline').children.find(c => c.dataset?.collapsedGroup === 'g1');
   assert.ok(combinedLaneEl, 'Combined lane element should be mounted');
   assert.equal(combinedLaneEl.style.height, `${lanes[0].height}px`);
   assert.equal(combinedLaneEl.style['--wave-h'], `${lanes[0].waveHeight}px`);
 
-  // Compact window height (< 640px) disables spacious layout and restores baseline 182px / 64px
+  // Top menu buttons trigger cheatsheet, save, and save as
+  ui.el('topMenuCheatsheetBtn').click();
+  assert.equal(ui.el('cheatsheetDialog').open, true, 'Top menu Show Cheatsheet button opens cheatsheet dialog');
+  ui.el('cheatsheetDialog').close();
+
+  ui.el('topMenuSaveBtn').click();
+  await ui.flushMicrotasks();
+  assert.ok(ui.nativeCalls.some(c => c.action === 'saveProject' && c.payload?.saveAs === false), 'Top menu Save triggers saveProject(saveAs: false)');
+
+  ui.el('topMenuSaveAsBtn').click();
+  await ui.flushMicrotasks();
+  assert.ok(ui.nativeCalls.some(c => c.action === 'saveProject' && c.payload?.saveAs === true), 'Top menu Save As triggers saveProject(saveAs: true)');
+
+  // Compact window height (< 640px) disables spacious layout, hides top menu, restores baseline 182px / 64px
   ui.editorNode.clientHeight = 560;
   ui.eval('renderTimeline()');
   assert.equal(ui.editorNode.classList.contains('spacious-layout'), false, 'Compact height must disable spacious-layout');
+  assert.equal(ui.el('spaciousTopMenu').hidden, true, 'Top studio menu hides in compact height');
   const compactLanes = ui.read('visualLanes()');
   assert.equal(compactLanes[0].height, 182);
   assert.equal(compactLanes[0].waveHeight, 64);
@@ -188,28 +226,40 @@ test('v4.0.2: fullscreen spacious layout centers single/combined track, makes it
   });
   assert.equal(ui.editorNode.classList.contains('spacious-layout'), false, '4 full tracks on 860px editor should stay in normal scrollable mode');
 
-  // Fullscreen single-speaker project boosts voice lane height cleanly
-  ui.editorNode.clientHeight = 960;
-  ui.load({
+  // On iPadOS, spacious layout still centers taller tracks, while desktop top menu stays hidden (iPad has #ipadToolbar)
+  const ipadUi = createSpaciousHarness(960, { platform: 'iPadOS' });
+  await ipadUi.flushMicrotasks();
+  ipadUi.load({
     version: 3,
-    name: 'Single Voice Fullscreen',
+    name: 'iPad Single Track',
     mode: 'single',
     sources: [{ id: 's0', name: 'Solo.wav', path: '/tmp/Solo.wav', duration: 20, peaks: Array(100).fill(0.4) }],
     clips: [{ id: 'c0', sourceId: 's0', sourceStart: 0, duration: 20, start: 0, track: 0 }]
   });
-  assert.equal(ui.editorNode.classList.contains('spacious-layout'), true);
-  const soloLanes = ui.read('visualLanes()');
-  assert.ok(soloLanes[0].height > 164, `Single voice lane (${soloLanes[0].height}px) should grow taller in spacious layout`);
+  assert.equal(ipadUi.editorNode.classList.contains('spacious-layout'), true);
+  assert.equal(ipadUi.el('spaciousTopMenu').hidden, true, 'iPad keeps desktop top menu hidden to avoid duplicating #ipadToolbar');
+  const soloLanes = ipadUi.read('visualLanes()');
+  assert.ok(soloLanes[0].height > 164);
   assert.ok(soloLanes[0].waveHeight > 80);
 });
 
-test('v4.0.2: CSS rules for centered spacious stage and version bumped to 4.0.2 across all release files', () => {
-  assert.match(css, /\.editor\.spacious-layout \.selection-bar\{order:1/);
-  assert.match(css, /\.editor\.spacious-layout \.selection-bar \.zoom-readout\{bottom:auto;top:calc\(100% \+ 9px\)\}/);
-  assert.match(css, /\.editor\.spacious-layout \.clip-effects,\.editor\.spacious-layout \.local-volume-bar\{order:2;position:absolute/);
-  assert.match(css, /\.editor\.spacious-layout \.tracks-container\{order:3;flex:0 0 auto;margin-top:auto/);
-  assert.match(css, /\.editor\.spacious-layout \.timeline-hscroll-wrap\{order:4;margin-top:8px;margin-bottom:auto\}/);
+test('v4.0.3: CSS keeps zoom/selection bar low, displays top studio menu in spacious mode, and bumps version to 4.0.3', () => {
+  assert.equal(/\.editor\.spacious-layout \.selection-bar/.test(css), false, 'Zoom/selection bar must remain low above transport');
+  assert.match(css, /\.editor\.spacious-layout \.spacious-top-menu\{display:flex\}/);
+  assert.match(css, /\.platform-ipad \.spacious-top-menu\{display:none!important\}/);
+  assert.match(css, /\.editor\.spacious-layout \.tracks-container\{flex:0 0 auto;margin-top:auto/);
+  assert.match(css, /\.editor\.spacious-layout \.timeline-hscroll-wrap\{margin-top:8px;margin-bottom:auto\}/);
   assert.match(css, /var\(--wave-h,64px\)/);
+  assert.match(html, /id="spaciousTopMenu"/);
+  assert.match(html, /id="topMenuSaveBtn"/);
+  assert.match(html, /id="topMenuSaveAsBtn"/);
+  assert.match(html, /id="topMenuCheatsheetBtn"/);
+
+  const zh = JSON.parse(fs.readFileSync(path.join(web, 'zh.json'), 'utf8'));
+  assert.equal(zh['Save As…'], '另存为…');
+  assert.equal(zh['Preprocess'], '预处理');
+  assert.equal(zh['Export'], '导出');
+  assert.equal(zh['Show Cheatsheet'], '显示快捷键速查表');
 
   for (const rel of [
     'packaging/Info.plist',
@@ -222,6 +272,6 @@ test('v4.0.2: CSS rules for centered spacious stage and version bumped to 4.0.2 
     'Sources/TwoOfCoinsStudioiPad/StudioiPadViewController.swift'
   ]) {
     const content = fs.readFileSync(path.join(root, rel), 'utf8');
-    assert.match(content, /4\.0\.2/, `${rel} should be 4.0.2`);
+    assert.match(content, /4\.0\.3/, `${rel} should be 4.0.3`);
   }
 });
