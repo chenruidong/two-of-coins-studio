@@ -3021,7 +3021,12 @@ async function transcribe(sourceId){
 async function runTranscription(s,model=modelStatus?.model,suffix=''){
   work('Transcribing '+s.name+suffix,true);
   try{
-    const r=await native('transcribe',{model,source:{id:s.id,name:s.name,path:s.path,duration:s.duration,...(Number.isInteger(s.channelIndex)?{channelIndex:s.channelIndex}:{})}});
+    const activeRanges=C.sourceActiveRanges(project,s.id);
+    const r=await native('transcribe',{
+      model,
+      source:{id:s.id,name:s.name,path:s.path,duration:s.duration,...(Number.isInteger(s.channelIndex)?{channelIndex:s.channelIndex}:{})},
+      ...(activeRanges?{activeRanges}:{})
+    });
     const result=r.words||[];
     if(!result.length){toast('No speech was detected in this recording.');return;}
     const updated={...s,words:result.map((w,i)=>({...w,id:w.id||String(i)})),transcriptionModel:r.model};

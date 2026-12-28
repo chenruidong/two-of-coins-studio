@@ -161,8 +161,21 @@ final class Transcriber: NSObject, NativeTranscribing, URLSessionDataDelegate {
                 } else {
                     channelIndex = nil
                 }
+                let activeRanges: [ActiveSourceRange]?
+                if let rawRanges = (payload["activeRanges"] as? [[String: Any]]) ?? (source["activeRanges"] as? [[String: Any]]) {
+                    var parsed: [ActiveSourceRange] = []
+                    for item in rawRanges {
+                        guard let sVal = (item["start"] as? NSNumber)?.doubleValue,
+                              let eVal = (item["end"] as? NSNumber)?.doubleValue,
+                              sVal.isFinite, eVal.isFinite, sVal >= 0, eVal > sVal else { continue }
+                        parsed.append(ActiveSourceRange(start: sVal, end: eVal))
+                    }
+                    activeRanges = parsed.isEmpty ? nil : parsed
+                } else {
+                    activeRanges = nil
+                }
                 guard let op = begin(model: model, isDownload: false, completion) else { return true }
-                worker.async { [weak self] in self?.transcribe(path: path, sourceID: sourceID, channelIndex: channelIndex, operation: op) }
+                worker.async { [weak self] in self?.transcribe(path: path, sourceID: sourceID, channelIndex: channelIndex, activeRanges: activeRanges, operation: op) }
             } catch { completion(nil, error) }
         case "cancelTranscription":
             lock.lock()
@@ -509,7 +522,7 @@ final class Transcriber: NSObject, NativeTranscribing, URLSessionDataDelegate {
         finish(op, nil, finalError)
     }
 
-    private func transcribe(path: String, sourceID: String, channelIndex: Int? = nil, operation op: Operation) {
+    private func transcribe(path: String, sourceID: String, channelIndex: Int? = nil, activeRanges: [ActiveSourceRange]? = nil, operation op: Operation) {
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent("PodcastStudio-\(op.id.uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: temp) }
         do {
@@ -521,7 +534,8 @@ final class Transcriber: NSObject, NativeTranscribing, URLSessionDataDelegate {
             }
             try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
             let wav = temp.appendingPathComponent("audio.wav")
-            let duration = try prepareAudio(URL(fileURLWithPath: path), to: wav, channelIndex: channelIndex, operation: op, sourceID: sourceID)
+            let prepared = try prepareAudio(URL(fileURLWithPath: path), to: wav, channelIndex: channelIndex, activeRanges: activeRanges, operation: op, sourceID: sourceID)
+            let duration = prepared.packedDuration
             try checkCancellation(op)
             let output = temp.appendingPathComponent("transcript")
             let process = Process()
@@ -565,6 +579,9 @@ final class Transcriber: NSObject, NativeTranscribing, URLSessionDataDelegate {
             let aligner = try WordAligner(wav: wav) { try self.checkCancellation(op) }
             var result = try WhisperTranscript.parse(data: data, duration: duration, sourceID: sourceID,
                                                      aligner: aligner, checkCancellation: { try self.checkCancellation(op) })
+            if !prepared.segments.isEmpty {
+                result = WhisperTranscript.remapPackedResult(result, segments: prepared.segments, sourceID: sourceID)
+            }
             result["model"] = op.model.id
             emit("transcriptionProgress", ["sourceId": sourceID, "phase": "complete", "progress": 1, "message": "Transcript ready"])
             finish(op, result)
@@ -572,12 +589,30 @@ final class Transcriber: NSObject, NativeTranscribing, URLSessionDataDelegate {
     }
 
     /// Streamed conversion avoids loading hour-long podcast PCM into memory.
-    private func prepareAudio(_ source: URL, to destination: URL, channelIndex: Int? = nil, operation op: Operation, sourceID: String) throws -> Double {
-        try TranscriptionAudio.prepare(source, to: destination, channelIndex: channelIndex, checkCancellation: { try self.checkCancellation(op) }) { percent in
+    private func prepareAudio(_ source: URL, to destination: URL, channelIndex: Int? = nil, activeRanges: [ActiveSourceRange]? = nil, operation op: Operation, sourceID: String) throws -> PreparedTranscriptionAudio {
+        try TranscriptionAudio.preparePacked(source, to: destination, channelIndex: channelIndex, activeRanges: activeRanges, checkCancellation: { try self.checkCancellation(op) }) { percent in
             self.emit("transcriptionProgress", ["sourceId": sourceID, "phase": "preparing", "progress": Double(percent) / 100,
                                                "message": "Preparing audio… \(percent)%"])
         }
     }
+}
+
+struct ActiveSourceRange: Equatable {
+    let start: Double
+    let end: Double
+}
+
+struct PackedTranscriptionSegment: Equatable {
+    let sourceStart: Double
+    let sourceEnd: Double
+    let packedStart: Double
+    let packedEnd: Double
+}
+
+struct PreparedTranscriptionAudio {
+    let packedDuration: Double
+    let sourceDuration: Double
+    let segments: [PackedTranscriptionSegment]
 }
 
 enum TranscriptionAudio {
@@ -586,8 +621,33 @@ enum TranscriptionAudio {
     }
     static func prepare(_ source: URL, to destination: URL, channelIndex: Int? = nil, checkCancellation: () throws -> Void,
                         progress: (Int) -> Void) throws -> Double {
+        try preparePacked(source, to: destination, channelIndex: channelIndex, activeRanges: nil, checkCancellation: checkCancellation, progress: progress).packedDuration
+    }
+    private static func normalizeRanges(_ ranges: [ActiveSourceRange]?, duration: Double) -> [ActiveSourceRange] {
+        guard let ranges, !ranges.isEmpty else { return [] }
+        let clamped = ranges.compactMap { r -> ActiveSourceRange? in
+            guard r.start.isFinite, r.end.isFinite else { return nil }
+            let a = max(0.0, min(duration, r.start))
+            let b = max(a, min(duration, r.end))
+            return b - a >= 0.02 ? ActiveSourceRange(start: a, end: b) : nil
+        }.sorted { $0.start < $1.start || ($0.start == $1.start && $0.end < $1.end) }
+        guard !clamped.isEmpty else { return [] }
+        var merged: [ActiveSourceRange] = []
+        for r in clamped {
+            if let last = merged.last, r.start <= last.end + 0.02 {
+                merged[merged.count - 1] = ActiveSourceRange(start: last.start, end: max(last.end, r.end))
+            } else {
+                merged.append(r)
+            }
+        }
+        let covered = merged.reduce(0.0) { $0 + ($1.end - $1.start) }
+        return covered >= duration * 0.95 ? [] : merged
+    }
+    static func preparePacked(_ source: URL, to destination: URL, channelIndex: Int? = nil, activeRanges: [ActiveSourceRange]? = nil,
+                              checkCancellation: () throws -> Void, progress: (Int) -> Void) throws -> PreparedTranscriptionAudio {
         let input = try AVAudioFile(forReading: source)
-        let duration = Double(input.length) / input.processingFormat.sampleRate
+        let inputSampleRate = input.processingFormat.sampleRate
+        let duration = Double(input.length) / inputSampleRate
         guard duration.isFinite, duration > 0 else { throw error("The audio file has no playable samples.") }
         let inChannels = Int(input.processingFormat.channelCount)
         if let chIdx = channelIndex {
@@ -597,7 +657,7 @@ enum TranscriptionAudio {
         }
         let converterInputFormat: AVAudioFormat
         if channelIndex != nil && inChannels > 1 {
-            guard let monoFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: input.processingFormat.sampleRate, channels: 1, interleaved: false) else {
+            guard let monoFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: inputSampleRate, channels: 1, interleaved: false) else {
                 throw error("This audio format cannot be converted for transcription.")
             }
             converterInputFormat = monoFmt
@@ -612,48 +672,270 @@ enum TranscriptionAudio {
         let output = try AVAudioFile(forWriting: destination, settings: [AVFormatIDKey: kAudioFormatLinearPCM,
             AVSampleRateKey: 16000, AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16,
             AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false], commonFormat: .pcmFormatFloat32, interleaved: false)
-        var sourceError: Error?
-        var lastPercent = -1
-        while true {
-            try checkCancellation()
-            var conversionError: NSError?
-            let state = converter.convert(to: outBuffer, error: &conversionError) { count, status in
-                if input.framePosition >= input.length { status.pointee = .endOfStream; return nil }
-                let frames = AVAudioFrameCount(min(Int64(count), input.length - input.framePosition))
-                guard let buffer = AVAudioPCMBuffer(pcmFormat: input.processingFormat, frameCapacity: frames) else {
-                    sourceError = error("Could not allocate an audio conversion buffer.")
-                    status.pointee = .endOfStream; return nil
-                }
-                do { try input.read(into: buffer, frameCount: frames) }
-                catch { sourceError = error; status.pointee = .endOfStream; return nil }
-                if let chIdx = channelIndex, inChannels > 1 {
-                    guard let mono = AVAudioPCMBuffer(pcmFormat: converterInputFormat, frameCapacity: buffer.frameLength),
-                          let srcChannels = buffer.floatChannelData,
-                          let dstChannels = mono.floatChannelData else {
-                        sourceError = error("Could not extract the selected speaker channel.")
+        let normalized = normalizeRanges(activeRanges, duration: duration)
+        if normalized.isEmpty {
+            var sourceError: Error?
+            var lastPercent = -1
+            while true {
+                try checkCancellation()
+                var conversionError: NSError?
+                let state = converter.convert(to: outBuffer, error: &conversionError) { count, status in
+                    if input.framePosition >= input.length { status.pointee = .endOfStream; return nil }
+                    let frames = AVAudioFrameCount(min(Int64(count), input.length - input.framePosition))
+                    guard let buffer = AVAudioPCMBuffer(pcmFormat: input.processingFormat, frameCapacity: frames) else {
+                        sourceError = error("Could not allocate an audio conversion buffer.")
                         status.pointee = .endOfStream; return nil
                     }
-                    mono.frameLength = buffer.frameLength
-                    let copyCount = Int(buffer.frameLength)
-                    if copyCount > 0 {
-                        memcpy(dstChannels[0], srcChannels[chIdx], copyCount * MemoryLayout<Float>.size)
+                    do { try input.read(into: buffer, frameCount: frames) }
+                    catch { sourceError = error; status.pointee = .endOfStream; return nil }
+                    if let chIdx = channelIndex, inChannels > 1 {
+                        guard let mono = AVAudioPCMBuffer(pcmFormat: converterInputFormat, frameCapacity: buffer.frameLength),
+                              let srcChannels = buffer.floatChannelData,
+                              let dstChannels = mono.floatChannelData else {
+                            sourceError = error("Could not extract the selected speaker channel.")
+                            status.pointee = .endOfStream; return nil
+                        }
+                        mono.frameLength = buffer.frameLength
+                        let copyCount = Int(buffer.frameLength)
+                        if copyCount > 0 {
+                            memcpy(dstChannels[0], srcChannels[chIdx], copyCount * MemoryLayout<Float>.size)
+                        }
+                        status.pointee = .haveData; return mono
                     }
-                    status.pointee = .haveData; return mono
+                    status.pointee = .haveData; return buffer
                 }
-                status.pointee = .haveData; return buffer
+                if let sourceError { throw sourceError }
+                if let conversionError { throw conversionError }
+                if outBuffer.frameLength > 0 { try output.write(from: outBuffer) }
+                let percent = Int(Double(input.framePosition) / Double(input.length) * 100)
+                if percent != lastPercent {
+                    lastPercent = percent
+                    progress(percent)
+                }
+                if state == .endOfStream { break }
+                if state == .error { throw error("Audio conversion failed.") }
             }
-            if let sourceError { throw sourceError }
-            if let conversionError { throw conversionError }
-            if outBuffer.frameLength > 0 { try output.write(from: outBuffer) }
-            let percent = Int(Double(input.framePosition) / Double(input.length) * 100)
+            return PreparedTranscriptionAudio(packedDuration: duration, sourceDuration: duration, segments: [])
+        }
+
+        // Packed mode: stream sequentially through the input file (avoiding MP3/M4A seek drift),
+        // converting and emitting only active source intervals separated by clean 0.5 s silence pads
+        // with 5 ms edge fades.
+        let outRate = 16000.0
+        let leadPadFrames = 3200   // 0.2 s leading silence
+        let sepFrames = 8000       // 0.5 s silence between disjoint active segments
+        let trailPadFrames = 3200  // 0.2 s trailing silence
+        let fadeFrames = 80        // 5 ms fade-in / fade-out at packed edges
+        var writtenOutFrames: Int64 = 0
+
+        func writeSilence(_ totalFrames: Int) throws {
+            var remaining = totalFrames
+            while remaining > 0 {
+                let n = min(remaining, Int(outBuffer.frameCapacity))
+                outBuffer.frameLength = AVAudioFrameCount(n)
+                if let ch = outBuffer.floatChannelData?[0] {
+                    memset(ch, 0, n * MemoryLayout<Float>.size)
+                }
+                try output.write(from: outBuffer)
+                writtenOutFrames += Int64(n)
+                remaining -= n
+            }
+        }
+
+        let frameRanges: [(startFrame: Int64, endFrame: Int64, srcStart: Double, srcEnd: Double)] = normalized.compactMap { r in
+            let s = max(0, min(input.length, Int64(llround(r.start * inputSampleRate))))
+            let e = max(s, min(input.length, Int64(llround(r.end * inputSampleRate))))
+            guard e > s else { return nil }
+            return (s, e, Double(s) / inputSampleRate, Double(e) / inputSampleRate)
+        }
+        guard !frameRanges.isEmpty else {
+            return PreparedTranscriptionAudio(packedDuration: duration, sourceDuration: duration, segments: [])
+        }
+        let maxTargetFrame = max(1, frameRanges.last!.endFrame)
+
+        guard let readBuffer = AVAudioPCMBuffer(pcmFormat: input.processingFormat, frameCapacity: 32768) else {
+            throw error("Could not allocate an audio conversion buffer.")
+        }
+        var packedSegments: [PackedTranscriptionSegment] = []
+        var segIdx = 0
+        var segStarted = false
+        var segPackedStart: Double = 0
+        var segOutFrames = 0
+        var tailSamples: [Float] = []
+        tailSamples.reserveCapacity(fadeFrames)
+
+        func writeFadedSamples(_ ptr: UnsafePointer<Float>, count: Int) throws {
+            guard count > 0 else { return }
+            var combined: [Float] = []
+            combined.reserveCapacity(tailSamples.count + count)
+            combined.append(contentsOf: tailSamples)
+            combined.append(contentsOf: UnsafeBufferPointer(start: ptr, count: count))
+            // Apply linear fade-in across the first fadeFrames samples of the segment
+            if segOutFrames < fadeFrames {
+                let alreadyEmitted = segOutFrames
+                let fadeStartOffset = alreadyEmitted
+                for k in 0..<combined.count {
+                    let globalIdx = fadeStartOffset + k - tailSamples.count
+                    if globalIdx >= 0 && globalIdx < fadeFrames {
+                        combined[k] *= Float(globalIdx) / Float(fadeFrames)
+                    }
+                }
+            }
+            segOutFrames += count
+            let emitCount = max(0, combined.count - fadeFrames)
+            if emitCount > 0 {
+                var offset = 0
+                while offset < emitCount {
+                    let n = min(emitCount - offset, Int(outBuffer.frameCapacity))
+                    outBuffer.frameLength = AVAudioFrameCount(n)
+                    if let dst = outBuffer.floatChannelData?[0] {
+                        combined.withUnsafeBufferPointer { buf in
+                            _ = memcpy(dst, buf.baseAddress! + offset, n * MemoryLayout<Float>.size)
+                        }
+                    }
+                    try output.write(from: outBuffer)
+                    writtenOutFrames += Int64(n)
+                    offset += n
+                }
+            }
+            tailSamples = Array(combined.suffix(min(fadeFrames, combined.count)))
+        }
+
+        func convertSlice(_ srcBuf: AVAudioPCMBuffer, startOffset: Int, frameCount: Int) throws {
+            guard frameCount > 0 else { return }
+            guard let sliceBuf = AVAudioPCMBuffer(pcmFormat: converterInputFormat, frameCapacity: AVAudioFrameCount(frameCount)) else {
+                throw error("Could not allocate an audio conversion buffer.")
+            }
+            sliceBuf.frameLength = AVAudioFrameCount(frameCount)
+            if let chIdx = channelIndex, inChannels > 1 {
+                guard let srcCh = srcBuf.floatChannelData, let dstCh = sliceBuf.floatChannelData else {
+                    throw error("Could not extract the selected speaker channel.")
+                }
+                memcpy(dstCh[0], srcCh[chIdx] + startOffset, frameCount * MemoryLayout<Float>.size)
+            } else if let srcCh = srcBuf.floatChannelData, let dstCh = sliceBuf.floatChannelData {
+                let chCount = Int(converterInputFormat.channelCount)
+                for ch in 0..<chCount {
+                    memcpy(dstCh[ch], srcCh[ch] + startOffset, frameCount * MemoryLayout<Float>.size)
+                }
+            }
+            var fed = false
+            while true {
+                var conversionError: NSError?
+                let state = converter.convert(to: outBuffer, error: &conversionError) { _, status in
+                    if fed {
+                        status.pointee = .noDataNow
+                        return nil
+                    }
+                    fed = true
+                    status.pointee = .haveData
+                    return sliceBuf
+                }
+                if let conversionError { throw conversionError }
+                if outBuffer.frameLength > 0, let ch = outBuffer.floatChannelData?[0] {
+                    try writeFadedSamples(ch, count: Int(outBuffer.frameLength))
+                }
+                if state == .inputRanDry || state == .endOfStream { break }
+                if state == .error { throw error("Audio conversion failed.") }
+            }
+        }
+
+        func finishSegment() throws {
+            // Drain remaining resampler frames for this segment
+            while true {
+                var conversionError: NSError?
+                let state = converter.convert(to: outBuffer, error: &conversionError) { _, status in
+                    status.pointee = .endOfStream
+                    return nil
+                }
+                if let conversionError { throw conversionError }
+                if outBuffer.frameLength > 0, let ch = outBuffer.floatChannelData?[0] {
+                    try writeFadedSamples(ch, count: Int(outBuffer.frameLength))
+                }
+                if state == .endOfStream || outBuffer.frameLength == 0 { break }
+                if state == .error { throw error("Audio conversion failed.") }
+            }
+            // Apply linear fade-out to tail buffer and flush
+            if !tailSamples.isEmpty {
+                let n = tailSamples.count
+                for k in 0..<n {
+                    let remain = n - 1 - k
+                    tailSamples[k] *= Float(remain) / Float(max(1, n))
+                }
+                outBuffer.frameLength = AVAudioFrameCount(n)
+                if let dst = outBuffer.floatChannelData?[0] {
+                    tailSamples.withUnsafeBufferPointer { buf in
+                        _ = memcpy(dst, buf.baseAddress!, n * MemoryLayout<Float>.size)
+                    }
+                }
+                try output.write(from: outBuffer)
+                writtenOutFrames += Int64(n)
+                tailSamples.removeAll(keepingCapacity: true)
+            }
+            let seg = frameRanges[segIdx]
+            let packedEnd = Double(writtenOutFrames) / outRate
+            if packedEnd > segPackedStart {
+                packedSegments.append(PackedTranscriptionSegment(sourceStart: seg.srcStart, sourceEnd: seg.srcEnd, packedStart: segPackedStart, packedEnd: packedEnd))
+            }
+            converter.reset()
+            segStarted = false
+            segOutFrames = 0
+            segIdx += 1
+            if segIdx < frameRanges.count {
+                try writeSilence(sepFrames)
+            }
+        }
+
+        try writeSilence(leadPadFrames)
+        var cursor: Int64 = 0
+        var lastPercent = -1
+        while segIdx < frameRanges.count && cursor < input.length {
+            try checkCancellation()
+            let toRead = AVAudioFrameCount(min(Int64(readBuffer.frameCapacity), input.length - cursor))
+            readBuffer.frameLength = 0
+            try input.read(into: readBuffer, frameCount: toRead)
+            let chunkLen = Int64(readBuffer.frameLength)
+            if chunkLen == 0 { break }
+            let chunkStart = cursor
+            let chunkEnd = cursor + chunkLen
+
+            while segIdx < frameRanges.count {
+                let seg = frameRanges[segIdx]
+                if seg.endFrame <= chunkStart {
+                    if segStarted { try finishSegment() } else { segIdx += 1 }
+                    continue
+                }
+                if seg.startFrame >= chunkEnd {
+                    break
+                }
+                if !segStarted {
+                    segStarted = true
+                    segPackedStart = Double(writtenOutFrames) / outRate
+                    segOutFrames = 0
+                    tailSamples.removeAll(keepingCapacity: true)
+                }
+                let ovStart = max(chunkStart, seg.startFrame)
+                let ovEnd = min(chunkEnd, seg.endFrame)
+                try convertSlice(readBuffer, startOffset: Int(ovStart - chunkStart), frameCount: Int(ovEnd - ovStart))
+                if ovEnd >= seg.endFrame {
+                    try finishSegment()
+                } else {
+                    break
+                }
+            }
+
+            cursor = chunkEnd
+            let percent = min(100, Int(Double(min(cursor, maxTargetFrame)) / Double(maxTargetFrame) * 100))
             if percent != lastPercent {
                 lastPercent = percent
                 progress(percent)
             }
-            if state == .endOfStream { break }
-            if state == .error { throw error("Audio conversion failed.") }
         }
-        return duration
+        if segStarted && segIdx < frameRanges.count {
+            try finishSegment()
+        }
+        try writeSilence(trailPadFrames)
+        if lastPercent < 100 { progress(100) }
+        return PreparedTranscriptionAudio(packedDuration: Double(writtenOutFrames) / outRate, sourceDuration: duration, segments: packedSegments)
     }
 }
 
@@ -816,6 +1098,86 @@ enum WhisperTranscript {
         return ["words": resultWords, "sentences": sentences,
                 "language": (document?["result"] as? [String: Any])?["language"] as? String ?? "auto",
                 "timing": timing]
+    }
+    static func remapPackedResult(_ result: [String: Any], segments: [PackedTranscriptionSegment], sourceID: String) -> [String: Any] {
+        guard !segments.isEmpty, let rawWords = result["words"] as? [[String: Any]] else { return result }
+        var remapped: [(text: String, start: Double, end: Double)] = []
+        remapped.reserveCapacity(rawWords.count)
+        for item in rawWords {
+            guard let text = item["text"] as? String,
+                  let pStart = (item["start"] as? NSNumber)?.doubleValue,
+                  let pEnd = (item["end"] as? NSNumber)?.doubleValue,
+                  pStart.isFinite, pEnd.isFinite else { continue }
+            let lo = min(pStart, pEnd)
+            let hi = max(pStart, pEnd)
+            let mid = 0.5 * (lo + hi)
+            var bestSeg: PackedTranscriptionSegment?
+            var bestOverlap = 0.0
+            for seg in segments {
+                let ov = min(hi, seg.packedEnd) - max(lo, seg.packedStart)
+                if ov > bestOverlap {
+                    bestOverlap = ov
+                    bestSeg = seg
+                }
+            }
+            if bestSeg == nil {
+                var nearest: PackedTranscriptionSegment?
+                var nearestDist = Double.infinity
+                for seg in segments {
+                    let dist = mid < seg.packedStart ? (seg.packedStart - mid) : (mid > seg.packedEnd ? (mid - seg.packedEnd) : 0)
+                    if dist < nearestDist {
+                        nearestDist = dist
+                        nearest = seg
+                    }
+                }
+                if nearestDist <= 0.15 { bestSeg = nearest }
+            }
+            guard let seg = bestSeg else { continue }
+            let packedLen = max(1e-6, seg.packedEnd - seg.packedStart)
+            let sourceLen = seg.sourceEnd - seg.sourceStart
+            let scale = sourceLen / packedLen
+            let cStart = max(seg.packedStart, min(seg.packedEnd, lo))
+            let cEnd = max(cStart, min(seg.packedEnd, hi))
+            var sStart = seg.sourceStart + (cStart - seg.packedStart) * scale
+            var sEnd = seg.sourceStart + (cEnd - seg.packedStart) * scale
+            if sEnd - sStart < 0.005 {
+                let minDur = min(0.02, sourceLen)
+                sStart = min(sStart, seg.sourceEnd - minDur)
+                sEnd = min(seg.sourceEnd, sStart + minDur)
+            }
+            remapped.append((text: text, start: sStart, end: sEnd))
+        }
+        remapped.sort { $0.start < $1.start || ($0.start == $1.start && $0.end < $1.end) }
+        var normalized: [(text: String, start: Double, end: Double)] = []
+        normalized.reserveCapacity(remapped.count)
+        for w in remapped {
+            let s = max(normalized.last?.end ?? 0, w.start)
+            let e = max(s + 0.001, w.end)
+            normalized.append((text: w.text, start: s, end: e))
+        }
+        let resultWords: [[String: Any]] = normalized.enumerated().map { index, w in
+            ["id": "\(sourceID)-w\(index)", "text": w.text, "start": w.start, "end": w.end]
+        }
+        var sentences: [[String: Any]] = []
+        var group: [Int] = []
+        func flush() {
+            guard let first = group.first, let last = group.last else { return }
+            sentences.append(["id": "\(sourceID)-s\(sentences.count)",
+                              "text": group.reduce("") { join($0, normalized[$1].text) },
+                              "start": normalized[first].start, "end": normalized[last].end,
+                              "wordIds": group.map { "\(sourceID)-w\($0)" }])
+            group.removeAll()
+        }
+        for i in normalized.indices {
+            if let previous = group.last, normalized[i].start - normalized[previous].end > 1.2 { flush() }
+            group.append(i)
+            if normalized[i].text.contains(where: { ".!?。！？".contains($0) }) || normalized[i].end - normalized[group[0]].start > 18 { flush() }
+        }
+        flush()
+        var out = result
+        out["words"] = resultWords
+        out["sentences"] = sentences
+        return out
     }
     private static func containsCJK(_ text: String) -> Bool {
         text.unicodeScalars.contains { (0x3400...0x9FFF).contains($0.value) || (0xF900...0xFAFF).contains($0.value) }

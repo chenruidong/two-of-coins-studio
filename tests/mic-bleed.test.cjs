@@ -398,3 +398,64 @@ test('Chinese i18n covers mic bleed suppression labels and dynamic toast message
     i18n.setLanguage('en');
   }
 });
+
+test('sourceActiveRanges packs kept speech after debleed, merges short gaps, and skips packing on uncut tracks', () => {
+  const project = makeRoomTwoTrackProject();
+  // Before bleed suppression, full 24s clip covers 100% -> returns null (direct full-file path)
+  assert.equal(core.sourceActiveRanges(project, 'sA'), null);
+  assert.equal(core.sourceActiveRanges(project, 'sB'), null);
+
+  // After bleed suppression, activeRanges covers only each speaker's kept intervals
+  const res = core.suppressMicBleed(project, { minMarginDb: 12, guardSec: 0.15 });
+  const rangesA = core.sourceActiveRanges(res.project, 'sA');
+  const rangesB = core.sourceActiveRanges(res.project, 'sB');
+  assert.ok(Array.isArray(rangesA) && rangesA.length === 2, `expected 2 active ranges for sA, got ${JSON.stringify(rangesA)}`);
+  assert.ok(Array.isArray(rangesB) && rangesB.length === 1, `expected 1 active range for sB, got ${JSON.stringify(rangesB)}`);
+  // sA kept [0..~10.15] and [~15.85..24], skipping [~10.15..~15.85]
+  assert.ok(rangesA[0].start < 0.1 && rangesA[0].end > 10.0 && rangesA[0].end < 10.5);
+  assert.ok(rangesA[1].start > 15.5 && rangesA[1].start < 16.0 && rangesA[1].end > 23.9);
+  // sB kept [~5.85..~19.15], skipping both A-solo spans
+  assert.ok(rangesB[0].start > 5.5 && rangesB[0].start < 6.0 && rangesB[0].end > 19.0 && rangesB[0].end < 19.5);
+
+  // Short gaps (<= 0.5s) merge into continuous intervals; muted clips are excluded
+  const custom = {
+    version: 3,
+    name: 'Merge Gap',
+    mode: 'single',
+    sources: [{ id: 's0', name: 'A', path: '/a.wav', duration: 20, peaks: [0.3], words: [] }],
+    tracks: [{ id: 0, name: 'Voice', role: 'speaker', color: '#87b9c8', gain: 1, muted: false, solo: false, includeInExport: true }],
+    clips: [
+      { id: 'c1', sourceId: 's0', track: 0, start: 1, sourceStart: 1, duration: 2 },
+      { id: 'c2', sourceId: 's0', track: 0, start: 3.4, sourceStart: 3.4, duration: 2 },
+      { id: 'c3', sourceId: 's0', track: 0, start: 8, sourceStart: 8, duration: 2, muted: true },
+      { id: 'c4', sourceId: 's0', track: 0, start: 12, sourceStart: 12, duration: 2 }
+    ]
+  };
+  assert.deepEqual(core.sourceActiveRanges(custom, 's0'), [
+    { start: 1, end: 5.4 },
+    { start: 12, end: 14 }
+  ]);
+});
+
+test('UI transcribe forwards activeRanges when source was debleeded before transcription', async () => {
+  const project = makeRoomTwoTrackProject();
+  // Clear words so tracks are untranscribed
+  project.sources[0].words = [];
+  project.sources[1].words = [];
+  const { el, hostCalls, run } = createUIHarness(project);
+
+  // Run mic bleed suppression first (before transcription!)
+  el('suppressBleedBtn').onclick();
+  assert.ok(run('project').clips.length >= 3);
+
+  // Trigger runTranscription and inspect the native bridge payload
+  const p = run(`(async () => {
+    const src = project.sources[0];
+    runTranscription(src, 'large-v3');
+  })()`);
+  await p;
+  const txCall = hostCalls.find(c => c.action === 'transcribe');
+  assert.ok(txCall, 'expected transcribe native bridge call');
+  assert.ok(Array.isArray(txCall.payload.activeRanges), 'expected activeRanges in transcribe payload');
+  assert.equal(txCall.payload.activeRanges.length, 2);
+});

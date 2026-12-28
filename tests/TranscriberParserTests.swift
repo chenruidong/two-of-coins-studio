@@ -183,5 +183,79 @@ protocol NativeTranscribing: AnyObject {
         let r1 = try wavRms(prepR, from: 1.2, to: 1.8)
         assert(l0 > 0.15 && l1 < 0.005, "TranscriptionAudio Left channel leaked Right (l0=\(l0), l1=\(l1))")
         assert(r0 < 0.005 && r1 > 0.15, "TranscriptionAudio Right channel leaked Left (r0=\(r0), r1=\(r1))")
+
+        // Verify TranscriptionAudio.preparePacked packs only active source intervals with silence separators
+        // and WhisperTranscript.remapPackedResult maps packed timestamps accurately back to source time.
+        let packedSrcURL = directory.appendingPathComponent("packed-src.wav")
+        let packedFrames = AVAudioFrameCount(44100 * 10)
+        let packedBuf = AVAudioPCMBuffer(pcmFormat: stereoFormat, frameCapacity: packedFrames)!
+        packedBuf.frameLength = packedFrames
+        for i in 0..<Int(packedFrames) {
+            let t = Double(i) / 44100.0
+            let leftActive = (t >= 1.0 && t < 2.5) || (t >= 6.0 && t < 8.0)
+            packedBuf.floatChannelData![0][i] = leftActive ? 0.3 * Float(sin(2 * .pi * 440 * t)) : 0.05 * Float(sin(2 * .pi * 900 * t))
+            packedBuf.floatChannelData![1][i] = leftActive ? 0.02 * Float(sin(2 * .pi * 440 * t)) : 0.35 * Float(sin(2 * .pi * 880 * t))
+        }
+        do { let f = try AVAudioFile(forWriting: packedSrcURL, settings: stereoSettings); try f.write(from: packedBuf) }
+
+        let packedOutURL = directory.appendingPathComponent("packed-l.wav")
+        var packedProgress: [Int] = []
+        let prepared = try TranscriptionAudio.preparePacked(
+            packedSrcURL,
+            to: packedOutURL,
+            channelIndex: 0,
+            activeRanges: [ActiveSourceRange(start: 1.0, end: 2.5), ActiveSourceRange(start: 6.0, end: 8.0)],
+            checkCancellation: {}
+        ) { packedProgress.append($0) }
+        assert(prepared.segments.count == 2, "Expected 2 packed segments, got \(prepared.segments.count)")
+        // 0.2 lead + 1.5 seg0 + 0.5 sep + 2.0 seg1 + 0.2 trail = 4.4 s
+        assert(abs(prepared.packedDuration - 4.4) < 0.03, "Unexpected packed duration \(prepared.packedDuration)")
+        assert(packedProgress.last == 100)
+        let seg0 = prepared.segments[0]
+        let seg1 = prepared.segments[1]
+        assert(abs(seg0.packedStart - 0.2) < 0.02 && abs(seg0.packedEnd - 1.7) < 0.02)
+        assert(abs(seg1.packedStart - 2.2) < 0.02 && abs(seg1.packedEnd - 4.2) < 0.02)
+        // Lead, separator, and trail silence pads must be quiet; active segments must carry full Left tone
+        let pLead = try wavRms(packedOutURL, from: 0.0, to: 0.18)
+        let pSeg0 = try wavRms(packedOutURL, from: 0.4, to: 1.5)
+        let pSep = try wavRms(packedOutURL, from: 1.75, to: 2.15)
+        let pSeg1 = try wavRms(packedOutURL, from: 2.4, to: 4.0)
+        let pTrail = try wavRms(packedOutURL, from: 4.22, to: 4.38)
+        assert(pLead < 0.001, "Expected quiet lead pad, got \(pLead)")
+        assert(pSeg0 > 0.15, "Expected active seg0, got \(pSeg0)")
+        assert(pSep < 0.001, "Expected quiet separator, got \(pSep)")
+        assert(pSeg1 > 0.15, "Expected active seg1, got \(pSeg1)")
+        assert(pTrail < 0.001, "Expected quiet trail pad, got \(pTrail)")
+
+        // Remap packed words back to original source seconds (and drop hallucination in middle of separator silence)
+        let rawPackedResult: [String: Any] = [
+            "words": [
+                ["id": "s-w0", "text": "你好", "start": seg0.packedStart + 0.3, "end": seg0.packedStart + 0.7],
+                ["id": "s-w1", "text": "ghost", "start": seg0.packedEnd + 0.2, "end": seg0.packedEnd + 0.3],
+                ["id": "s-w2", "text": "世界", "start": seg1.packedStart + 0.5, "end": seg1.packedStart + 1.1]
+            ],
+            "sentences": [],
+            "language": "zh",
+            "timing": "whisper-dtw-acoustic"
+        ]
+        let remapped = WhisperTranscript.remapPackedResult(rawPackedResult, segments: prepared.segments, sourceID: "srcL")
+        let remappedWords = remapped["words"] as! [[String: Any]]
+        assert(remappedWords.map { $0["text"] as! String } == ["你好", "世界"])
+        assert(abs((remappedWords[0]["start"] as! Double) - 1.3) < 0.02)
+        assert(abs((remappedWords[0]["end"] as! Double) - 1.7) < 0.02)
+        assert(abs((remappedWords[1]["start"] as! Double) - 6.5) < 0.02)
+        assert(abs((remappedWords[1]["end"] as! Double) - 7.1) < 0.02)
+        assert((remapped["sentences"] as! [[String: Any]]).count == 2)
+
+        // Full coverage (>= 95%) stays on direct 1:1 path with empty segments
+        let fullPrep = try TranscriptionAudio.preparePacked(
+            packedSrcURL,
+            to: directory.appendingPathComponent("full-l.wav"),
+            channelIndex: 0,
+            activeRanges: [ActiveSourceRange(start: 0.0, end: 9.8)],
+            checkCancellation: {},
+            progress: { _ in }
+        )
+        assert(fullPrep.segments.isEmpty && abs(fullPrep.packedDuration - 10.0) < 0.02)
     }
 }
