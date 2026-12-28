@@ -788,3 +788,19 @@ body.platform-ipad{display:flex;flex-direction:column;height:100dvh}
 .editor.spacious-layout .tracks-container{flex:0 0 auto;margin-top:auto;margin-bottom:0;overflow-y:visible}
 .editor.spacious-layout .timeline-hscroll-wrap{margin-top:8px;margin-bottom:auto}
 .editor.spacious-layout .transport{margin-top:0}
+
+/* Two Of Coins Initial Setup (SOP) dialog */
+#sopSetupDialog{width:540px;max-width:94vw;max-height:88vh;overflow:auto}
+.sop-summary{margin:0 0 12px;color:#b8d7e2;font-size:12px;line-height:1.6}
+.sop-mode-options{display:flex;flex-direction:column;gap:8px}
+.sop-option{margin:0;cursor:pointer;padding:12px 13px;background:#222e34;border-color:#445e6b}
+.sop-option:has(input:checked){border-color:var(--cyan);background:#233840}
+.sop-optout:has(input:checked){border-color:#a38853;background:#352f24}
+.sop-steps-list{margin:2px 0 4px;padding:10px 12px 10px 30px;background:#1c262b;border:1px solid #364952;border-radius:8px;display:flex;flex-direction:column;gap:7px;transition:opacity .15s}
+.sop-steps-list.dimmed{opacity:.42}
+.sop-steps-list li{font-size:11.5px;color:#d6e7ee;line-height:1.45}
+.sop-steps-list li.skipped{color:#7f96a1}
+.sop-steps-list li strong{font-weight:600;color:#eaf6fa}
+.sop-steps-list li.skipped strong{color:#8fa6b1;font-weight:500}
+.sop-steps-list li small{display:block;font-size:10.5px;color:#93aeb9;margin-top:1px}
+.sop-steps-list li.skipped small{color:#708691}

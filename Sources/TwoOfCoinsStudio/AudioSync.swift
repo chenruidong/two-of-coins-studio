@@ -61,9 +61,352 @@ enum AudioSync {
             let refName = (refDict["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? URL(fileURLWithPath: refPath).lastPathComponent
             let reference = TrackInput(id: refId, name: refName, path: refPath)
             return try alignByReference(reference: reference, tracks: tracks, progress: progress)
+        } else if method == "auto" {
+            guard tracks.count >= 2 else {
+                throw StudioError.message("Multi-speaker sync requires at least two speaker tracks.")
+            }
+            let searchWindow = (payload["searchWindowSeconds"] as? NSNumber)?.doubleValue ?? 600.0
+            return try alignAuto(tracks: tracks, searchWindowSeconds: searchWindow, progress: progress)
         } else {
             throw StudioError.message("Unsupported sync method.")
         }
+    }
+
+    // MARK: - Path 0: Auto-Detect Zoom Combined Reference or Fall Back to Clap
+
+    private static func zoomFilenameScore(_ name: String) -> Double {
+        let lower = name.lowercased()
+        let base = (lower as NSString).deletingPathExtension
+        let strongPatterns = [
+            "(?:^|[^a-z0-9])zoom(?:[^a-z0-9]|$)",
+            "zoom[\\s_-]?\\d",
+            "^gmt\\d{8}[-_]\\d{6}",
+            "^audio\\d{8,}"
+        ]
+        let secondaryPatterns = [
+            "(?:^|[^a-z0-9])(combined|reference|ref|mix|master)(?:[^a-z0-9]|$)",
+            "合轨|混合|参考|会议"
+        ]
+        var score = 0.0
+        for pat in strongPatterns {
+            if base.range(of: pat, options: .regularExpression) != nil || lower.range(of: pat, options: .regularExpression) != nil {
+                score = 3.0
+                break
+            }
+        }
+        if score == 0.0 {
+            for pat in secondaryPatterns {
+                if base.range(of: pat, options: .regularExpression) != nil || lower.range(of: pat, options: .regularExpression) != nil {
+                    score = 2.0
+                    break
+                }
+            }
+        }
+        if score > 0.0 && (lower.hasSuffix(".m4a") || lower.hasSuffix(".mp4")) {
+            score += 0.25
+        }
+        return score
+    }
+
+    static func alignAuto(
+        tracks: [TrackInput],
+        searchWindowSeconds: Double = 600.0,
+        progress: ((String, Double) -> Void)? = nil
+    ) throws -> [String: Any] {
+        guard tracks.count >= 2 else {
+            throw StudioError.message("Multi-speaker sync requires at least two speaker tracks.")
+        }
+        if tracks.count == 2 {
+            var res = try alignByClap(tracks: tracks, searchWindowSeconds: searchWindowSeconds, progress: progress)
+            res["detectedMethod"] = "clap"
+            res["zoomDetection"] = "none"
+            return res
+        }
+
+        // Stage 1: Filename detection when >= 3 tracks are provided
+        var bestFilenameIdx: Int? = nil
+        var bestFilenameScore = 0.0
+        var filenameTied = false
+        for (idx, t) in tracks.enumerated() {
+            let sc = zoomFilenameScore(t.name)
+            if sc <= 0 { continue }
+            if sc > bestFilenameScore + 1e-6 {
+                bestFilenameIdx = idx
+                bestFilenameScore = sc
+                filenameTied = false
+            } else if abs(sc - bestFilenameScore) <= 1e-6 {
+                filenameTied = true
+            }
+        }
+        if let refIdx = bestFilenameIdx, !filenameTied {
+            let ref = tracks[refIdx]
+            let speakers = tracks.enumerated().filter { $0.offset != refIdx }.map(\.element)
+            var res = try alignByReference(reference: ref, tracks: speakers, progress: progress)
+            res["detectedMethod"] = "zoom"
+            res["referenceName"] = ref.name
+            res["zoomDetection"] = "filename"
+            return res
+        }
+
+        // Stage 2: Acoustic Zoom combined-track detection (superset active coverage + fine waveform/envelope verification)
+        progress?("Detecting Zoom combined track…", 0.05)
+        var envelopes = [EnvelopeData]()
+        var envById = [String: EnvelopeData]()
+        envelopes.reserveCapacity(tracks.count)
+        for (idx, t) in tracks.enumerated() {
+            progress?("Analyzing \(t.name)…", 0.05 + 0.15 * Double(idx) / Double(tracks.count))
+            let env = try extractEnvelope(url: URL(fileURLWithPath: t.path), channelIndex: t.channelIndex, sampleRate: 8000.0, hop: 80)
+            envelopes.append(env)
+            envById[t.id] = env
+        }
+
+        let n = tracks.count
+        let masks = envelopes.map { activeEnvelopeMask(rms: $0.rms) }
+        // lagFromTo[a][b] = t_b - t_a
+        var lagFromTo = Array(repeating: Array(repeating: 0.0, count: n), count: n)
+        for i in 0..<n {
+            for j in (i + 1)..<n {
+                let c = try correlate1D(a: envelopes[i].logRms, b: envelopes[j].logRms, sampleRate: 100.0, minSeparationSeconds: 5.0)
+                lagFromTo[i][j] = c.lagSeconds
+                lagFromTo[j][i] = -c.lagSeconds
+            }
+        }
+
+        struct ZoomCandidate {
+            let idx: Int
+            let minContains: Double
+            let meanContains: Double
+            let minAsymmetry: Double
+            let meanAsymmetry: Double
+        }
+
+        var candidates = [ZoomCandidate]()
+        for i in 0..<n {
+            var minC = Double.infinity
+            var sumC = 0.0
+            var minAsym = Double.infinity
+            var sumAsym = 0.0
+            var validOverlap = true
+            for j in 0..<n where j != i {
+                let stats = containmentStats(
+                    spkMask: masks[j],
+                    refMask: masks[i],
+                    coarseOffsetSeconds: lagFromTo[j][i],
+                    rate: 100.0
+                )
+                if stats.overlapSeconds < 4.0 {
+                    validOverlap = false
+                    break
+                }
+                let asym = stats.spkInRef - stats.refInSpk
+                minC = min(minC, stats.spkInRef)
+                sumC += stats.spkInRef
+                minAsym = min(minAsym, asym)
+                sumAsym += asym
+            }
+            guard validOverlap else { continue }
+            let meanC = sumC / Double(n - 1)
+            let meanAsym = sumAsym / Double(n - 1)
+            // A Zoom combined track contains every speaker's active speech AND has extra speech from the other speaker(s).
+            if minC >= 0.50 && meanAsym >= 0.08 && minAsym >= -0.05 {
+                candidates.append(ZoomCandidate(
+                    idx: i,
+                    minContains: minC,
+                    meanContains: meanC,
+                    minAsymmetry: minAsym,
+                    meanAsymmetry: meanAsym
+                ))
+            }
+        }
+        candidates.sort { a, b in
+            let sa = a.minContains + a.meanAsymmetry
+            let sb = b.minContains + b.meanAsymmetry
+            return sa > sb
+        }
+
+        // Verify top superset candidate(s) with fine 1 ms envelope + 200-3400 Hz GCC-PHAT against every other track
+        var verifiedBest: (idx: Int, score: Double)? = nil
+        for cand in candidates.prefix(2) {
+            progress?("Verifying \(tracks[cand.idx].name)…", 0.22)
+            var allMatched = true
+            var minScore = Double.infinity
+            for j in 0..<n where j != cand.idx {
+                let v = try verifyReferenceAcousticMatch(
+                    reference: tracks[cand.idx],
+                    refEnv: envelopes[cand.idx],
+                    track: tracks[j],
+                    spkEnv: envelopes[j],
+                    coarseOffset: lagFromTo[j][cand.idx]
+                )
+                if !v.matched {
+                    allMatched = false
+                    break
+                }
+                minScore = min(minScore, v.score)
+            }
+            if allMatched {
+                let totalScore = minScore + cand.meanAsymmetry * 2.0
+                if verifiedBest == nil || totalScore > verifiedBest!.score {
+                    verifiedBest = (cand.idx, totalScore)
+                }
+            }
+        }
+
+        if let best = verifiedBest {
+            let ref = tracks[best.idx]
+            let speakers = tracks.enumerated().filter { $0.offset != best.idx }.map(\.element)
+            var res = try alignByReferenceImpl(
+                reference: ref,
+                tracks: speakers,
+                precomputedEnvelopes: envById,
+                progress: { msg, p in progress?(msg, 0.25 + 0.75 * p) }
+            )
+            res["detectedMethod"] = "zoom"
+            res["referenceName"] = ref.name
+            res["zoomDetection"] = "acoustic"
+            return res
+        }
+
+        var res = try alignByClap(
+            tracks: tracks,
+            searchWindowSeconds: searchWindowSeconds,
+            progress: { msg, p in progress?(msg, 0.25 + 0.75 * p) }
+        )
+        res["detectedMethod"] = "clap"
+        res["zoomDetection"] = "none"
+        return res
+    }
+
+    private static func activeEnvelopeMask(rms: [Float]) -> [Bool] {
+        guard !rms.isEmpty else { return [] }
+        let maxRms = rms.max() ?? 0
+        guard maxRms > 1e-4 else { return [Bool](repeating: false, count: rms.count) }
+        let floorCut = max(Float(0.001), maxRms * 0.02)
+        let activeVals = rms.filter { $0 >= floorCut }.sorted()
+        guard !activeVals.isEmpty else { return [Bool](repeating: false, count: rms.count) }
+        let p90 = activeVals[min(activeVals.count - 1, Int(Double(activeVals.count) * 0.90))]
+        let threshold = max(Float(0.002), p90 * 0.20)
+        return rms.map { $0 >= threshold }
+    }
+
+    private static func containmentStats(
+        spkMask: [Bool],
+        refMask: [Bool],
+        coarseOffsetSeconds: Double,
+        rate: Double
+    ) -> (spkInRef: Double, refInSpk: Double, overlapSeconds: Double) {
+        let lagFrames = Int((coarseOffsetSeconds * rate).rounded()) // refIdx = spkIdx + lagFrames
+        let spkStart = max(0, -lagFrames)
+        let spkEnd = min(spkMask.count, refMask.count - lagFrames)
+        let overlapFrames = spkEnd - spkStart
+        guard overlapFrames > 0 else { return (0, 0, 0) }
+
+        var refPrefix = [Int](repeating: 0, count: refMask.count + 1)
+        for i in 0..<refMask.count { refPrefix[i + 1] = refPrefix[i] + (refMask[i] ? 1 : 0) }
+        var spkPrefix = [Int](repeating: 0, count: spkMask.count + 1)
+        for i in 0..<spkMask.count { spkPrefix[i + 1] = spkPrefix[i] + (spkMask[i] ? 1 : 0) }
+
+        let tol = Int((0.15 * rate).rounded()) // ±150 ms tolerance around coarse lag
+        var spkActive = 0
+        var spkInRef = 0
+        var refActive = 0
+        var refInSpk = 0
+        for sIdx in spkStart..<spkEnd {
+            let rIdx = sIdx + lagFrames
+            if spkMask[sIdx] {
+                spkActive += 1
+                let lo = max(0, rIdx - tol)
+                let hi = min(refMask.count, rIdx + tol + 1)
+                if refPrefix[hi] - refPrefix[lo] > 0 { spkInRef += 1 }
+            }
+            if refMask[rIdx] {
+                refActive += 1
+                let lo = max(0, sIdx - tol)
+                let hi = min(spkMask.count, sIdx + tol + 1)
+                if spkPrefix[hi] - spkPrefix[lo] > 0 { refInSpk += 1 }
+            }
+        }
+        let sInR = spkActive > 0 ? Double(spkInRef) / Double(spkActive) : 0.0
+        let rInS = refActive > 0 ? Double(refInSpk) / Double(refActive) : 0.0
+        return (sInR, rInS, Double(overlapFrames) / rate)
+    }
+
+    private static func verifyReferenceAcousticMatch(
+        reference: TrackInput,
+        refEnv: EnvelopeData,
+        track: TrackInput,
+        spkEnv: EnvelopeData,
+        coarseOffset: Double
+    ) throws -> (matched: Bool, score: Double) {
+        let overlapStart = max(0.0, -coarseOffset)
+        let overlapEnd = min(spkEnv.duration, refEnv.duration - coarseOffset)
+        let overlapDur = overlapEnd - overlapStart
+        guard overlapDur >= 4.0 else { return (false, 0) }
+
+        let wSec = min(15.0, max(4.0, overlapDur * 0.4))
+        // Prefer active windows in the first 15 minutes of overlap to keep detection fast on long podcasts
+        let fastEnd = min(overlapEnd, overlapStart + 900.0)
+        var candidates = selectActiveWindows(rms: spkEnv.rms, startSec: overlapStart, endSec: fastEnd, windowSec: wSec, maxWindows: 3)
+        if candidates.isEmpty && fastEnd < overlapEnd {
+            candidates = selectActiveWindows(rms: spkEnv.rms, startSec: overlapStart, endSec: overlapEnd, windowSec: wSec, maxWindows: 3)
+        }
+        let spkRequests = candidates.compactMap { wStart -> (start: Double, duration: Double)? in
+            let wDur = min(wSec, overlapEnd - wStart)
+            return wDur >= 3.0 ? (wStart, wDur) : nil
+        }
+        guard !spkRequests.isEmpty else { return (false, 0) }
+
+        let refRequests = spkRequests.map { req -> (start: Double, duration: Double) in
+            let rStart = max(0.0, req.start + coarseOffset - 2.0)
+            let rEnd = min(refEnv.duration, req.start + coarseOffset + req.duration + 2.0)
+            return (rStart, max(0.0, rEnd - rStart))
+        }
+        let spkWindows = try extractLinearWindows(url: URL(fileURLWithPath: track.path), channelIndex: track.channelIndex, windows: spkRequests, sampleRate: 8000.0)
+        let refWindows = try extractLinearWindows(url: URL(fileURLWithPath: reference.path), channelIndex: reference.channelIndex, windows: refRequests, sampleRate: 8000.0)
+
+        var matchedCount = 0
+        var bestScore = 0.0
+        for i in spkRequests.indices {
+            let spkPCM = spkWindows[i]
+            let refPCM = refWindows[i]
+            if spkPCM.samples.count < 4000 || refPCM.samples.count < 4000 { continue }
+
+            let spkFineEnv = logRmsEnvelope(samples: spkPCM.samples, hop: 8) // 1 ms
+            let refFineEnv = logRmsEnvelope(samples: refPCM.samples, hop: 8)
+            let expectedEnvLag = (spkPCM.actualStart + coarseOffset) - refPCM.actualStart
+            let envCorr = try correlateWindowed(
+                a: spkFineEnv,
+                b: refFineEnv,
+                rate: 1000.0,
+                centerLagSeconds: expectedEnvLag,
+                searchRadiusSeconds: 1.5,
+                minSeparationSeconds: 0.40
+            )
+            let envOffset = (refPCM.actualStart - spkPCM.actualStart) + envCorr.lagSeconds
+            let expectedGccLag = (spkPCM.actualStart + envOffset) - refPCM.actualStart
+            let gcc = try gccPhatWindowed(
+                a: spkPCM.samples,
+                b: refPCM.samples,
+                sampleRate: 8000.0,
+                centerLagSeconds: expectedGccLag,
+                searchRadiusSeconds: 0.15,
+                minBandHz: 200.0,
+                maxBandHz: 3400.0
+            )
+            let gccOffset = (refPCM.actualStart - spkPCM.actualStart) + gcc.lagSeconds
+            let lagAgreement = abs(gccOffset - envOffset) <= 0.025
+            if gcc.ratio >= 2.2 {
+                matchedCount += 1
+                bestScore = max(bestScore, gcc.ratio)
+            } else if gcc.ratio >= 1.45 && lagAgreement && envCorr.ratio >= 1.35 {
+                matchedCount += 1
+                bestScore = max(bestScore, max(gcc.ratio, envCorr.ratio))
+            } else if envCorr.ratio >= 1.50 && envCorr.peak >= 0.45 {
+                matchedCount += 1
+                bestScore = max(bestScore, envCorr.ratio)
+            }
+        }
+        return (matchedCount >= 1, bestScore)
     }
 
     // MARK: - Path 1: Clap Detection
@@ -315,16 +658,35 @@ enum AudioSync {
         tracks: [TrackInput],
         progress: ((String, Double) -> Void)? = nil
     ) throws -> [String: Any] {
+        return try alignByReferenceImpl(reference: reference, tracks: tracks, precomputedEnvelopes: [:], progress: progress)
+    }
+
+    private static func alignByReferenceImpl(
+        reference: TrackInput,
+        tracks: [TrackInput],
+        precomputedEnvelopes: [String: EnvelopeData],
+        progress: ((String, Double) -> Void)? = nil
+    ) throws -> [String: Any] {
         let totalSteps = Double(tracks.count * 2 + 1)
         progress?("Analyzing reference \(reference.name)…", 0.0)
-        let refEnv = try extractEnvelope(url: URL(fileURLWithPath: reference.path), channelIndex: reference.channelIndex, sampleRate: 8000.0, hop: 80) // 100 Hz
+        let refEnv: EnvelopeData
+        if let cached = precomputedEnvelopes[reference.id] {
+            refEnv = cached
+        } else {
+            refEnv = try extractEnvelope(url: URL(fileURLWithPath: reference.path), channelIndex: reference.channelIndex, sampleRate: 8000.0, hop: 80) // 100 Hz
+        }
 
         var rawResults = [(track: TrackInput, rawOffset: Double, coarseOffset: Double, confidence: Double, driftPpm: Double?, driftSeconds: Double?, windows: [[String: Any]])]()
         for (idx, track) in tracks.enumerated() {
             let baseProgress = Double(1 + idx * 2) / totalSteps
             progress?("Coarse aligning \(track.name)…", baseProgress)
             let url = URL(fileURLWithPath: track.path)
-            let spkEnv = try extractEnvelope(url: url, channelIndex: track.channelIndex, sampleRate: 8000.0, hop: 80)
+            let spkEnv: EnvelopeData
+            if let cached = precomputedEnvelopes[track.id] {
+                spkEnv = cached
+            } else {
+                spkEnv = try extractEnvelope(url: url, channelIndex: track.channelIndex, sampleRate: 8000.0, hop: 80)
+            }
             let coarse = try correlate1D(a: spkEnv.logRms, b: refEnv.logRms, sampleRate: 100.0, minSeparationSeconds: 5.0)
             let coarseOffset = coarse.lagSeconds // ref_t - spk_t
 

@@ -1825,6 +1825,97 @@
     }
     return (maxDur - minDur) <= Math.max(0, Number(toleranceSeconds) || 0);
   }
+  const ZOOM_STRONG_RE = /(?:^|[^a-z0-9])zoom(?:[^a-z0-9]|$)|zoom[\s_-]?\d|^gmt\d{8}[-_]\d{6}|^audio\d{8,}/i;
+  const ZOOM_SECONDARY_RE = /(?:^|[^a-z0-9])(combined|reference|ref|mix|master)(?:[^a-z0-9]|$)|合轨|混合|参考|会议/i;
+  function zoomFilenameScore(source) {
+    const rawName = String(source?.name || '').trim();
+    if (!rawName) return 0;
+    const base = rawName.replace(/\.[^.]+$/, '');
+    let score = 0;
+    if (ZOOM_STRONG_RE.test(base) || ZOOM_STRONG_RE.test(rawName)) score = 3;
+    else if (ZOOM_SECONDARY_RE.test(base) || ZOOM_SECONDARY_RE.test(rawName)) score = 2;
+    if (!score) return 0;
+    if (/\.(m4a|mp4)$/i.test(rawName)) score += 0.25;
+    return score;
+  }
+  function detectZoomReference(sources) {
+    if (!Array.isArray(sources) || sources.length < 3) return null;
+    let best = null, bestScore = 0, tied = false;
+    for (const s of sources) {
+      const score = zoomFilenameScore(s);
+      if (score <= 0) continue;
+      if (score > bestScore + EPS) {
+        best = s; bestScore = score; tied = false;
+      } else if (Math.abs(score - bestScore) <= EPS) {
+        // Prefer longer duration on equal filename tier; if indistinguishable, mark tied
+        const curDur = Number(s?.duration) || 0, bestDur = Number(best?.duration) || 0;
+        if (curDur > bestDur + 1) { best = s; tied = false; }
+        else if (bestDur > curDur + 1) { /* keep best */ }
+        else tied = true;
+      }
+    }
+    if (!best || tied) return null;
+    return {
+      reference: best,
+      speakers: sources.filter(s => s !== best && s.id !== best.id),
+      reason: 'filename'
+    };
+  }
+  function classifyInitialImport(sources) {
+    const list = Array.isArray(sources) ? sources.filter(Boolean) : [];
+    if (!list.length) {
+      return { kind: 'empty', syncMethod: 'none', zoomDetection: 'none', suppressBleed: false, removeSilenceMode: 'none', collapseDeadAir: false, reference: null, speakers: [] };
+    }
+    if (list.length === 1) {
+      const s = list[0];
+      const isStereo = Number(s.channels) >= 2 && !Number.isInteger(s.channelIndex);
+      if (isStereo) {
+        return {
+          kind: 'stereo',
+          syncMethod: 'stereo',
+          zoomDetection: 'none',
+          suppressBleed: true,
+          removeSilenceMode: 'in-place',
+          collapseDeadAir: true,
+          reference: null,
+          speakers: list
+        };
+      }
+      return {
+        kind: 'mono',
+        syncMethod: 'none',
+        zoomDetection: 'none',
+        suppressBleed: false,
+        removeSilenceMode: 'single',
+        collapseDeadAir: false,
+        reference: null,
+        speakers: list
+      };
+    }
+    const zoomHit = detectZoomReference(list);
+    if (zoomHit) {
+      return {
+        kind: 'multi',
+        syncMethod: 'zoom',
+        zoomDetection: 'filename',
+        suppressBleed: false,
+        removeSilenceMode: 'in-place',
+        collapseDeadAir: true,
+        reference: zoomHit.reference,
+        speakers: zoomHit.speakers
+      };
+    }
+    return {
+      kind: 'multi',
+      syncMethod: list.length >= 3 ? 'auto' : 'clap',
+      zoomDetection: list.length >= 3 ? 'acoustic' : 'none',
+      suppressBleed: false,
+      removeSilenceMode: 'in-place',
+      collapseDeadAir: true,
+      reference: null,
+      speakers: list
+    };
+  }
   function createMultiSpeakerProject({ name = 'Untitled episode', sources = [], alignments = [], method = 'clap', referenceSourceId = null, musicSources = [], trimPreRoll = false } = {}) {
     if (!Array.isArray(alignments) || alignments.length < 2) {
       throw Error('Multi-speaker mode requires at least two speaker tracks.');
@@ -4225,6 +4316,6 @@
     }
     return p;
   }
-  const api={uid,MIN_CLIP_DURATION,DEFAULT_COLORS,DEFAULT_VOLUME_RAMP,magicFillerLabels,collapsedBefore,insertedBefore,masterToTimeline,syncedOpeningRanges,timelineToMasterPoint,regionMultiplierAt,trackGainAt,projectTracks,projectCollapsedGroups,collapsedGroupById,collapsedGroupOfTrack,collapsedGroupGainAt,ensureProjectTracks,remapVolumeRegionsForRemovals,remapVolumeRegionsForGap,isFreeTrack,nextTrackId,ensureMusicTrack,buildSyncedTrackClips,deleteTrack,collapseTrackGroup,expandTrackGroup,setCollapsedGroupMuted,setCollapsedGroupGain,upsertCollapsedGroupVolumeRegion,removeCollapsedGroupVolumeRegion,collapsedGroupSegments,splitCollapsedGroupClipsAt,splitCollapsedGroupAt,setCollapsedGroupSegmentsMuted,setCollapsedGroupSegmentsStarred,deleteCollapsedGroupSegments,prepareCollapsedGroupSlideDrag,slideCollapsedGroupSegments,prepareCollapsedGroupEdgeDrag,resizeCollapsedGroupEdge,inspectCollapsedGroupMerge,mergeCollapsedGroupSegments,isSourceInUse,deleteSource,addMusicTrack,addSyncedVoiceTrack,setTrackGain,upsertTrackVolumeRegion,removeTrackVolumeRegion,isMultiSpeaker,isSyncLocked,isSyncedTrack,validTrackIds,assertSyncEditAllowed,trimSyncedPreRoll,collapseSyncedRanges,splitSpeakersAndOpenGap,findFillerOnlySilences,findCollapsibleEditGaps,areSourcesSameDuration,createMultiSpeakerProject,renderableClips,renderableTracks,muteProjectRanges,deleteProjectRanges,normalizeClip,clipGain,normalizedClipGain,trimClip,placeOnFreeTrack,insertionPoint,moveClip,collectSegmentBoundaries,prepareScrub,prepareSlideDrag,prepareGroupSlideDrag,snapTimeToBoundaries,snapSegmentStart,setClipMuted,setClipStarred,setClipsMuted,setClipsStarred,pruneSingletonGroups,groupMembers,inspectGroupSelection,groupClips,ungroupClips,toggleGroupClips,inspectMergeSelection,mergeClips,deleteClips,prepareEditorProject,editLockedSegment,slideClip,slideClips,clipEdgeContext,prepareEdgeDrag,snapSegmentEdge,resizeClipEdge,isSingleTrackProject,inPlaceSilenceTrackIds,canRemoveSilenceInPlace,findSingleTrackSilences,removeSingleTrackSilences,findInPlaceSilences,removeSilencesInPlace,bleedSpeakerTrackIds,canSuppressMicBleed,findMicBleedRanges,suppressMicBleed,sourceActiveRanges,pasteClip,insertSilence,duration,mergeRanges,deleteRanges,split,prepareTranscript,projectTranscriptClip,projectWords,wordIndex,wordsIn,sentences,labels,searchIndex,findIndexedMatches,findMatches,isMatchLocked,filterUnlockedMatches,setWordsLocked,mergeMatchProposals,exportSubtitles,searchable,validate};
+  const api={uid,MIN_CLIP_DURATION,DEFAULT_COLORS,DEFAULT_VOLUME_RAMP,magicFillerLabels,collapsedBefore,insertedBefore,masterToTimeline,syncedOpeningRanges,timelineToMasterPoint,regionMultiplierAt,trackGainAt,projectTracks,projectCollapsedGroups,collapsedGroupById,collapsedGroupOfTrack,collapsedGroupGainAt,ensureProjectTracks,remapVolumeRegionsForRemovals,remapVolumeRegionsForGap,isFreeTrack,nextTrackId,ensureMusicTrack,buildSyncedTrackClips,deleteTrack,collapseTrackGroup,expandTrackGroup,setCollapsedGroupMuted,setCollapsedGroupGain,upsertCollapsedGroupVolumeRegion,removeCollapsedGroupVolumeRegion,collapsedGroupSegments,splitCollapsedGroupClipsAt,splitCollapsedGroupAt,setCollapsedGroupSegmentsMuted,setCollapsedGroupSegmentsStarred,deleteCollapsedGroupSegments,prepareCollapsedGroupSlideDrag,slideCollapsedGroupSegments,prepareCollapsedGroupEdgeDrag,resizeCollapsedGroupEdge,inspectCollapsedGroupMerge,mergeCollapsedGroupSegments,isSourceInUse,deleteSource,addMusicTrack,addSyncedVoiceTrack,setTrackGain,upsertTrackVolumeRegion,removeTrackVolumeRegion,isMultiSpeaker,isSyncLocked,isSyncedTrack,validTrackIds,assertSyncEditAllowed,trimSyncedPreRoll,collapseSyncedRanges,splitSpeakersAndOpenGap,findFillerOnlySilences,findCollapsibleEditGaps,areSourcesSameDuration,detectZoomReference,classifyInitialImport,createMultiSpeakerProject,renderableClips,renderableTracks,muteProjectRanges,deleteProjectRanges,normalizeClip,clipGain,normalizedClipGain,trimClip,placeOnFreeTrack,insertionPoint,moveClip,collectSegmentBoundaries,prepareScrub,prepareSlideDrag,prepareGroupSlideDrag,snapTimeToBoundaries,snapSegmentStart,setClipMuted,setClipStarred,setClipsMuted,setClipsStarred,pruneSingletonGroups,groupMembers,inspectGroupSelection,groupClips,ungroupClips,toggleGroupClips,inspectMergeSelection,mergeClips,deleteClips,prepareEditorProject,editLockedSegment,slideClip,slideClips,clipEdgeContext,prepareEdgeDrag,snapSegmentEdge,resizeClipEdge,isSingleTrackProject,inPlaceSilenceTrackIds,canRemoveSilenceInPlace,findSingleTrackSilences,removeSingleTrackSilences,findInPlaceSilences,removeSilencesInPlace,bleedSpeakerTrackIds,canSuppressMicBleed,findMicBleedRanges,suppressMicBleed,sourceActiveRanges,pasteClip,insertSilence,duration,mergeRanges,deleteRanges,split,prepareTranscript,projectTranscriptClip,projectWords,wordIndex,wordsIn,sentences,labels,searchIndex,findIndexedMatches,findMatches,isMatchLocked,filterUnlockedMatches,setWordsLocked,mergeMatchProposals,exportSubtitles,searchable,validate};
   if(typeof module!=='undefined')module.exports=api;else root.StudioCore=api;
 })(typeof window!=='undefined'?window:this);

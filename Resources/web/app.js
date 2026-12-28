@@ -7,6 +7,7 @@ let displayLanguage='en',languageChanging=false;
 let copiedClip=null,activeTrack=0,activeLaneKey='0',selectedReviewId=null,sidebarMode='transcript',previewPlayback=null,activePlaybackId=null;
 let renderedTracksSignature='single',renderedLabelsSignature='',speakerFilter='all',msDraft={speakers:[],reference:null,music:[],method:'clap',clapWindow:600,results:null,trimPreRoll:false};
 let pendingDeleteTrackId=null,addTrackDraft={type:'voice',name:'',nameEdited:false,source:null,reference:null};
+let pendingSopImport=null,pendingSopAfterModelInstall=null;
 const COLLAPSED_LANE_HEIGHT=40,COMBINED_CAPTION_ROW_HEIGHT=36,COMBINED_WAVE_HEIGHT=64,SNAP_THRESHOLD_PX=10,DEFAULT_ZOOM_PRESET_SEC=10;
 let monitorState=new Map();
 let collapsedTracks=new Set();
@@ -355,40 +356,358 @@ function restore(saved){
 function history(back){const from=back?undoStack:redoStack,to=back?redoStack:undoStack;if(!from.length||busy)return;to.push(snapshot());restore(from.pop());}
 function work(title,cancellable=false){stop();clearTimeout(toastTimer);$('toast').hidden=true;busy=true;ui($('progressTitle'),title);ui($('progressDetail'),isIPad()?'Working locally on your iPad…':'Working locally on your Mac…');$('progressValue').removeAttribute('value');$('cancelWork').hidden=!cancellable;$('progress').hidden=false;renderControls();}
 function finished(){busy=false;$('progress').hidden=true;renderControls();}
+async function applyManualImportSources(sources,{silentToast=false}={}){
+  if(!sources?.length)return;
+  await ensureProjectDirForSources();
+  checkpoint('import','Imported '+sources.map(s=>s.name).join(', '),{sources:sources.map(s=>s.name)});
+  activeSource=sources[0].id;
+  const library=project.sources.concat(sources);
+  if(C.isSyncLocked(project)){
+    project={...project,sources:library};
+    changed(true);
+    if(!silentToast)toast(sources.length===1?'Imported to library. Add to an unlocked Music track if needed.':sources.length+' recordings imported to library.');
+    return;
+  }
+  const tracks=tracksList();
+  let voice=tracks.find(t=>t.role==='speaker');
+  if(!voice){
+    voice={id:C.nextTrackId(tracks),name:'Voice',role:'speaker',color:C.DEFAULT_COLORS[0],muted:false,solo:false,gain:1,includeInExport:true};
+    project={...project,tracks:[voice,...tracks]};
+    renderedTracksSignature='';renderedLabelsSignature='';
+  }
+  const clips=project.clips.slice();
+  let start=clips.reduce((end,c)=>c.track===voice.id?Math.max(end,c.start+c.duration):end,0);
+  for(const source of sources){
+    clips.push({id:C.uid(),sourceId:source.id,sourceStart:0,duration:source.duration,start,track:voice.id});
+    start+=source.duration;
+  }
+  project={...project,sources:library,clips};activeTrack=voice.id;activeLaneKey=laneKeyForTrack(voice.id);
+  setFitScale();changed(true);
+  if(!silentToast)toast(sources.length===1?'Recording imported. Ready to transcribe.':sources.length+' recordings imported.');
+}
+function sopSummaryText(sources,plan){
+  if(plan.kind==='stereo')return L(`Stereo recording detected (${sources[0].name}) — Left/Right split and mic bleed suppression will run automatically.`);
+  if(plan.kind==='multi'){
+    if(plan.syncMethod==='zoom'&&plan.reference)return L(`${sources.length} tracks imported — Zoom reference detected (${plan.reference.name}).`);
+    if(plan.syncMethod==='auto')return L(`${sources.length} tracks imported — will auto-detect Zoom reference (or fall back to clap sync).`);
+    return L(`${sources.length} tracks imported — will align with simultaneous clap sync.`);
+  }
+  return L(`Single mono recording imported (${sources[0].name}).`);
+}
+function sopStepDescriptions(plan){
+  const canTrans=canTranscribe();
+  const step1Detail=plan.kind==='stereo'
+    ?L('Split stereo into aligned Left & Right tracks (already synced)')
+    :plan.kind==='multi'
+      ?(plan.syncMethod==='zoom'&&plan.reference
+        ?L(`Sync tracks using detected Zoom reference (${plan.reference.name})`)
+        :plan.syncMethod==='auto'
+          ?L('Auto-detect Zoom reference; use Zoom sync if present, else clap sync')
+          :L('Align tracks using simultaneous clap sync'))
+      :L('Single mono track (no sync needed)');
+  return [
+    {title:L('Auto-sync'),detail:step1Detail,skipped:plan.kind==='mono'},
+    {title:L('Suppress mic bleed'),detail:plan.suppressBleed?L('Clean Left & Right channels by suppressing secondary mic bleed'):L('Stereo input only (skipped)'),skipped:!plan.suppressBleed},
+    {title:L('Remove silence in place'),detail:plan.removeSilenceMode==='in-place'?L('Cut quiet silences in place across speaker tracks'):L('Shorten quiet silences on the voice track'),skipped:false},
+    {title:L('Collapse dead air'),detail:plan.collapseDeadAir?L('Close edit-created gaps where all speakers are silent'):L('Multi-track only (skipped)'),skipped:!plan.collapseDeadAir},
+    {title:L('Start transcription'),detail:canTrans?L('Transcribe speaker audio locally'):L('Unavailable on iPad (transcribe on Mac)'),skipped:!canTrans},
+    {title:L('Mute high-confidence filler words'),detail:canTrans?L('Verify timing and reversibly mute high-confidence fillers (um, uh, 呃, 嗯…)'):L('Runs after transcription on Mac'),skipped:!canTrans}
+  ];
+}
+function updateSopSetupModeUI(){
+  const manual=Boolean($('sopModeManual')?.checked);
+  $('sopStepsList')?.classList?.toggle?.('dimmed',manual);
+  const confirmBtn=$('sopSetupConfirm');
+  if(confirmBtn)ui(confirmBtn,manual?'Import manually':'Start initial setup');
+}
+function openSopSetupDialog(sources){
+  const plan=C.classifyInitialImport(sources);
+  const dlg=$('sopSetupDialog');
+  if(!dlg){
+    runInitialImportSop(sources,plan);
+    return;
+  }
+  pendingSopImport={sources,plan};
+  if($('sopModeAuto'))$('sopModeAuto').checked=true;
+  if($('sopModeManual'))$('sopModeManual').checked=false;
+  if($('sopSetupSummary'))$('sopSetupSummary').textContent=sopSummaryText(sources,plan);
+  if($('sopStepsList')){
+    $('sopStepsList').innerHTML=sopStepDescriptions(plan).map(step=>`<li class="${step.skipped?'skipped':''}"><strong>${escape(step.title)}</strong><small>${escape(step.detail)}</small></li>`).join('');
+  }
+  I.apply(dlg);
+  updateSopSetupModeUI();
+  dlg.showModal();
+}
+async function runInitialSopTranscribeAndMute({modelOverride=null,summaryParts=[]}={}){
+  if(!canTranscribe()){
+    toast(summaryParts.length
+      ?L(`Initial setup complete (${summaryParts.join(' · ')}). Transcribe on Mac to finish filler muting.`)
+      :L('Initial setup complete. ⌘Z to undo.'));
+    return;
+  }
+  let chosenModel=modelOverride;
+  try{
+    const status=await native('modelStatus');
+    rememberModelStatus(status);
+    if(status?.supported===false){
+      toast(summaryParts.length
+        ?L(`Initial setup complete (${summaryParts.join(' · ')}). Transcribe on Mac to finish filler muting.`)
+        :L('Initial setup complete. ⌘Z to undo.'));
+      return;
+    }
+    if(!chosenModel&&!status?.installed){
+      const firstSource=C.isMultiSpeaker(project)
+        ?(tracksList().filter(t=>t.role==='speaker').map(t=>project.sources.find(s=>s.id===t.sourceId)).find(Boolean)||project.sources[0])
+        :project.sources[0];
+      pendingSopAfterModelInstall={summaryParts:[...summaryParts]};
+      await showModels(firstSource?.id||null,status);
+      return;
+    }
+    chosenModel=chosenModel||status.model;
+  }catch(e){
+    fail(e,true);
+    return;
+  }
+
+  // Step 5: Start transcription across all un-transcribed speaker tracks
+  const rawQueue=C.isMultiSpeaker(project)
+    ?tracksList().filter(t=>t.role==='speaker').map(t=>project.sources.find(s=>s.id===t.sourceId)).filter(Boolean)
+    :project.sources.slice();
+  const seenIds=new Set();
+  const queue=rawQueue.filter(s=>{if(!s||s.words?.length||seenIds.has(s.id))return false;seenIds.add(s.id);return true;});
+  let transcribedCount=0;
+  for(let i=0;i<queue.length;i++){
+    const s=project.sources.find(src=>src.id===queue[i].id)||queue[i];
+    if(!s)continue;
+    activeSource=s.id;
+    const suffix=queue.length>1?` (${i+1}/${queue.length})`:'';
+    work(L(`Initial setup (5/6): Transcribing ${s.name}`)+suffix,true);
+    try{
+      const activeRanges=C.sourceActiveRanges(project,s.id);
+      const r=await native('transcribe',{
+        model:chosenModel,
+        source:{id:s.id,name:s.name,path:s.path,duration:s.duration,...(Number.isInteger(s.channelIndex)?{channelIndex:s.channelIndex}:{})},
+        ...(activeRanges?{activeRanges}:{})
+      });
+      const result=r.words||[];
+      if(result.length){
+        const updated={...s,words:result.map((w,idx)=>({...w,id:w.id||String(idx)})),transcriptionModel:r.model};
+        C.prepareTranscript(updated.words);
+        checkpoint('transcribe','Transcribed '+s.name,{sourceId:s.id,model:r.model,words:result.length});
+        project={...project,sources:project.sources.map(src=>src.id===s.id?updated:src)};
+        changed(true);
+        transcribedCount++;
+      }
+    }catch(e){
+      finished();
+      if(isCancelled(e)){
+        toast('Initial setup paused after cancellation. Completed steps were kept.');
+        return;
+      }
+      fail(e,true);
+      return;
+    }finally{finished();}
+  }
+  if(transcribedCount>0){
+    summaryParts.push(transcribedCount===1?L('1 track transcribed'):L(`${transcribedCount} tracks transcribed`));
+  }
+
+  // Step 6: Mute high-confidence filler words (verified via cutActivity)
+  indexTimeline();
+  const rawMatches=[];
+  const clipIndices=orderedClipsWithWords();
+  for(const label of C.magicFillerLabels){
+    for(const idx of clipIndices){
+      for(const m of idx.fillers.get(label)||[])rawMatches.push(m);
+    }
+  }
+  const activeMatches=C.filterUnlockedMatches(rawMatches);
+  if(activeMatches.length){
+    work('Initial setup (6/6): Muting high-confidence filler words…');
+    ui($('progressDetail'),L('Checking cut timing for high-confidence filler words…'));
+    try{
+      const proposals=C.mergeMatchProposals(activeMatches,{joinAdjacent:false});
+      const safe=await checkTextProposalsFor(project,proposals);
+      if(safe.length){
+        const mutedCount=safe.reduce((sum,p)=>sum+(p.matches?.length||1),0);
+        const skippedCount=proposals.reduce((sum,p)=>sum+(p.matches?.length||1),0)-mutedCount;
+        const matchedRanges=safe.flatMap(p=>p.ranges);
+        const res=C.muteProjectRanges(project,matchedRanges);
+        checkpoint('mute_matches','Initial setup: Muted '+mutedCount+' high-confidence filler'+(mutedCount===1?'':'s'),{muted:mutedCount,skipped:skippedCount,mutedClipIds:res.mutedClipIds});
+        project=res.project;
+        changed(true);
+        summaryParts.push(mutedCount===1?L('1 filler muted'):L(`${mutedCount} fillers muted`));
+      }
+    }catch(e){
+      fail(e,true);
+      return;
+    }finally{finished();}
+  }
+
+  toast(summaryParts.length
+    ?L(`Initial setup complete: ${summaryParts.join(' · ')}. ⌘Z to undo.`)
+    :L('Initial setup complete. ⌘Z to undo.'));
+}
+async function runInitialImportSop(sources,plan){
+  if(!sources?.length)return;
+  const summaryParts=[];
+  work('Initial setup (1/6): Auto-syncing tracks…');
+  try{
+    await ensureProjectDirForSources();
+    if(plan.kind==='stereo'){
+      const s=sources[0];
+      ui($('progressDetail'),L('Splitting stereo recording into Left & Right tracks…'));
+      const splitRes=await native('splitStereoSource',{path:s.path,name:s.name});
+      const splitSources=Array.isArray(splitRes)?splitRes:(splitRes?.sources||[]);
+      if(splitSources.length<2)throw Error(L('Could not split stereo recording into Left and Right tracks.'));
+      const speakers=splitSources.map(src=>({name:src.name.replace(/\.[^.]+$/,'')||src.name,source:src}));
+      const alignedRes=buildAlignedResults(speakers);
+      const next=C.createMultiSpeakerProject({
+        name:project.name,
+        sources:splitSources,
+        alignments:alignedRes.alignments,
+        method:'aligned',
+        trimPreRoll:false
+      });
+      lastSyncDetails=alignedRes;
+      checkpoint('sop_import_sync','Initial setup: Split stereo recording into aligned L/R tracks',{mode:'stereo',source:s.name});
+      project=next;activeSource=splitSources[0]?.id||null;activeTrack=0;activeLaneKey='0';selectedTracks.clear();speakerFilter='all';renderedTracksSignature='';renderedLabelsSignature='';
+      setFitScale();changed(true);
+      summaryParts.push(L('Stereo L/R ready'));
+    }else if(plan.kind==='multi'){
+      let syncPayload;
+      if(plan.syncMethod==='zoom'&&plan.reference){
+        ui($('progressDetail'),L(`Syncing ${plan.speakers.length} tracks to Zoom reference ${plan.reference.name}…`));
+        syncPayload={
+          method:'zoom',
+          searchWindowSeconds:600,
+          tracks:plan.speakers.map(s=>({id:s.id,name:s.name.replace(/\.[^.]+$/,'')||s.name,path:s.path,...(Number.isInteger(s.channelIndex)?{channelIndex:s.channelIndex}:{})})),
+          reference:{id:plan.reference.id,name:plan.reference.name,path:plan.reference.path}
+        };
+      }else if(plan.syncMethod==='auto'){
+        ui($('progressDetail'),L('Detecting Zoom reference and aligning tracks…'));
+        syncPayload={
+          method:'auto',
+          searchWindowSeconds:600,
+          tracks:sources.map(s=>({id:s.id,name:s.name.replace(/\.[^.]+$/,'')||s.name,path:s.path,...(Number.isInteger(s.channelIndex)?{channelIndex:s.channelIndex}:{})}))
+        };
+      }else{
+        ui($('progressDetail'),L(`Aligning ${sources.length} tracks using clap sync…`));
+        syncPayload={
+          method:'clap',
+          searchWindowSeconds:600,
+          tracks:sources.map(s=>({id:s.id,name:s.name.replace(/\.[^.]+$/,'')||s.name,path:s.path,...(Number.isInteger(s.channelIndex)?{channelIndex:s.channelIndex}:{})}))
+        };
+      }
+      const syncRes=await native('syncAudio',syncPayload);
+      const actualMethod=syncRes?.detectedMethod||syncRes?.method||(plan.syncMethod==='zoom'?'zoom':'clap');
+      const refId=actualMethod==='zoom'?(syncRes?.referenceId||plan.reference?.id||null):null;
+      const alignments=(syncRes?.alignments||[]).map(a=>({
+        ...a,
+        ...(refId&&syncRes?.referenceOffset!==undefined?{referenceOffset:syncRes.referenceOffset}:{})
+      }));
+      if(alignments.length<2)throw Error(L('Auto-sync could not align at least two speaker tracks.'));
+      const next=C.createMultiSpeakerProject({
+        name:project.name,
+        sources,
+        alignments,
+        method:actualMethod,
+        referenceSourceId:refId,
+        musicSources:[],
+        trimPreRoll:false
+      });
+      lastSyncDetails=syncRes;
+      checkpoint('sop_import_sync',`Initial setup: Auto-synced ${alignments.length} tracks (${actualMethod})`,{mode:'multi',method:actualMethod,referenceId:refId});
+      project=next;activeSource=alignments[0]?.sourceId||sources[0]?.id||null;activeTrack=0;activeLaneKey='0';selectedTracks.clear();speakerFilter='all';renderedTracksSignature='';renderedLabelsSignature='';
+      setFitScale();changed(true);
+      summaryParts.push(actualMethod==='zoom'?L('Zoom synced'):L('Clap synced'));
+    }else{
+      await applyManualImportSources(sources,{silentToast:true});
+      summaryParts.push(L('Mono imported'));
+    }
+
+    // Step 2: Stereo input only — suppress mic bleed to get clean L/R tracks
+    if(plan.suppressBleed&&C.canSuppressMicBleed(project)){
+      ui($('progressTitle'),L('Initial setup (2/6): Suppressing mic bleed…'));
+      ui($('progressDetail'),L('Cleaning secondary mic pickups between Left & Right tracks…'));
+      const rawMargin=Number($('bleedMarginDb')?.value),rawGuard=Number($('bleedGuardSec')?.value);
+      const minMarginDb=Number.isFinite(rawMargin)&&rawMargin>=6&&rawMargin<=30?rawMargin:12;
+      const guardSec=Number.isFinite(rawGuard)&&rawGuard>=0&&rawGuard<=1?rawGuard:0.15;
+      const bleedRes=C.suppressMicBleed(project,{minMarginDb,guardSec});
+      if(bleedRes.count>0){
+        checkpoint('suppress_mic_bleed',`Initial setup: Suppressed ${bleedRes.count} mic bleed segments (${bleedRes.removedSeconds.toFixed(1)}s)`,{count:bleedRes.count,seconds:bleedRes.removedSeconds,minMarginDb,guardSec});
+        project=bleedRes.project;changed(true);
+        summaryParts.push(L(`${bleedRes.count} bleed suppressed`));
+      }
+    }
+
+    // Step 3: Remove silence in place (or single-track silence removal for mono)
+    if(plan.removeSilenceMode==='in-place'&&C.canRemoveSilenceInPlace(project)){
+      ui($('progressTitle'),L('Initial setup (3/6): Removing silence in place…'));
+      ui($('progressDetail'),L('Cutting quiet silences on each speaker track…'));
+      const rawDb=Number($('silenceInPlaceThresholdDb')?.value),rawGap=Number($('silenceInPlaceKeepGap')?.value);
+      const thresholdDb=Number.isFinite(rawDb)&&rawDb>=-80&&rawDb<=-5?rawDb:-40;
+      const keepGap=Number.isFinite(rawGap)&&rawGap>=0&&rawGap<=10?rawGap:0.35;
+      const silRes=C.removeSilencesInPlace(project,{thresholdDb,keepGap});
+      if(silRes.count>0){
+        checkpoint('remove_silence_in_place',`Initial setup: Removed ${silRes.count} silences in place (${silRes.removedSeconds.toFixed(1)}s)`,{count:silRes.count,seconds:silRes.removedSeconds,thresholdDb,keepGap});
+        project=silRes.project;changed(true);
+        summaryParts.push(L(`${silRes.count} silences cut`));
+      }
+    }else if(plan.removeSilenceMode==='single'&&C.isSingleTrackProject(project)){
+      ui($('progressTitle'),L('Initial setup (3/6): Removing silence…'));
+      ui($('progressDetail'),L('Shortening quiet silences…'));
+      const rawDb=Number($('silenceThresholdDb')?.value),rawGap=Number($('silenceKeepGap')?.value);
+      const thresholdDb=Number.isFinite(rawDb)&&rawDb>=-80&&rawDb<=-5?rawDb:-40;
+      const keepGap=Number.isFinite(rawGap)&&rawGap>=0&&rawGap<=10?rawGap:0.35;
+      const silRes=C.removeSingleTrackSilences(project,{thresholdDb,keepGap});
+      if(silRes.count>0){
+        checkpoint('remove_silence',`Initial setup: Removed ${silRes.count} silences (${silRes.removedSeconds.toFixed(1)}s)`,{count:silRes.count,seconds:silRes.removedSeconds,thresholdDb,keepGap});
+        project=silRes.project;changed(true);
+        summaryParts.push(L(`${silRes.count} silences cut`));
+      }
+    }
+
+    // Step 4: Collapse dead air (for sync-locked multi-track / stereo projects)
+    if(plan.collapseDeadAir&&C.isSyncLocked(project)){
+      ui($('progressTitle'),L('Initial setup (4/6): Collapsing dead air…'));
+      ui($('progressDetail'),L('Closing gaps where all speakers are silent…'));
+      const spans=C.findCollapsibleEditGaps(project);
+      if(spans.length>0){
+        const totalSec=spans.reduce((sum,s)=>sum+(s.end-s.start),0);
+        const collapsed=C.collapseSyncedRanges(project,spans);
+        checkpoint('collapse_dead_air',`Initial setup: Collapsed ${spans.length} dead-air gaps (${totalSec.toFixed(1)}s)`,{count:spans.length,seconds:totalSec});
+        project=collapsed;changed(true);
+        summaryParts.push(L(`${spans.length} dead-air collapsed`));
+      }
+    }
+  }catch(e){
+    fail(e,true);
+    finished();
+    return;
+  }
+  finished();
+
+  // Steps 5 & 6: Transcription + Mute high-confidence filler words
+  await runInitialSopTranscribeAndMute({summaryParts});
+}
 async function importAudio(){
   if(busy||arrangementBlocked())return;
+  const isFirstImport=!project.sources.length&&!project.clips.length;
   work('Importing audio');
+  let importedSources=null;
   try{
     const r=await native('importAudio');
     const sources=Array.isArray(r)?r:r.sources||[];
     if(!sources.length)return;
-    await ensureProjectDirForSources();
-    checkpoint('import','Imported '+sources.map(s=>s.name).join(', '),{sources:sources.map(s=>s.name)});
-    activeSource=sources[0].id;
-    const library=project.sources.concat(sources);
-    if(C.isSyncLocked(project)){
-      project={...project,sources:library};
-      changed(true);
-      toast(sources.length===1?'Imported to library. Add to an unlocked Music track if needed.':sources.length+' recordings imported to library.');
-      return;
+    importedSources=sources;
+    if(!isFirstImport){
+      await applyManualImportSources(sources);
     }
-    const tracks=tracksList();
-    let voice=tracks.find(t=>t.role==='speaker');
-    if(!voice){
-      voice={id:C.nextTrackId(tracks),name:'Voice',role:'speaker',color:C.DEFAULT_COLORS[0],muted:false,solo:false,gain:1,includeInExport:true};
-      project={...project,tracks:[voice,...tracks]};
-      renderedTracksSignature='';renderedLabelsSignature='';
-    }
-    const clips=project.clips.slice();
-    let start=clips.reduce((end,c)=>c.track===voice.id?Math.max(end,c.start+c.duration):end,0);
-    for(const source of sources){
-      clips.push({id:C.uid(),sourceId:source.id,sourceStart:0,duration:source.duration,start,track:voice.id});
-      start+=source.duration;
-    }
-    project={...project,sources:library,clips};activeTrack=voice.id;
-    setFitScale();changed(true);
-    toast(sources.length===1?'Recording imported. Ready to transcribe.':sources.length+' recordings imported.');
   }catch(e){fail(e);}finally{finished();}
+  if(importedSources&&isFirstImport){
+    openSopSetupDialog(importedSources);
+  }
 }
 function musicStartFor(trackId,duration,preferred=time){
   const existing=project.clips.filter(c=>c.track===trackId);
@@ -4058,7 +4377,7 @@ function loadProject(r){
     monitorState.clear();collapsedTracks.clear();selectedTracks.clear();cutActivityCache.clear();candidateCheckEpoch++;
     clearTimingNotice();
     clearTimeout(autoSaveTimer);saveEpoch++;savedMedia=null;
-    pendingHistoryEntry=null;lastSyncDetails=null;
+    pendingHistoryEntry=null;lastSyncDetails=null;pendingSopImport=null;pendingSopAfterModelInstall=null;
     project=loaded;projectDir=r.directory||null;
     isCloudProject=Boolean(r.isCloud);
     currentCloudSync=r.cloudSync||loaded.cloudSync||null;
@@ -4250,7 +4569,7 @@ async function saveCurrentProject(saveAs=false){
       if(projectDir)rememberSavedMedia(project,projectDir);
       autoSaveErrorNotified=false;
       lastSavedAt=formatClock(r.savedAt)||lastSavedAt;
-      pendingHistoryEntry=null;lastSyncDetails=null;
+      pendingHistoryEntry=null;lastSyncDetails=null;pendingSopImport=null;pendingSopAfterModelInstall=null;
       setDirty(false);
       toast('Project saved. Keep the original recordings in their current locations.');
     }
@@ -4338,23 +4657,45 @@ $('exportSubtitles').onclick=async()=>{
 $('transcribe').onclick=()=>transcribe();
 $('modelManage').onclick=()=>showModels();
 $('modelChoice').onchange=()=>{modelChoice=$('modelChoice').value;renderModelChoice();};
-$('modelDialog').onclose=()=>{pendingTranscribe=null;};
-$('modelCancel').onclick=()=>{pendingTranscribe=null;$('modelDialog').close();};
+$('modelDialog').onclose=()=>{pendingTranscribe=null;pendingSopAfterModelInstall=null;};
+$('modelCancel').onclick=()=>{pendingTranscribe=null;pendingSopAfterModelInstall=null;$('modelDialog').close();};
 $('toast').onclick=()=>{clearTimeout(toastTimer);$('toast').hidden=true;};
 $('modelInstall').onclick=async()=>{
   if(busy)return;
   const model=modelStatus?.models.find(m=>m.id===modelChoice);if(!model)return;
-  const sourceId=pendingTranscribe;pendingTranscribe=null;modelError='';$('modelError').hidden=true;$('modelDialog').close();
+  const sourceId=pendingTranscribe;const sopResume=pendingSopAfterModelInstall;
+  pendingTranscribe=null;pendingSopAfterModelInstall=null;modelError='';$('modelError').hidden=true;$('modelDialog').close();
   work(model.installed?'Selecting transcription model':'Downloading '+model.label,true);
   try{
     if(!model.installed)await native('installModel',{model:model.id});
     rememberModelStatus(await native('selectModel',{model:model.id}));finished();
+    if(sopResume){
+      await runInitialSopTranscribeAndMute({modelOverride:model.id,summaryParts:sopResume.summaryParts||[]});
+      return;
+    }
     const source=project.sources.find(s=>s.id===sourceId);
     if(source)await runTranscription(source,model.id);else toast(model.label+' selected. Your other downloaded models are kept.');
   }catch(e){
     if(!isCancelled(e)){modelError=e.message;if(isNative)native('modelStatus').then(rememberModelStatus).catch(()=>{});}
     fail(e,true);
   }finally{finished();}
+};
+if($('sopModeAuto'))$('sopModeAuto').onchange=updateSopSetupModeUI;
+if($('sopModeManual'))$('sopModeManual').onchange=updateSopSetupModeUI;
+if($('sopSetupCancel'))$('sopSetupCancel').onclick=()=>{pendingSopImport=null;$('sopSetupDialog')?.close?.();};
+if($('sopSetupDialog'))$('sopSetupDialog').onclose=()=>{pendingSopImport=null;};
+if($('sopSetupConfirm'))$('sopSetupConfirm').onclick=async()=>{
+  if(busy||!pendingSopImport)return;
+  const {sources,plan}=pendingSopImport;
+  const manual=Boolean($('sopModeManual')?.checked);
+  pendingSopImport=null;
+  $('sopSetupDialog')?.close?.();
+  if(manual){
+    work('Importing audio');
+    try{await applyManualImportSources(sources);}catch(e){fail(e);}finally{finished();}
+    return;
+  }
+  await runInitialImportSop(sources,plan);
 };
 $('cancelWork').onclick=()=>{native('cancelTranscription').catch(fail);ui($('progressDetail'),'Cancelling…');};
 $('search').oninput=()=>{clearSelection();renderTranscript();renderTimeline();};$('clearSearch').onclick=()=>{$('search').value='';renderTranscript();renderTimeline();};
@@ -7862,6 +8203,11 @@ function applyLanguage(language,initial=false){
  renderCloudSyncStatus();
  renderCloudSyncBanner();
  renderIPadLocalAudioBanner();
+ if($('sopSetupDialog')?.open&&pendingSopImport){
+   if($('sopSetupSummary'))$('sopSetupSummary').textContent=sopSummaryText(pendingSopImport.sources,pendingSopImport.plan);
+   if($('sopStepsList'))$('sopStepsList').innerHTML=sopStepDescriptions(pendingSopImport.plan).map(step=>`<li class="${step.skipped?'skipped':''}"><strong>${escape(step.title)}</strong><small>${escape(step.detail)}</small></li>`).join('');
+   updateSopSetupModeUI();
+ }
 }
 async function toggleLanguage(){
  if(languageChanging)return;languageChanging=true;
