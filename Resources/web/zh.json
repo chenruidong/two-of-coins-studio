@@ -973,5 +973,22 @@
   "Message from the developer": "开发者的愿望",
   "Please acknowledge Two of Coins Podcast for developing this app!": "请致谢两块钱播客开发了本应用！",
   "Do not show this again": "不再显示",
-  "Okay!": "好的！"
+  "Okay!": "好的！",
+  "Import separate speaker recordings, split one stereo file (Left/Right), or add a Zoom reference. Speaker tracks stay sync-locked during editing.": "导入分轨说话人录音、拆分单条立体声文件（左/右声道），或添加 Zoom 参考音频。编辑期间说话人轨道保持同步锁定。",
+  "⇄ Split stereo (L/R)": "⇄ 拆分立体声 (左/右)",
+  "Already aligned (skip sync)": "已对齐（跳过同步）",
+  "Split L/R": "拆分为左/右",
+  "Left ch": "左声道",
+  "Right ch": "右声道",
+  "Ch": "声道",
+  "Natively aligned": "原生已对齐",
+  "Start at 0.000 s": "从 0.000 秒开始",
+  "Add two or more separate speaker files, or split one stereo recording (Left/Right).": "请添加两条或更多分轨说话人音频，或拆分一条立体声录音（左/右声道）。",
+  "Already aligned — no sync needed.": "已对齐 — 无需同步分析。",
+  "Stereo file split into Left & Right speakers (already aligned).": "已将立体声拆分为左/右两位说话人轨道（原生对齐）。",
+  "Same duration detected — set to Already aligned (skip sync).": "检测到时长一致 — 已设为“已对齐（跳过同步）”。",
+  "Multi-speaker tracks locked (already aligned).": "多轨说话人已锁定（已对齐）。",
+  "Import split-stereo recording (L/R)": "导入立体声分声道录音（左/右）",
+  "This audio file is mono (1 channel) and cannot be split into left and right speaker tracks.": "该音频为单声道（1 声道），无法拆分为左/右声道说话人轨道。",
+  "This audio file does not contain channel {channel}.": "该音频文件不包含第 {channel} 声道。"
 }

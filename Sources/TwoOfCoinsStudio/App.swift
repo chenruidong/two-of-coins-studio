@@ -57,7 +57,7 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var documentTitle: String?
     private let saveQueue = DispatchQueue(label: "com.twoofcoins.studio.save", qos: .utility)
     private var saveGeneration: UInt64 = 0
-    private var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.8.9" }
+    private var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.9.0" }
     private static let hideExportAckDefaultsKey = "studio.hideExportAckPrompt"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -281,6 +281,8 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         do {
             switch action {
             case "importAudio": importAudio(id: id)
+            case "importSplitStereo": importSplitStereo(id: id)
+            case "splitStereoSource": splitStereoSource(id: id, payload: payload)
             case "cutActivity":
                 pendingOperations += 1
                 DispatchQueue.global(qos: .userInitiated).async {
@@ -381,6 +383,50 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                     self.resolve(id: id, result: ["sources": sources])
                 } catch { self.resolve(id: id, error: error) }
             }
+        }
+    }
+
+    private func importSplitStereo(id: Any) {
+        pendingOperations += 1
+        let panel = NSOpenPanel(); panel.title = StudioLanguage.text("Import split-stereo recording (L/R)")
+        panel.prompt = StudioLanguage.text("Import"); panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.audio, .movie]
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard let self = self else { return }
+            guard response == .OK, let url = panel.url else {
+                self.pendingOperations -= 1
+                self.resolve(id: id, result: ["cancelled": true, "sources": []])
+                return
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { DispatchQueue.main.async { self.pendingOperations -= 1 } }
+                do {
+                    let sources = try AudioEngine.inspectSplitStereo(url: url) { progress in
+                        self.emit("importProgress", ["name": url.lastPathComponent, "progress": progress])
+                    }
+                    self.resolve(id: id, result: ["sources": sources])
+                } catch { self.resolve(id: id, error: error) }
+            }
+        }
+    }
+
+    private func splitStereoSource(id: Any, payload: [String: Any]) {
+        guard let path = payload["path"] as? String, !path.isEmpty else {
+            resolve(id: id, error: StudioError.message("This audio source has no file path. Import the audio again."))
+            return
+        }
+        let displayName = payload["name"] as? String
+        let url = URL(fileURLWithPath: path)
+        pendingOperations += 1
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { DispatchQueue.main.async { self.pendingOperations -= 1 } }
+            do {
+                let sources = try AudioEngine.inspectSplitStereo(url: url, displayName: displayName) { progress in
+                    self.emit("importProgress", ["name": url.lastPathComponent, "progress": progress])
+                }
+                self.resolve(id: id, result: ["sources": sources])
+            } catch { self.resolve(id: id, error: error) }
         }
     }
 
@@ -789,6 +835,16 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             guard let id = source["id"] as? String, sourceDurations[id] == nil,
                   source["path"] is String, let duration = number(source["duration"]),
                   duration.isFinite, duration > 0 else { throw invalid("source media") }
+            if let chVal = source["channelIndex"] {
+                guard let ch = number(chVal), ch.isFinite, floor(ch) == ch, (0.0...31.0).contains(ch) else {
+                    throw invalid("source media")
+                }
+            }
+            if let srcChVal = source["sourceChannels"] {
+                guard let sc = number(srcChVal), sc.isFinite, floor(sc) == sc, (1.0...32.0).contains(sc) else {
+                    throw invalid("source media")
+                }
+            }
             sourceDurations[id] = duration
             if let value = source["words"] {
                 guard let words = value as? [[String: Any]] else { throw invalid("transcript data") }

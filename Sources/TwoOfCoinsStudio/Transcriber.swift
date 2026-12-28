@@ -151,8 +151,18 @@ final class Transcriber: NSObject, NativeTranscribing, URLSessionDataDelegate {
                       FileManager.default.isReadableFile(atPath: path) else {
                     completion(nil, error("The source audio is missing or unreadable. Import it again.")); return true
                 }
+                let channelIndex: Int?
+                if let rawCh = source["channelIndex"] as? NSNumber, CFGetTypeID(rawCh) != CFBooleanGetTypeID() {
+                    let val = rawCh.doubleValue
+                    guard val.isFinite, floor(val) == val, val >= 0, val <= 31 else {
+                        completion(nil, error("The source channel index is invalid.")); return true
+                    }
+                    channelIndex = Int(val)
+                } else {
+                    channelIndex = nil
+                }
                 guard let op = begin(model: model, isDownload: false, completion) else { return true }
-                worker.async { [weak self] in self?.transcribe(path: path, sourceID: sourceID, operation: op) }
+                worker.async { [weak self] in self?.transcribe(path: path, sourceID: sourceID, channelIndex: channelIndex, operation: op) }
             } catch { completion(nil, error) }
         case "cancelTranscription":
             lock.lock()
@@ -499,7 +509,7 @@ final class Transcriber: NSObject, NativeTranscribing, URLSessionDataDelegate {
         finish(op, nil, finalError)
     }
 
-    private func transcribe(path: String, sourceID: String, operation op: Operation) {
+    private func transcribe(path: String, sourceID: String, channelIndex: Int? = nil, operation op: Operation) {
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent("PodcastStudio-\(op.id.uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: temp) }
         do {
@@ -511,7 +521,7 @@ final class Transcriber: NSObject, NativeTranscribing, URLSessionDataDelegate {
             }
             try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
             let wav = temp.appendingPathComponent("audio.wav")
-            let duration = try prepareAudio(URL(fileURLWithPath: path), to: wav, operation: op, sourceID: sourceID)
+            let duration = try prepareAudio(URL(fileURLWithPath: path), to: wav, channelIndex: channelIndex, operation: op, sourceID: sourceID)
             try checkCancellation(op)
             let output = temp.appendingPathComponent("transcript")
             let process = Process()
@@ -562,8 +572,8 @@ final class Transcriber: NSObject, NativeTranscribing, URLSessionDataDelegate {
     }
 
     /// Streamed conversion avoids loading hour-long podcast PCM into memory.
-    private func prepareAudio(_ source: URL, to destination: URL, operation op: Operation, sourceID: String) throws -> Double {
-        try TranscriptionAudio.prepare(source, to: destination, checkCancellation: { try self.checkCancellation(op) }) { percent in
+    private func prepareAudio(_ source: URL, to destination: URL, channelIndex: Int? = nil, operation op: Operation, sourceID: String) throws -> Double {
+        try TranscriptionAudio.prepare(source, to: destination, channelIndex: channelIndex, checkCancellation: { try self.checkCancellation(op) }) { percent in
             self.emit("transcriptionProgress", ["sourceId": sourceID, "phase": "preparing", "progress": Double(percent) / 100,
                                                "message": "Preparing audio… \(percent)%"])
         }
@@ -574,13 +584,28 @@ enum TranscriptionAudio {
     private static func error(_ message: String) -> NSError {
         NSError(domain: "PodcastStudio.Transcription", code: 4, userInfo: [NSLocalizedDescriptionKey: message])
     }
-    static func prepare(_ source: URL, to destination: URL, checkCancellation: () throws -> Void,
+    static func prepare(_ source: URL, to destination: URL, channelIndex: Int? = nil, checkCancellation: () throws -> Void,
                         progress: (Int) -> Void) throws -> Double {
         let input = try AVAudioFile(forReading: source)
         let duration = Double(input.length) / input.processingFormat.sampleRate
         guard duration.isFinite, duration > 0 else { throw error("The audio file has no playable samples.") }
+        let inChannels = Int(input.processingFormat.channelCount)
+        if let chIdx = channelIndex {
+            guard chIdx >= 0 && chIdx < inChannels else {
+                throw error("This audio file does not contain channel \(chIdx + 1).")
+            }
+        }
+        let converterInputFormat: AVAudioFormat
+        if channelIndex != nil && inChannels > 1 {
+            guard let monoFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: input.processingFormat.sampleRate, channels: 1, interleaved: false) else {
+                throw error("This audio format cannot be converted for transcription.")
+            }
+            converterInputFormat = monoFmt
+        } else {
+            converterInputFormat = input.processingFormat
+        }
         guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false),
-              let converter = AVAudioConverter(from: input.processingFormat, to: format),
+              let converter = AVAudioConverter(from: converterInputFormat, to: format),
               let outBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 32768) else {
             throw error("This audio format cannot be converted for transcription.")
         }
@@ -601,6 +626,20 @@ enum TranscriptionAudio {
                 }
                 do { try input.read(into: buffer, frameCount: frames) }
                 catch { sourceError = error; status.pointee = .endOfStream; return nil }
+                if let chIdx = channelIndex, inChannels > 1 {
+                    guard let mono = AVAudioPCMBuffer(pcmFormat: converterInputFormat, frameCapacity: buffer.frameLength),
+                          let srcChannels = buffer.floatChannelData,
+                          let dstChannels = mono.floatChannelData else {
+                        sourceError = error("Could not extract the selected speaker channel.")
+                        status.pointee = .endOfStream; return nil
+                    }
+                    mono.frameLength = buffer.frameLength
+                    let copyCount = Int(buffer.frameLength)
+                    if copyCount > 0 {
+                        memcpy(dstChannels[0], srcChannels[chIdx], copyCount * MemoryLayout<Float>.size)
+                    }
+                    status.pointee = .haveData; return mono
+                }
                 status.pointee = .haveData; return buffer
             }
             if let sourceError { throw sourceError }

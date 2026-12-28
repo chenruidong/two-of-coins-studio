@@ -531,11 +531,11 @@ test('v3.8.2 Compact peaksU16 bridge payload decodes cleanly to Float32Array and
 });
 
 test('Version bump & i18n: all version locations updated to 3.8.x and new UI strings translated', () => {
-  assert.match(infoPlist, /<key>CFBundleShortVersionString<\/key><string>3\.8\.\d+<\/string>/);
-  assert.match(buildAppSh, /VERSION="\$\{PODCAST_VERSION:-3\.8\.\d+\}"/);
-  assert.match(packageDmgSh, /VERSION="\$\{PODCAST_VERSION:-3\.8\.\d+\}"/);
-  assert.match(appSwift, /"3\.8\.\d+"/);
-  assert.match(projectStoreSwift, /studioVersion = "3\.8\.\d+"/);
+  assert.match(infoPlist, /<key>CFBundleShortVersionString<\/key><string>3\.(?:8|9)\.\d+<\/string>/);
+  assert.match(buildAppSh, /VERSION="\$\{PODCAST_VERSION:-3\.(?:8|9)\.\d+\}"/);
+  assert.match(packageDmgSh, /VERSION="\$\{PODCAST_VERSION:-3\.(?:8|9)\.\d+\}"/);
+  assert.match(appSwift, /"3\.(?:8|9)\.\d+"/);
+  assert.match(projectStoreSwift, /studioVersion = "3\.(?:8|9)\.\d+"/);
   assert.match(indexHtml, /data-i18n="Mute all matches"/);
   assert.match(indexHtml, /data-i18n="Unmute selected muted segment"/);
   i18n.setLanguage('zh');

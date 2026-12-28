@@ -23,7 +23,16 @@ import AVFoundation
             let windows = result["windows"] as! [[String: Any]], samples = windows[0]["rms"] as! [Double]
             assert(samples[99] == 0 && samples[100] > 0.13 && samples[139] > 0.13 && samples[140] == 0)
             assert(windows.count == 2 && windows[0]["step"] as! Double == 0.01)
-            if mode == "right-only" { try testSplice(url) }
+            if mode == "right-only" {
+                try testSplice(url)
+                // Channel-isolated cut activity: Left channel (0) is digital silence, Right channel (1) has the tone
+                let ch0 = try CutActivity.analyze(payload: ["path": url.path, "channelIndex": 0, "ranges": [["start": 1.0, "end": 1.4]]])
+                let ch0Rms = ((ch0["windows"] as! [[String: Any]])[0]["rms"] as! [Double])
+                assert((ch0Rms.max() ?? 1) == 0, "Left channel should be silent on right-only stereo file")
+                let ch1 = try CutActivity.analyze(payload: ["path": url.path, "channelIndex": 1, "ranges": [["start": 1.0, "end": 1.4]]])
+                let ch1Rms = ((ch1["windows"] as! [[String: Any]])[0]["rms"] as! [Double])
+                assert(ch1Rms[100] > 0.13 && ch1Rms[139] > 0.13, "Right channel should retain tone activity")
+            }
             for bad in [["start": -1.0, "end": 1.0], ["start": 1.0, "end": 1.0], ["start": 0.0, "end": 5.0], ["start": Double.nan, "end": 1.0]] {
                 do { _ = try CutActivity.analyze(payload: ["path": url.path, "ranges": [bad]]); fatalError("Invalid source timing accepted") }
                 catch { }

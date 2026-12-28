@@ -4,7 +4,7 @@ import Foundation
 /// ~/two-of-coins-studio/projects/<project_slug>/ without copying raw audio files.
 enum ProjectStore {
     static let schemaVersion = "3.1.0"
-    static let studioVersion = "3.8.9"
+    static let studioVersion = "3.9.0"
 
     static var baseDirectory: URL {
         if let override = ProcessInfo.processInfo.environment["TWOOFCOINS_PROJECTS_DIR"], !override.isEmpty {
@@ -324,6 +324,9 @@ enum ProjectStore {
         let expectedSize = (source["fileSize"] as? NSNumber)?.int64Value
         let rawPath = source["path"] as? String
         let fileName: String = {
+            if source["channelIndex"] != nil, let rawPath, !rawPath.isEmpty {
+                return URL(fileURLWithPath: rawPath).lastPathComponent
+            }
             if let name = source["name"] as? String, !name.isEmpty { return name }
             if let rawPath, !rawPath.isEmpty { return URL(fileURLWithPath: rawPath).lastPathComponent }
             return ""
@@ -413,6 +416,9 @@ enum ProjectStore {
             return !fm.fileExists(atPath: path)
         }
 
+        let missingUniquePaths = Set(missingSources.compactMap { ($0["path"] as? String).flatMap { $0.isEmpty ? nil : $0 } })
+        let allMissingShareSingleFile = !missingSources.isEmpty && (missingSources.count == 1 || missingUniquePaths.count == 1)
+
         var resolvedById = [String: [String: Any]]()
         var remainingMissing = [String]()
         var remainingMissingIds = [String]()
@@ -423,15 +429,19 @@ enum ProjectStore {
             if let rawPath, fm.fileExists(atPath: rawPath) { continue }
 
             let expectedSize = (src["fileSize"] as? NSNumber)?.int64Value
-            let targetName = (src["name"] as? String) ?? rawPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? ""
+            let rawBaseName = rawPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? ""
+            let displayName = (src["name"] as? String) ?? ""
+            let targetName = (src["channelIndex"] != nil && !rawBaseName.isEmpty) ? rawBaseName : (!displayName.isEmpty ? displayName : rawBaseName)
             let targetNFC = targetName.precomposedStringWithCanonicalMapping
+            let altNFC = rawBaseName.precomposedStringWithCanonicalMapping
 
             var matchedPath: String?
             // 1. Check explicitly selected files first
             if !selectedFiles.isEmpty {
                 var fallbackFile: URL?
                 for f in selectedFiles {
-                    if f.lastPathComponent.precomposedStringWithCanonicalMapping == targetNFC {
+                    let fNFC = f.lastPathComponent.precomposedStringWithCanonicalMapping
+                    if fNFC == targetNFC || (!altNFC.isEmpty && fNFC == altNFC) {
                         let size = (try? fm.attributesOfItem(atPath: f.path)[.size] as? NSNumber)?.int64Value
                         if expectedSize == nil || size == expectedSize {
                             matchedPath = f.path
@@ -443,7 +453,7 @@ enum ProjectStore {
                 if matchedPath == nil, let fallbackFile {
                     matchedPath = fallbackFile.path
                 }
-                if matchedPath == nil, missingSources.count == 1, selectedFiles.count == 1 {
+                if matchedPath == nil, allMissingShareSingleFile, selectedFiles.count == 1 {
                     matchedPath = selectedFiles[0].path
                 }
             }
@@ -464,11 +474,12 @@ enum ProjectStore {
                 }
                 let existingPeaks = src["peaks"] as? [Any]
                 if existingPeaks == nil || existingPeaks!.isEmpty {
+                    let channelIndex = (src["channelIndex"] as? NSNumber)?.intValue
                     if let directory,
                        let pDoc = readJSON(at: directory.appendingPathComponent("cache/peaks/\(sid).json")),
                        let cachedPeaks = pDoc["peaks"] as? [Any], !cachedPeaks.isEmpty {
                         entry["peaks"] = cachedPeaks
-                    } else if let inspected = try? AudioEngine.inspect(url: URL(fileURLWithPath: matchedPath)),
+                    } else if let inspected = try? AudioEngine.inspect(url: URL(fileURLWithPath: matchedPath), channelIndex: channelIndex),
                               let regenerated = inspected["peaks"] as? [Any], !regenerated.isEmpty {
                         entry["peaks"] = regenerated
                         if let directory {
@@ -566,6 +577,8 @@ enum ProjectStore {
             ]
             if let sr = source["sampleRate"] { ptr["sampleRate"] = sr }
             if let ch = source["channels"] { ptr["channels"] = ch }
+            if let chIdx = source["channelIndex"] { ptr["channelIndex"] = chIdx }
+            if let srcCh = source["sourceChannels"] { ptr["sourceChannels"] = srcCh }
             if let model = source["transcriptionModel"] { ptr["transcriptionModel"] = model }
             if let attrs = try? fm.attributesOfItem(atPath: sourcePath) {
                 if let size = attrs[.size] as? NSNumber { ptr["fileSize"] = size }
@@ -1372,9 +1385,10 @@ enum ProjectStore {
 
                 // Peaks cache or regeneration from original file
                 let pURL = dir.appendingPathComponent("cache/peaks/\(sid).json")
+                let channelIndex = (src["channelIndex"] as? NSNumber)?.intValue
                 if let peaks = readPeaksArray(at: pURL), !peaks.isEmpty {
                     src["peaks"] = peaks
-                } else if exists, let path = resolvedPath, let inspected = try? AudioEngine.inspect(url: URL(fileURLWithPath: path)),
+                } else if exists, let path = resolvedPath, let inspected = try? AudioEngine.inspect(url: URL(fileURLWithPath: path), channelIndex: channelIndex),
                           let regenerated = inspected["peaks"] as? [Any] {
                     src["peaks"] = regenerated
                     try? writeJSON(["sourceId": sid, "duration": src["duration"] ?? 0, "peaks": regenerated], to: pURL)

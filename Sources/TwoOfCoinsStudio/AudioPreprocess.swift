@@ -12,6 +12,15 @@ enum AudioPreprocess {
         let name: String
         let path: String
         let role: String
+        let channelIndex: Int?
+
+        init(id: String, name: String, path: String, role: String, channelIndex: Int? = nil) {
+            self.id = id
+            self.name = name
+            self.path = path
+            self.role = role
+            self.channelIndex = channelIndex
+        }
     }
 
     struct Options {
@@ -93,6 +102,8 @@ enum AudioPreprocess {
     private struct AnalysisResult {
         let sampleRate: Double
         let channels: Int
+        let sourceChannels: Int
+        let channelIndex: Int?
         let totalFrames: Int64
         let duration: Double
         let fftSize: Int
@@ -126,7 +137,17 @@ enum AudioPreprocess {
             }
             let name = (item["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? URL(fileURLWithPath: path).lastPathComponent
             let role = (item["role"] as? String) ?? "speaker"
-            return SourceInput(id: id, name: name, path: path, role: role)
+            let channelIndex: Int?
+            if let rawCh = item["channelIndex"] as? NSNumber, CFGetTypeID(rawCh) != CFBooleanGetTypeID() {
+                let val = rawCh.doubleValue
+                guard val.isFinite, floor(val) == val, val >= 0, val <= 31 else {
+                    throw StudioError.message("A source has an invalid channel index.")
+                }
+                channelIndex = Int(val)
+            } else {
+                channelIndex = nil
+            }
+            return SourceInput(id: id, name: name, path: path, role: role, channelIndex: channelIndex)
         }
 
         let totalSteps = Double(sources.count * 2)
@@ -136,7 +157,7 @@ enum AudioPreprocess {
         for (index, src) in sources.enumerated() {
             progress?("Analyzing \(src.name)…", Double(index) / totalSteps)
             let url = URL(fileURLWithPath: src.path)
-            analyses.append(try analyzeSource(url: url, options: options))
+            analyses.append(try analyzeSource(url: url, channelIndex: src.channelIndex, options: options))
         }
 
         var results = [[String: Any]]()
@@ -183,7 +204,7 @@ enum AudioPreprocess {
 
     // MARK: - Pass 1: Streaming Noise Spectrum & Gated Speech Loudness
 
-    private static func analyzeSource(url: URL, options: Options) throws -> AnalysisResult {
+    private static func analyzeSource(url: URL, channelIndex: Int? = nil, options: Options) throws -> AnalysisResult {
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw StudioError.message("Audio file not found: \(url.path)")
         }
@@ -249,7 +270,12 @@ enum AudioPreprocess {
                   let description = CMSampleBufferGetFormatDescription(sample),
                   let format = CMAudioFormatDescriptionGetStreamBasicDescription(description) else { continue }
             if hpf == nil {
-                try initFormat(sr: format.pointee.mSampleRate, ch: Int(format.pointee.mChannelsPerFrame))
+                let fileCh = Int(format.pointee.mChannelsPerFrame)
+                if let chIdx = channelIndex, chIdx < 0 || chIdx >= fileCh {
+                    reader.cancelReading()
+                    throw StudioError.message("This audio file does not contain channel \(chIdx + 1).")
+                }
+                try initFormat(sr: format.pointee.mSampleRate, ch: fileCh)
             }
             let ch = channels
             let frames = CMSampleBufferGetNumSamples(sample)
@@ -263,12 +289,18 @@ enum AudioPreprocess {
 
             pointer.withMemoryRebound(to: Float.self, capacity: totalLength / 4) { samples in
                 for f in 0..<safeFrames {
-                    var mono: Float = 0
-                    for c in 0..<ch {
-                        let s = samples[f * ch + c]
-                        mono += s.isFinite ? s : 0
+                    let mono: Float
+                    if let chIdx = channelIndex {
+                        let s = samples[f * ch + chIdx]
+                        mono = s.isFinite ? s : 0
+                    } else {
+                        var sum: Float = 0
+                        for c in 0..<ch {
+                            let s = samples[f * ch + c]
+                            sum += s.isFinite ? s : 0
+                        }
+                        mono = sum / Float(ch)
                     }
-                    mono /= Float(ch)
                     let filtered = hpf!.process(mono)
                     let d = Double(filtered)
                     blockSumSq += d * d
@@ -350,7 +382,9 @@ enum AudioPreprocess {
 
         return AnalysisResult(
             sampleRate: sampleRate,
-            channels: channels,
+            channels: channelIndex == nil ? channels : 1,
+            sourceChannels: channels,
+            channelIndex: channelIndex,
             totalFrames: totalFrames,
             duration: duration,
             fftSize: fftSize,
@@ -511,6 +545,7 @@ enum AudioPreprocess {
                 }
             }
 
+            let fileCh = analysis.sourceChannels
             while let sample = output.copyNextSampleBuffer() {
                 guard let block = CMSampleBufferGetDataBuffer(sample) else { continue }
                 let frames = CMSampleBufferGetNumSamples(sample)
@@ -518,14 +553,23 @@ enum AudioPreprocess {
                 var totalLength = 0
                 guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLength, dataPointerOut: &pointer) == kCMBlockBufferNoErr,
                       let pointer else { continue }
-                let safeFrames = min(frames, totalLength / 4 / max(1, ch))
+                let safeFrames = min(frames, totalLength / 4 / max(1, fileCh))
                 pointer.withMemoryRebound(to: Float.self, capacity: totalLength / 4) { samples in
-                    for f in 0..<safeFrames {
-                        for c in 0..<ch {
-                            let s = samples[f * ch + c]
+                    if let chIdx = analysis.channelIndex {
+                        for f in 0..<safeFrames {
+                            let s = samples[f * fileCh + chIdx]
                             let clean = s.isFinite ? s : 0
-                            let filtered = (options.denoise && options.highPassHz > 0) ? hpfs[c].process(clean) : clean
-                            inQueues[c].append(filtered)
+                            let filtered = (options.denoise && options.highPassHz > 0) ? hpfs[0].process(clean) : clean
+                            inQueues[0].append(filtered)
+                        }
+                    } else {
+                        for f in 0..<safeFrames {
+                            for c in 0..<ch {
+                                let s = samples[f * fileCh + c]
+                                let clean = s.isFinite ? s : 0
+                                let filtered = (options.denoise && options.highPassHz > 0) ? hpfs[c].process(clean) : clean
+                                inQueues[c].append(filtered)
+                            }
                         }
                     }
                 }

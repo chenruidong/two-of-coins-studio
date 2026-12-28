@@ -384,6 +384,56 @@ import Foundation
         let fragLoaded = try ProjectStore.load(url: fragDir)
         assert((fragLoaded["historyCount"] as? Int) == 3 && (fragLoaded["history"] as? [[String: Any]])?.count == 3)
 
-        print("PASS: ProjectStore directory structure, renamed manifests, relative/parent path resolution, relinking, Save As safety, cloud transcript warnings, stale processedPath self-healing, sub-sample sliver sanitization, fragmented history compaction, recent list, and legacy load.")
+        // 10. Split-stereo project persists channelIndex/sourceChannels, regenerates per-channel peaks, and relinks both channels from one file
+        let stereoDir = root.appendingPathComponent("stereo-media", isDirectory: true)
+        try FileManager.default.createDirectory(at: stereoDir, withIntermediateDirectories: true)
+        let stereoFileURL = stereoDir.appendingPathComponent("dual_hosts.wav")
+        let stereoSR = 48_000
+        var stereoWav = AudioEngine.wavHeader(dataSize: UInt32(stereoSR * 2 * 4), sampleRate: UInt32(stereoSR), channels: 2)
+        for frame in 0..<(stereoSR * 2) {
+            var lLE: Int16 = (frame < stereoSR ? Int16(sin(Double(frame) / Double(stereoSR) * 440 * 2 * .pi) * 10_000) : 0).littleEndian
+            var rLE: Int16 = (frame >= stereoSR ? Int16(sin(Double(frame) / Double(stereoSR) * 880 * 2 * .pi) * 10_000) : 0).littleEndian
+            withUnsafeBytes(of: &lLE) { stereoWav.append(contentsOf: $0) }
+            withUnsafeBytes(of: &rLE) { stereoWav.append(contentsOf: $0) }
+        }
+        try stereoWav.write(to: stereoFileURL)
+        let splitSources = try AudioEngine.inspectSplitStereo(url: stereoFileURL)
+        let stereoProjDir = root.appendingPathComponent("stereo-proj", isDirectory: true)
+        let stereoProj: [String: Any] = [
+            "version": 2, "name": "Stereo Show", "mode": "multispeaker",
+            "sync": ["locked": true, "method": "aligned"],
+            "tracks": [
+                ["id": 0, "name": "Host L", "role": "speaker", "sourceId": splitSources[0]["id"]!, "syncOffset": 0.0, "syncMethod": "aligned"],
+                ["id": 1, "name": "Host R", "role": "speaker", "sourceId": splitSources[1]["id"]!, "syncOffset": 0.0, "syncMethod": "aligned"]
+            ],
+            "sources": splitSources,
+            "clips": [
+                ["id": "cL", "sourceId": splitSources[0]["id"]!, "sourceStart": 0.0, "duration": 2.0, "start": 0.0, "track": 0],
+                ["id": "cR", "sourceId": splitSources[1]["id"]!, "sourceStart": 0.0, "duration": 2.0, "start": 0.0, "track": 1]
+            ]
+        ]
+        _ = try ProjectStore.save(project: stereoProj, to: stereoProjDir)
+        // Delete cached peaks so load regenerates per-channel peaks from stereoFileURL
+        try? FileManager.default.removeItem(at: stereoProjDir.appendingPathComponent("cache/peaks/\(splitSources[0]["id"]!).json"))
+        try? FileManager.default.removeItem(at: stereoProjDir.appendingPathComponent("cache/peaks/\(splitSources[1]["id"]!).json"))
+        let stereoLoaded = try ProjectStore.load(url: stereoProjDir)
+        let stereoLoadedProj = stereoLoaded["project"] as! [String: Any]
+        let stereoLoadedSources = stereoLoadedProj["sources"] as! [[String: Any]]
+        assert(stereoLoadedSources.count == 2)
+        assert((stereoLoadedSources[0]["channelIndex"] as? Int) == 0 && (stereoLoadedSources[1]["channelIndex"] as? Int) == 1)
+        assert((stereoLoadedSources[0]["sourceChannels"] as? Int) == 2 && (stereoLoadedSources[1]["sourceChannels"] as? Int) == 2)
+        let regenL = stereoLoadedSources[0]["peaks"] as! [Double]
+        let regenR = stereoLoadedSources[1]["peaks"] as! [Double]
+        assert((regenL[10..<90].max() ?? 0) > 0.2 && (regenL[110..<190].max() ?? 1) < 0.001, "Regenerated Left peaks must stay isolated")
+        assert((regenR[10..<90].max() ?? 1) < 0.001 && (regenR[110..<190].max() ?? 0) > 0.2, "Regenerated Right peaks must stay isolated")
+        // Relocate stereo file to a renamed path and verify one selection relinks BOTH L and R sources
+        let relocatedDir = root.appendingPathComponent("relocated-stereo", isDirectory: true)
+        try FileManager.default.createDirectory(at: relocatedDir, withIntermediateDirectories: true)
+        let movedStereoURL = relocatedDir.appendingPathComponent("dual_hosts_renamed.wav")
+        try FileManager.default.moveItem(at: stereoFileURL, to: movedStereoURL)
+        let stereoRelinkRes = ProjectStore.relinkSources(sources: stereoLoadedSources, in: stereoProjDir, selectedURLs: [movedStereoURL])
+        assert((stereoRelinkRes["relinkedCount"] as? Int) == 2, "Selecting one stereo file must relink both L and R sources")
+
+        print("PASS: ProjectStore directory structure, renamed manifests, relative/parent path resolution, relinking, Save As safety, cloud transcript warnings, stale processedPath self-healing, sub-sample sliver sanitization, fragmented history compaction, recent list, legacy load, and split-stereo persistence/relink.")
     }
 }

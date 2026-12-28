@@ -599,11 +599,19 @@ function renderMissingMediaBanner(){
   const btn=$('relinkAudioBtn');
   if(btn)btn.disabled=busy||!project.sources.length;
 }
+function sourceChannelLabel(s){
+  if(Number.isInteger(s?.channelIndex)){
+    if(s.channelIndex===0)return L('Left ch');
+    if(s.channelIndex===1)return L('Right ch');
+    return `${L('Ch')} ${s.channelIndex+1}`;
+  }
+  return L(s?.channels===1?'Mono':'Stereo');
+}
 function renderSources(){
   ui($('sourceCount'),project.sources.length);
   renderMissingMediaBanner();
   const multi=C.isMultiSpeaker(project),voiceTrack=tracksList().find(t=>t.role==='speaker'),musicTrack=tracksList().find(t=>t.role==='music');
-  $('sources').innerHTML=project.sources.map(s=>`<div class="source ${activeSource===s.id?'selected':''}${missingSourceIds.has(s.id)?' missing':''}" data-source="${escape(s.id)}"><div class="source-top"><span class="source-symbol">≋</span><div class="source-name"><b title="${escape(s.name)}">${escape(s.name)}</b><small>${fmt(s.duration)} · ${L(s.channels===1?'Mono':'Stereo')}</small></div></div><div class="source-controls">${multi?`<button data-add="${musicTrack?musicTrack.id:'music'}">${L('＋ Music')}</button>`:`<button data-add="${voiceTrack?voiceTrack.id:'voice'}">${L('＋ Voice')}</button><button data-add="${musicTrack?musicTrack.id:'music'}">${L('＋ Music')}</button>`}<button data-transcribe title="${escape(L('Transcribe this recording'))}">文</button></div>${missingSourceIds.has(s.id)?'<div class="source-missing">'+L('⚠ Audio file missing')+'</div>':''}${s.words?.length?'<div class="source-transcribed">'+L('✓ Transcript ready')+'</div>':''}</div>`).join('');
+  $('sources').innerHTML=project.sources.map(s=>`<div class="source ${activeSource===s.id?'selected':''}${missingSourceIds.has(s.id)?' missing':''}" data-source="${escape(s.id)}"><div class="source-top"><span class="source-symbol">≋</span><div class="source-name"><b title="${escape(s.name)}">${escape(s.name)}</b><small>${fmt(s.duration)} · ${escape(sourceChannelLabel(s))}</small></div></div><div class="source-controls">${multi?`<button data-add="${musicTrack?musicTrack.id:'music'}">${L('＋ Music')}</button>`:`<button data-add="${voiceTrack?voiceTrack.id:'voice'}">${L('＋ Voice')}</button><button data-add="${musicTrack?musicTrack.id:'music'}">${L('＋ Music')}</button>`}<button data-transcribe title="${escape(L('Transcribe this recording'))}">文</button></div>${missingSourceIds.has(s.id)?'<div class="source-missing">'+L('⚠ Audio file missing')+'</div>':''}${s.words?.length?'<div class="source-transcribed">'+L('✓ Transcript ready')+'</div>':''}</div>`).join('');
 }
 function laneY(track){return laneMetrics(track).top;}
 // Studio edits replace the clips array. Keep spatial data private to this UI
@@ -747,7 +755,7 @@ let bulkCandidateKeys=new Set(),keptMatchKeys=new Set(),keptMatchReasons=new Map
 let cutActivityCache=new Map(),pendingActivityJobs=[],candidateCheckScheduled=false,candidateCheckEpoch=0;
 const transcriptNodes=new Map(),captionNodes=new Map(),captionBands=new Map();
 let highlightedKeys=new Set(),playingKeys=new Set();
-function activityCacheKey(sr){return `${sr.source.path}\0${sr.start.toFixed(6)}\0${sr.end.toFixed(6)}`;}
+function activityCacheKey(sr){const ch=Number.isInteger(sr?.source?.channelIndex)?sr.source.channelIndex:'';return `${sr.source.path}\0${ch}\0${sr.start.toFixed(6)}\0${sr.end.toFixed(6)}`;}
 function rememberActivityVerdict(sr,verdict){
   if(!sr||!verdict)return;
   if(cutActivityCache.size>10000)cutActivityCache.clear();
@@ -2133,17 +2141,19 @@ async function verifyBulkCandidates(){
     if(seen.has(key)||cutActivityCache.has(key))continue;
     seen.add(key);
     const path=job.sourceRange.source.path;
-    if(!groups.has(path))groups.set(path,[]);
-    groups.get(path).push(job.sourceRange);
+    const ch=Number.isInteger(job.sourceRange.source.channelIndex)?job.sourceRange.source.channelIndex:null;
+    const groupKey=`${path}\0${ch??''}`;
+    if(!groups.has(groupKey))groups.set(groupKey,{path,channelIndex:ch,list:[]});
+    groups.get(groupKey).list.push(job.sourceRange);
   }
   if(!groups.size)return;
   let anyRejected=false;
   try{
-    for(const [path,list] of groups){
+    for(const {path,channelIndex,list} of groups.values()){
       for(let offset=0;offset<list.length;offset+=64){
         if(epoch!==candidateCheckEpoch||busy||transcriptRevision!==startRevision)return;
         const batch=list.slice(offset,offset+64);
-        const result=await native('cutActivity',{path,ranges:batch.map(sr=>({start:sr.start,end:sr.end}))});
+        const result=await native('cutActivity',{path,...(channelIndex!==null?{channelIndex}:{}),ranges:batch.map(sr=>({start:sr.start,end:sr.end}))});
         if(epoch!==candidateCheckEpoch||busy||transcriptRevision!==startRevision)return;
         if(!Array.isArray(result?.windows)||result.windows.length!==batch.length)return;
         batch.forEach((sr,i)=>{
@@ -2444,9 +2454,9 @@ async function checkTextProposalsFor(targetProject,proposals){
     }
     for(const range of proposal.ranges)jobs.push({index,sourceRange:T.sourceRange(targetProject,range)});
   }
-  for(const job of jobs){if(!job.sourceRange){rejected.set(job.index,'Could not map this word to its original recording.');continue;}const path=job.sourceRange.source.path;if(!groups.has(path))groups.set(path,[]);groups.get(path).push(job);}
-  for(const [path,list] of groups)for(let offset=0;offset<list.length;offset+=64){
-    const batch=list.slice(offset,offset+64),result=await native('cutActivity',{path,ranges:batch.map(j=>({start:j.sourceRange.start,end:j.sourceRange.end}))});
+  for(const job of jobs){if(!job.sourceRange){rejected.set(job.index,'Could not map this word to its original recording.');continue;}const path=job.sourceRange.source.path;const ch=Number.isInteger(job.sourceRange.source.channelIndex)?job.sourceRange.source.channelIndex:null;const groupKey=`${path}\0${ch??''}`;if(!groups.has(groupKey))groups.set(groupKey,{path,channelIndex:ch,list:[]});groups.get(groupKey).list.push(job);}
+  for(const {path,channelIndex,list} of groups.values())for(let offset=0;offset<list.length;offset+=64){
+    const batch=list.slice(offset,offset+64),result=await native('cutActivity',{path,...(channelIndex!==null?{channelIndex}:{}),ranges:batch.map(j=>({start:j.sourceRange.start,end:j.sourceRange.end}))});
     if(!Array.isArray(result.windows)||result.windows.length!==batch.length)throw Error(L('Could not verify cut timing. No text cuts were applied.'));
     batch.forEach((job,i)=>{const verdict=T.assess(result.windows[i],job.sourceRange.start,job.sourceRange.end);rememberActivityVerdict(job.sourceRange,verdict);if(!verdict.ok)rejected.set(job.index,verdict.reason);});
   }
@@ -2986,7 +2996,7 @@ async function transcribe(sourceId){
 async function runTranscription(s,model=modelStatus?.model,suffix=''){
   work('Transcribing '+s.name+suffix,true);
   try{
-    const r=await native('transcribe',{model,source:{id:s.id,name:s.name,path:s.path,duration:s.duration}});
+    const r=await native('transcribe',{model,source:{id:s.id,name:s.name,path:s.path,duration:s.duration,...(Number.isInteger(s.channelIndex)?{channelIndex:s.channelIndex}:{})}});
     const result=r.words||[];
     if(!result.length){toast('No speech was detected in this recording.');return;}
     const updated={...s,words:result.map((w,i)=>({...w,id:w.id||String(i)})),transcriptionModel:r.model};
@@ -3445,17 +3455,39 @@ $('applyEffects').onclick=()=>{if(busy||arrangementBlocked())return;const c=clip
 for(const key of ['fadeIn','fadeOut']){$(key).onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();$('applyEffects').onclick();}};}
 $('applyPosition').onclick=()=>{if(busy||arrangementBlocked())return;const c=clipById(selectedClip),v=Number($('clipStart').value);if(c&&Number.isFinite(v)&&v>=0){try{commitClips(C.moveClip(project.clips,c.id,v,activeTrack,syncEditOptions()));}catch(e){fail(e);}}};
 // Multi-speaker setup & synchronization workflow
+function buildAlignedResults(speakers){
+  return {
+    method:'aligned',
+    alignments:speakers.map(sp=>({
+      sourceId:sp.source.id,
+      name:sp.name,
+      syncOffset:0,
+      confidence:1,
+      ...(Number.isInteger(sp.source.channelIndex)?{channelIndex:sp.source.channelIndex}:{})
+    }))
+  };
+}
 function renderMultiSpeakerDialog(){
   const hasRef=!!msDraft.reference;
   const zoomRadio=document.querySelector('input[name="syncMethod"][value="zoom"]');
   if(zoomRadio)zoomRadio.disabled=!hasRef;
   if(!hasRef&&msDraft.method==='zoom')msDraft.method='clap';
+  if(msDraft.method==='aligned'){
+    msDraft.trimPreRoll=false;
+    msDraft.results=msDraft.speakers.length>=2?buildAlignedResults(msDraft.speakers):null;
+  }
   for(const radio of document.querySelectorAll('input[name="syncMethod"]'))radio.checked=radio.value===msDraft.method;
   $('msClapOptions').hidden=msDraft.method!=='clap';
+  if($('msAnalyze'))$('msAnalyze').hidden=msDraft.method==='aligned';
+  if($('msTrimPreRollRow'))$('msTrimPreRollRow').hidden=msDraft.method==='aligned';
   $('msClapWindow').value=String(msDraft.clapWindow||600);
   $('msClearReference').hidden=!hasRef;
   $('msReferenceInfo').textContent=hasRef?`${msDraft.reference.name} · ${fmt(msDraft.reference.duration)}`:L('No Zoom combined reference selected.');
-  $('msSpeakerRows').innerHTML=msDraft.speakers.length?msDraft.speakers.map((sp,i)=>`<div class="ms-row" data-ms-idx="${i}"><span class="track-color-dot" style="background:${C.DEFAULT_COLORS[i%C.DEFAULT_COLORS.length]}"></span><input type="text" data-ms-name="${i}" value="${escape(sp.name)}" aria-label="${escape(L('Speaker name'))}"><span class="ms-file-meta" title="${escape(sp.source.name)}">${escape(sp.source.name)} · ${fmt(sp.source.duration)}</span><button type="button" data-ms-remove="${i}">${escape(L('Remove'))}</button></div>`).join(''):`<div class="subtle">${escape(L('Add two or more separate speaker recordings to synchronize.'))}</div>`;
+  $('msSpeakerRows').innerHTML=msDraft.speakers.length?msDraft.speakers.map((sp,i)=>{
+    const chTag=Number.isInteger(sp.source.channelIndex)?` · ${sourceChannelLabel(sp.source)}`:'';
+    const canSplit=Number(sp.source.channels)>=2&&!Number.isInteger(sp.source.channelIndex);
+    return `<div class="ms-row" data-ms-idx="${i}"><span class="track-color-dot" style="background:${C.DEFAULT_COLORS[i%C.DEFAULT_COLORS.length]}"></span><input type="text" data-ms-name="${i}" value="${escape(sp.name)}" aria-label="${escape(L('Speaker name'))}"><span class="ms-file-meta" title="${escape(sp.source.name)}">${escape(sp.source.name)} · ${fmt(sp.source.duration)}${escape(chTag)}</span><span class="ms-row-actions">${canSplit?`<button type="button" class="ms-split-btn" data-ms-split="${i}">${escape(L('Split L/R'))}</button>`:''}<button type="button" data-ms-remove="${i}">${escape(L('Remove'))}</button></span></div>`;
+  }).join(''):`<div class="subtle">${escape(L('Add two or more separate speaker files, or split one stereo recording (Left/Right).'))}</div>`;
   $('msMusicRows').innerHTML=msDraft.music.length?msDraft.music.map((m,i)=>`<div class="ms-row ms-music-row"><span class="track-color-dot" style="background:#9b98bc"></span><span class="ms-file-meta" title="${escape(m.name)}">${escape(m.name)} · ${fmt(m.duration)}</span><span class="ms-badge-ok">${escape(L('Unlocked'))}</span><button type="button" data-ms-remove-music="${i}">${escape(L('Remove'))}</button></div>`).join(''):`<div class="subtle">${escape(L('Optional: add music files. They stay unlocked and can move freely on the timeline.'))}</div>`;
   $('msTrimPreRoll').checked=!!msDraft.trimPreRoll;
   renderMultiSpeakerResults();
@@ -3469,7 +3501,15 @@ function recomputeClapOffsets(){
 function renderMultiSpeakerResults(){
   const res=msDraft.results;
   if(!res||!res.alignments?.length){$('msResults').innerHTML='';return;}
-  if(res.method==='clap'){
+  if(res.method==='aligned'){
+    const sameDur=C.areSourcesSameDuration(msDraft.speakers.map(sp=>sp.source));
+    $('msResults').innerHTML=res.alignments.map((a,i)=>{
+      const sp=msDraft.speakers[i];
+      const chBadge=Number.isInteger(sp?.source?.channelIndex)?` · ${sourceChannelLabel(sp.source)}`:'';
+      const note=sameDur?L('Natively aligned'):L('Start at 0.000 s');
+      return `<div class="ms-result-row"><b>${escape(sp?.name||a.name)}</b><div class="ms-result-controls"><span class="ms-badge-ok">${escape(note)}</span><span class="subtle">${escape(chBadge)}</span></div><span class="ms-result-offset">+0.000 s</span></div>`;
+    }).join('');
+  }else if(res.method==='clap'){
     $('msResults').innerHTML=res.alignments.map((a,i)=>{
       const cands=(a.candidates||[]).map(c=>`<option value="${c.time}" ${Math.abs(c.time-a.clapTime)<0.002?'selected':''}>${fmt(c.time,true)} · ${Math.round(c.score)}</option>`).join('');
       return `<div class="ms-result-row"><b>${escape(a.name)}</b><div class="ms-result-controls">${cands?`<select data-ms-cand="${i}">${cands}</select>`:''}<label>${escape(L('Clap'))} <input type="number" step="0.001" min="0" data-ms-clap="${i}" value="${Number(a.clapTime||0).toFixed(3)}"> s</label><span class="${a.lowConfidence?'ms-badge-warn':'ms-badge-ok'}">${a.lowConfidence?L('Low confidence'):Math.round((a.confidence||0)*100)+'%'}</span></div><span class="ms-result-offset">+${Number(a.syncOffset||0).toFixed(3)} s</span></div>`;
@@ -3494,19 +3534,22 @@ function openMultiSpeakerDialog(){
         const s=srcMap.get(c.sourceId);if(s){musicSeen.add(s.id);musicList.push(s);}
       }
     }
+    const existingMethod=['zoom','aligned','clap'].includes(project.sync?.method)?project.sync.method:'clap';
     msDraft={
       speakers,
       reference:refTrack?srcMap.get(refTrack.sourceId)||null:null,
       music:musicList,
-      method:project.sync?.method==='zoom'?'zoom':'clap',
+      method:existingMethod,
       clapWindow:600,
-      results:{
-        method:project.sync?.method==='zoom'?'zoom':'clap',
-        referenceOffset:refTrack?.syncOffset??0,
-        alignments:tracks.filter(t=>t.role==='speaker').map(t=>({
-          sourceId:t.sourceId,name:t.name,syncOffset:t.syncOffset??0,clapTime:t.clapTime??0,confidence:t.syncConfidence??1,driftPpm:t.driftPpm,referenceOffset:refTrack?.syncOffset??0,candidates:[]
-        }))
-      },
+      results:existingMethod==='aligned'
+        ?buildAlignedResults(speakers)
+        :{
+          method:existingMethod,
+          referenceOffset:refTrack?.syncOffset??0,
+          alignments:tracks.filter(t=>t.role==='speaker').map(t=>({
+            sourceId:t.sourceId,name:t.name,syncOffset:t.syncOffset??0,clapTime:t.clapTime??0,confidence:t.syncConfidence??1,driftPpm:t.driftPpm,referenceOffset:refTrack?.syncOffset??0,candidates:[]
+          }))
+        },
       trimPreRoll:false
     };
   }else{
@@ -3519,6 +3562,12 @@ function openMultiSpeakerDialog(){
 }
 async function analyzeMultiSpeakerSync(){
   if(msDraft.speakers.length<2){toast('Add at least two speaker recordings first.');return null;}
+  if(msDraft.method==='aligned'){
+    msDraft.results=buildAlignedResults(msDraft.speakers);
+    ui($('msSyncStatus'),'Already aligned — no sync needed.');
+    renderMultiSpeakerResults();
+    return msDraft.results;
+  }
   if(msDraft.method==='zoom'&&!msDraft.reference){toast('Choose a Zoom combined audio file for correlation sync.');return null;}
   ui($('msSyncStatus'),'Analyzing alignment…');
   $('msAnalyze').disabled=true;$('msApply').disabled=true;
@@ -3526,7 +3575,7 @@ async function analyzeMultiSpeakerSync(){
     const payload={
       method:msDraft.method,
       searchWindowSeconds:Number($('msClapWindow').value)||600,
-      tracks:msDraft.speakers.map(sp=>({id:sp.source.id,name:sp.name,path:sp.source.path})),
+      tracks:msDraft.speakers.map(sp=>({id:sp.source.id,name:sp.name,path:sp.source.path,...(Number.isInteger(sp.source.channelIndex)?{channelIndex:sp.source.channelIndex}:{})})),
       ...(msDraft.method==='zoom'&&msDraft.reference?{reference:{id:msDraft.reference.id,name:msDraft.reference.name,path:msDraft.reference.path}}:{})
     };
     const res=await native('syncAudio',payload);
@@ -3539,26 +3588,53 @@ async function analyzeMultiSpeakerSync(){
 }
 $('multiSpeakerSetup').onclick=$('emptyMultiSpeaker').onclick=openMultiSpeakerDialog;
 $('msCancel').onclick=()=>$('multiSpeakerDialog').close();
-$('msAddSpeakers').onclick=async()=>{
+if($('msSplitStereo'))$('msSplitStereo').onclick=async()=>{
   try{
-    const r=await native('importAudio');
+    const r=await native('importSplitStereo');
     const sources=Array.isArray(r)?r:r.sources||[];
+    if(!sources.length)return;
     for(const s of sources){
       if(!msDraft.speakers.some(x=>x.source.id===s.id)){
         msDraft.speakers.push({name:s.name.replace(/\.[^.]+$/,'')||s.name,source:s});
       }
     }
-    msDraft.results=null;renderMultiSpeakerDialog();
+    msDraft.method='aligned';
+    msDraft.trimPreRoll=false;
+    msDraft.results=msDraft.speakers.length>=2?buildAlignedResults(msDraft.speakers):null;
+    ui($('msSyncStatus'),'Stereo file split into Left & Right speakers (already aligned).');
+    renderMultiSpeakerDialog();
+  }catch(e){fail(e);}
+};
+$('msAddSpeakers').onclick=async()=>{
+  try{
+    const r=await native('importAudio');
+    const sources=Array.isArray(r)?r:r.sources||[];
+    if(!sources.length)return;
+    for(const s of sources){
+      if(!msDraft.speakers.some(x=>x.source.id===s.id)){
+        msDraft.speakers.push({name:s.name.replace(/\.[^.]+$/,'')||s.name,source:s});
+      }
+    }
+    if(!msDraft.reference&&msDraft.speakers.length>=2&&C.areSourcesSameDuration(msDraft.speakers.map(x=>x.source))){
+      msDraft.method='aligned';
+      msDraft.trimPreRoll=false;
+      msDraft.results=buildAlignedResults(msDraft.speakers);
+      ui($('msSyncStatus'),'Same duration detected — set to Already aligned (skip sync).');
+    }else{
+      msDraft.results=msDraft.method==='aligned'&&msDraft.speakers.length>=2?buildAlignedResults(msDraft.speakers):null;
+      ui($('msSyncStatus'),'');
+    }
+    renderMultiSpeakerDialog();
   }catch(e){fail(e);}
 };
 $('msChooseReference').onclick=async()=>{
   try{
     const r=await native('importAudio');
     const sources=Array.isArray(r)?r:r.sources||[];
-    if(sources.length){msDraft.reference=sources[0];msDraft.method='zoom';msDraft.results=null;renderMultiSpeakerDialog();}
+    if(sources.length){msDraft.reference=sources[0];msDraft.method='zoom';msDraft.results=null;ui($('msSyncStatus'),'');renderMultiSpeakerDialog();}
   }catch(e){fail(e);}
 };
-$('msClearReference').onclick=()=>{msDraft.reference=null;if(msDraft.method==='zoom')msDraft.method='clap';msDraft.results=null;renderMultiSpeakerDialog();};
+$('msClearReference').onclick=()=>{msDraft.reference=null;if(msDraft.method==='zoom')msDraft.method='clap';msDraft.results=null;ui($('msSyncStatus'),'');renderMultiSpeakerDialog();};
 $('msAddMusic').onclick=async()=>{
   try{
     const r=await native('importAudio');
@@ -3575,16 +3651,53 @@ $('msMusicRows').onclick=e=>{
   renderMultiSpeakerDialog();
 };
 for(const radio of document.querySelectorAll('input[name="syncMethod"]')){
-  radio.onchange=e=>{msDraft.method=e.target.value;msDraft.results=null;renderMultiSpeakerDialog();};
+  radio.onchange=e=>{
+    msDraft.method=e.target.value;
+    if(msDraft.method==='aligned'){
+      msDraft.trimPreRoll=false;
+      msDraft.results=msDraft.speakers.length>=2?buildAlignedResults(msDraft.speakers):null;
+      ui($('msSyncStatus'),msDraft.speakers.length>=2?'Already aligned — no sync needed.':'');
+    }else{
+      msDraft.results=null;
+      ui($('msSyncStatus'),'');
+    }
+    renderMultiSpeakerDialog();
+  };
 }
 $('msSpeakerRows').oninput=e=>{
   const idx=e.target.dataset?.msName;
-  if(idx!=null&&msDraft.speakers[Number(idx)])msDraft.speakers[Number(idx)].name=e.target.value;
+  if(idx!=null&&msDraft.speakers[Number(idx)]){
+    msDraft.speakers[Number(idx)].name=e.target.value;
+    if(msDraft.method==='aligned'&&msDraft.results?.alignments?.[Number(idx)]){
+      msDraft.results.alignments[Number(idx)].name=e.target.value;
+      renderMultiSpeakerResults();
+    }
+  }
 };
-$('msSpeakerRows').onclick=e=>{
+$('msSpeakerRows').onclick=async e=>{
+  const splitBtn=e.target.closest('[data-ms-split]');
+  if(splitBtn){
+    const idx=Number(splitBtn.dataset.msSplit);
+    const sp=msDraft.speakers[idx];
+    if(!sp)return;
+    try{
+      const r=await native('splitStereoSource',{path:sp.source.path,name:sp.name||sp.source.name});
+      const sources=Array.isArray(r)?r:r.sources||[];
+      if(sources.length<2)return;
+      const replacements=sources.map(s=>({name:s.name.replace(/\.[^.]+$/,'')||s.name,source:s}));
+      msDraft.speakers.splice(idx,1,...replacements);
+      msDraft.method='aligned';
+      msDraft.trimPreRoll=false;
+      msDraft.results=buildAlignedResults(msDraft.speakers);
+      ui($('msSyncStatus'),'Stereo file split into Left & Right speakers (already aligned).');
+      renderMultiSpeakerDialog();
+    }catch(err){fail(err);}
+    return;
+  }
   const btn=e.target.closest('[data-ms-remove]');if(!btn)return;
   msDraft.speakers.splice(Number(btn.dataset.msRemove),1);
-  msDraft.results=null;renderMultiSpeakerDialog();
+  msDraft.results=msDraft.method==='aligned'&&msDraft.speakers.length>=2?buildAlignedResults(msDraft.speakers):null;
+  renderMultiSpeakerDialog();
 };
 $('msResults').onchange=e=>{
   const idx=e.target.dataset?.msCand;
@@ -3603,7 +3716,7 @@ $('msResults').oninput=e=>{
 $('msAnalyze').onclick=analyzeMultiSpeakerSync;
 $('msApply').onclick=async()=>{
   if(msDraft.speakers.length<2){toast('Add at least two speaker recordings first.');return;}
-  let res=msDraft.results;
+  let res=msDraft.method==='aligned'?buildAlignedResults(msDraft.speakers):msDraft.results;
   if(!res)res=await analyzeMultiSpeakerSync();
   if(!res)return;
   try{
@@ -3620,6 +3733,7 @@ $('msApply').onclick=async()=>{
       name:msDraft.speakers[i]?.name||a.name,
       ...(msDraft.reference&&res.referenceOffset!==undefined?{referenceOffset:res.referenceOffset}:{})
     }));
+    const trimPreRoll=msDraft.method==='aligned'?false:$('msTrimPreRoll').checked;
     const next=C.createMultiSpeakerProject({
       name:project.name,
       sources:allSources,
@@ -3627,14 +3741,14 @@ $('msApply').onclick=async()=>{
       method:msDraft.method,
       referenceSourceId:msDraft.reference?.id||null,
       musicSources:(msDraft.music||[]).map(m=>m.id),
-      trimPreRoll:$('msTrimPreRoll').checked
+      trimPreRoll
     });
     lastSyncDetails=res;
-    checkpoint('sync','Applied '+msDraft.method+' multi-speaker sync',{method:msDraft.method,speakers:msDraft.speakers.length,trimPreRoll:$('msTrimPreRoll').checked});
+    checkpoint('sync','Applied '+msDraft.method+' multi-speaker sync',{method:msDraft.method,speakers:msDraft.speakers.length,trimPreRoll});
     project=next;activeSource=allSources[0]?.id;activeTrack=0;speakerFilter='all';renderedTracksSignature='';renderedLabelsSignature='';
     $('multiSpeakerDialog').close();
     setFitScale();changed(true);
-    toast('Multi-speaker tracks synced and locked.');
+    toast(msDraft.method==='aligned'?'Multi-speaker tracks locked (already aligned).':'Multi-speaker tracks synced and locked.');
   }catch(e){fail(e);}
 };
 // Delete Track (with confirmation) & Add Track (Voice synced via Zoom / Unlocked Music)
@@ -3824,17 +3938,18 @@ $('addTrackConfirm').onclick=async()=>{
         existingRefTrack.sourceId===refSrc.id&&
         (project.sync?.method==='zoom'||existingSpeakers.length===0)
       );
+      const syncTrackEntry=(s,name)=>({id:s.id,name,path:s.path,...(Number.isInteger(s.channelIndex)?{channelIndex:s.channelIndex}:{})});
       let syncTracks;
       if(canFastSingleSync){
-        syncTracks=[{id:newSrc.id,name:trackName,path:newSrc.path}];
+        syncTracks=[syncTrackEntry(newSrc,trackName)];
       }else if(C.isSyncLocked(project)){
         const spkInputs=existingSpeakers.map(t=>({t,s:project.sources.find(x=>x.id===t.sourceId)})).filter(x=>x.s);
-        syncTracks=[...spkInputs.map(x=>({id:x.s.id,name:x.t.name,path:x.s.path})),{id:newSrc.id,name:trackName,path:newSrc.path}];
+        syncTracks=[...spkInputs.map(x=>syncTrackEntry(x.s,x.t.name)),syncTrackEntry(newSrc,trackName)];
       }else{
         const voiceClips=project.clips.filter(c=>existingSpeakers.some(t=>t.id===c.track));
         const uniqueSrcIds=[...new Set(voiceClips.map(c=>c.sourceId).filter(Boolean))];
-        const existingInputs=uniqueSrcIds.map(sid=>project.sources.find(s=>s.id===sid)).filter(Boolean).map(s=>({id:s.id,name:s.name.replace(/\.[^.]+$/,'')||s.name,path:s.path}));
-        syncTracks=[...existingInputs,{id:newSrc.id,name:trackName,path:newSrc.path}];
+        const existingInputs=uniqueSrcIds.map(sid=>project.sources.find(s=>s.id===sid)).filter(Boolean).map(s=>syncTrackEntry(s,s.name.replace(/\.[^.]+$/,'')||s.name));
+        syncTracks=[...existingInputs,syncTrackEntry(newSrc,trackName)];
       }
       // Deduplicate by id in case user picked an already-used source
       const seenIds=new Set();
@@ -3928,7 +4043,7 @@ $('ppRun').onclick=async()=>{
     const targetSources=speakerSources.length?speakerSources:project.sources;
     const res=await native('preprocessAudio',{
       projectName:project.name,
-      sources:targetSources.map(s=>({id:s.id,name:s.name,path:s.path,role:'speaker'})),
+      sources:targetSources.map(s=>({id:s.id,name:s.name,path:s.path,role:'speaker',...(Number.isInteger(s.channelIndex)?{channelIndex:s.channelIndex}:{})})),
       denoise,denoiseStrength,highPassHz:80,equalizeLoudness,targetLufs
     });
     const perSource={...(project.audioProcessing?.perSource||{})};

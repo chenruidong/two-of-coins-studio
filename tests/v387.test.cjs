@@ -611,6 +611,6 @@ test('v3.8.7: CSS visuals, cheatsheet G shortcut, i18n coverage, and version bum
     'Sources/TwoOfCoinsStudio/ProjectStore.swift'
   ]) {
     const content = fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
-    assert.match(content, /3\.8\.\d+/, `${rel} should be 3.8.x`);
+    assert.match(content, /3\.(?:8|9)\.\d+/, `${rel} should be 3.8.x+`);
   }
 });

@@ -12,11 +12,19 @@ struct StudioSource {
     let path: String
     let processedPath: String?
     let useProcessed: Bool
+    let channelIndex: Int?
     var effectivePath: String {
         if useProcessed, let processedPath, !processedPath.isEmpty, FileManager.default.fileExists(atPath: processedPath) {
             return processedPath
         }
         return path
+    }
+    var effectiveChannelIndex: Int? {
+        if useProcessed, let processedPath, !processedPath.isEmpty, FileManager.default.fileExists(atPath: processedPath) {
+            // Preprocessed files for split-stereo sources are already single-channel mono WAVs.
+            return nil
+        }
+        return channelIndex
     }
     init(_ data: [String: Any]) throws {
         guard let id = data["id"] as? String, let path = data["path"] as? String else {
@@ -26,6 +34,15 @@ struct StudioSource {
         self.path = path
         self.processedPath = data["processedPath"] as? String
         self.useProcessed = (data["useProcessed"] as? Bool) ?? false
+        if let rawCh = data["channelIndex"] as? NSNumber, CFGetTypeID(rawCh) != CFBooleanGetTypeID() {
+            let val = rawCh.doubleValue
+            guard val.isFinite, floor(val) == val, val >= 0, val <= 31 else {
+                throw StudioError.message("An audio source has an invalid channel index.")
+            }
+            self.channelIndex = Int(val)
+        } else {
+            self.channelIndex = nil
+        }
     }
 }
 
@@ -118,15 +135,17 @@ private final class TrackVolumeTapContext {
 
     let volume: StudioTrackVolume
     let clipBoosts: [ClipBoost]
+    let sourceChannel: Int?
     var sampleRate: Double = 48_000.0
     var channels: Int = 2
     var isFloat: Bool = true
     var isNonInterleaved: Bool = true
     var bytesPerSample: Int = 4
 
-    init(_ volume: StudioTrackVolume, clipBoosts: [ClipBoost] = []) {
+    init(_ volume: StudioTrackVolume, clipBoosts: [ClipBoost] = [], sourceChannel: Int? = nil) {
         self.volume = volume
         self.clipBoosts = clipBoosts
+        self.sourceChannel = sourceChannel
     }
 
     private func clipBoostAt(compositionTime t: Double) -> Float {
@@ -153,28 +172,64 @@ private final class TrackVolumeTapContext {
         }
 
         if isNonInterleaved {
-            for bufIndex in 0..<list.count {
-                guard let mData = list[bufIndex].mData else { continue }
-                let count = min(frames, Int(list[bufIndex].mDataByteSize) / 4)
-                let ptr = mData.assumingMemoryBound(to: Float.self)
+            if let chIdx = sourceChannel, list.count > 1, chIdx >= 0, chIdx < list.count,
+               let srcData = list[chIdx].mData {
+                let srcCount = min(frames, Int(list[chIdx].mDataByteSize) / 4)
+                let srcPtr = srcData.assumingMemoryBound(to: Float.self)
+                var dstPtrs = [UnsafeMutablePointer<Float>?](repeating: nil, count: list.count)
+                var count = srcCount
+                for bufIndex in 0..<list.count {
+                    if let mData = list[bufIndex].mData {
+                        dstPtrs[bufIndex] = mData.assumingMemoryBound(to: Float.self)
+                        count = min(count, Int(list[bufIndex].mDataByteSize) / 4)
+                    }
+                }
                 for f in 0..<count {
                     let t = startTime + Double(f) / sr
                     let compTime = t - volume.timeOffset
                     let g = volume.gainAt(time: t) * clipBoostAt(compositionTime: compTime)
-                    ptr[f] = shapeSample(ptr[f], gain: g)
+                    let out = shapeSample(srcPtr[f], gain: g)
+                    for bufIndex in 0..<list.count {
+                        dstPtrs[bufIndex]?[f] = out
+                    }
+                }
+            } else {
+                for bufIndex in 0..<list.count {
+                    guard let mData = list[bufIndex].mData else { continue }
+                    let count = min(frames, Int(list[bufIndex].mDataByteSize) / 4)
+                    let ptr = mData.assumingMemoryBound(to: Float.self)
+                    for f in 0..<count {
+                        let t = startTime + Double(f) / sr
+                        let compTime = t - volume.timeOffset
+                        let g = volume.gainAt(time: t) * clipBoostAt(compositionTime: compTime)
+                        ptr[f] = shapeSample(ptr[f], gain: g)
+                    }
                 }
             }
         } else if let mData = list[0].mData {
             let ch = max(1, Int(list[0].mNumberChannels))
             let count = min(frames, Int(list[0].mDataByteSize) / (4 * ch))
             let ptr = mData.assumingMemoryBound(to: Float.self)
-            for f in 0..<count {
-                let t = startTime + Double(f) / sr
-                let compTime = t - volume.timeOffset
-                let g = volume.gainAt(time: t) * clipBoostAt(compositionTime: compTime)
-                let base = f * ch
-                for c in 0..<ch {
-                    ptr[base + c] = shapeSample(ptr[base + c], gain: g)
+            if let chIdx = sourceChannel, ch > 1, chIdx >= 0, chIdx < ch {
+                for f in 0..<count {
+                    let t = startTime + Double(f) / sr
+                    let compTime = t - volume.timeOffset
+                    let g = volume.gainAt(time: t) * clipBoostAt(compositionTime: compTime)
+                    let base = f * ch
+                    let out = shapeSample(ptr[base + chIdx], gain: g)
+                    for c in 0..<ch {
+                        ptr[base + c] = out
+                    }
+                }
+            } else {
+                for f in 0..<count {
+                    let t = startTime + Double(f) / sr
+                    let compTime = t - volume.timeOffset
+                    let g = volume.gainAt(time: t) * clipBoostAt(compositionTime: compTime)
+                    let base = f * ch
+                    for c in 0..<ch {
+                        ptr[base + c] = shapeSample(ptr[base + c], gain: g)
+                    }
                 }
             }
         }
@@ -264,7 +319,7 @@ struct StudioClip {
 struct StudioRender {
     let composition: AVMutableComposition
     let audioMix: AVMutableAudioMix
-    typealias Envelope = (clip: StudioClip, duration: Double, track: AVCompositionTrack)
+    typealias Envelope = (clip: StudioClip, duration: Double, track: AVCompositionTrack, sourceChannel: Int?)
     let envelopes: [Envelope]
     let trackVolumes: [Int: StudioTrackVolume]
 }
@@ -312,7 +367,7 @@ final class AudioEngine {
         if let endObserver = endObserver { NotificationCenter.default.removeObserver(endObserver) }
     }
 
-    static func inspect(url: URL, progress: ((Double) -> Void)? = nil) throws -> [String: Any] {
+    static func inspect(url: URL, channelIndex: Int? = nil, progress: ((Double) -> Void)? = nil) throws -> [String: Any] {
         let asset = AVURLAsset(url: url)
         guard let track = asset.tracks(withMediaType: .audio).first else { throw StudioError.message("\(url.lastPathComponent) does not contain readable audio.") }
         let duration = CMTimeGetSeconds(asset.duration)
@@ -341,6 +396,10 @@ final class AudioEngine {
                   let format = CMAudioFormatDescriptionGetStreamBasicDescription(description) else { continue }
             sampleRate = format.pointee.mSampleRate
             channels = Int(format.pointee.mChannelsPerFrame)
+            if let chIdx = channelIndex, chIdx < 0 || chIdx >= channels {
+                reader.cancelReading()
+                throw StudioError.message("This audio file does not contain channel \(chIdx + 1).")
+            }
             let frames = CMSampleBufferGetNumSamples(sample)
             let timestamp = max(0, CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample)))
             var pointer: UnsafeMutablePointer<Int8>?
@@ -351,8 +410,14 @@ final class AudioEngine {
                     let safeFrames = min(frames, totalLength / 4 / max(1, channels))
                     for frame in 0..<safeFrames {
                         let peakIndex = min(peakCount - 1, max(0, Int((timestamp + Double(frame) / sampleRate) / duration * Double(peakCount))))
-                        var value: Float = 0
-                        for channel in 0..<channels { value = max(value, abs(samples[frame * channels + channel])) }
+                        let value: Float
+                        if let chIdx = channelIndex {
+                            value = abs(samples[frame * channels + chIdx])
+                        } else {
+                            var peakVal: Float = 0
+                            for channel in 0..<channels { peakVal = max(peakVal, abs(samples[frame * channels + channel])) }
+                            value = peakVal
+                        }
                         peaks[peakIndex] = max(peaks[peakIndex], value.isFinite ? min(1, value) : 0)
                     }
                 }
@@ -362,9 +427,94 @@ final class AudioEngine {
         }
         if reader.status == .failed { throw reader.error ?? StudioError.message("Audio decoding failed.") }
         progress?(1)
-        return ["id": UUID().uuidString, "name": url.lastPathComponent, "path": url.path,
-                "duration": duration, "sampleRate": sampleRate, "channels": channels,
-                "peaks": peaks.map { Double($0) }]
+        var result: [String: Any] = [
+            "id": UUID().uuidString, "name": url.lastPathComponent, "path": url.path,
+            "duration": duration, "sampleRate": sampleRate, "channels": channelIndex == nil ? channels : 1,
+            "peaks": peaks.map { Double($0) }
+        ]
+        if let chIdx = channelIndex {
+            result["channelIndex"] = chIdx
+            result["sourceChannels"] = channels
+        }
+        return result
+    }
+
+    static func inspectSplitStereo(url: URL, displayName: String? = nil, progress: ((Double) -> Void)? = nil) throws -> [[String: Any]] {
+        let asset = AVURLAsset(url: url)
+        guard let track = asset.tracks(withMediaType: .audio).first else { throw StudioError.message("\(url.lastPathComponent) does not contain readable audio.") }
+        let duration = CMTimeGetSeconds(asset.duration)
+        guard duration.isFinite, duration > 0 else { throw StudioError.message("The audio file is empty or its duration cannot be read.") }
+        let reader = try AVAssetReader(asset: asset)
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ]
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else { throw StudioError.message("This audio format cannot be decoded.") }
+        reader.add(output)
+        guard reader.startReading() else { throw reader.error ?? StudioError.message("Could not read this audio file.") }
+        let peakCount = max(1, min(360_000, Int(ceil(duration * 100))))
+        var leftPeaks = [Float](repeating: 0, count: peakCount)
+        var rightPeaks = [Float](repeating: 0, count: peakCount)
+        var sampleRate = 48_000.0
+        var channels = 0
+        var lastProgress = -1.0
+        while let sample = output.copyNextSampleBuffer() {
+            guard let block = CMSampleBufferGetDataBuffer(sample),
+                  let description = CMSampleBufferGetFormatDescription(sample),
+                  let format = CMAudioFormatDescriptionGetStreamBasicDescription(description) else { continue }
+            sampleRate = format.pointee.mSampleRate
+            channels = Int(format.pointee.mChannelsPerFrame)
+            if channels < 2 {
+                reader.cancelReading()
+                throw StudioError.message("This audio file is mono (1 channel) and cannot be split into left and right speaker tracks.")
+            }
+            let frames = CMSampleBufferGetNumSamples(sample)
+            let timestamp = max(0, CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample)))
+            var pointer: UnsafeMutablePointer<Int8>?
+            var totalLength = 0
+            let status = CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLength, dataPointerOut: &pointer)
+            if status == kCMBlockBufferNoErr, let pointer = pointer {
+                pointer.withMemoryRebound(to: Float.self, capacity: totalLength / 4) { samples in
+                    let safeFrames = min(frames, totalLength / 4 / max(1, channels))
+                    for frame in 0..<safeFrames {
+                        let peakIndex = min(peakCount - 1, max(0, Int((timestamp + Double(frame) / sampleRate) / duration * Double(peakCount))))
+                        let lVal = abs(samples[frame * channels])
+                        let rVal = abs(samples[frame * channels + 1])
+                        leftPeaks[peakIndex] = max(leftPeaks[peakIndex], lVal.isFinite ? min(1, lVal) : 0)
+                        rightPeaks[peakIndex] = max(rightPeaks[peakIndex], rVal.isFinite ? min(1, rVal) : 0)
+                    }
+                }
+            }
+            let fraction = min(1, timestamp / duration)
+            if fraction - lastProgress >= 0.025 { progress?(fraction); lastProgress = fraction }
+        }
+        if reader.status == .failed { throw reader.error ?? StudioError.message("Audio decoding failed.") }
+        guard channels >= 2 else {
+            throw StudioError.message("This audio file is mono (1 channel) and cannot be split into left and right speaker tracks.")
+        }
+        progress?(1)
+        let rawBase = (displayName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? url.lastPathComponent
+        let stem = URL(fileURLWithPath: rawBase).deletingPathExtension().lastPathComponent
+        let baseName = stem.isEmpty ? rawBase : stem
+        return [
+            [
+                "id": UUID().uuidString, "name": "\(baseName) (Left)", "path": url.path,
+                "duration": duration, "sampleRate": sampleRate, "channels": 1,
+                "sourceChannels": channels, "channelIndex": 0,
+                "peaks": leftPeaks.map { Double($0) }
+            ],
+            [
+                "id": UUID().uuidString, "name": "\(baseName) (Right)", "path": url.path,
+                "duration": duration, "sampleRate": sampleRate, "channels": 1,
+                "sourceChannels": channels, "channelIndex": 1,
+                "peaks": rightPeaks.map { Double($0) }
+            ]
+        ]
     }
 
     private struct CachedAudioAsset {
@@ -427,10 +577,12 @@ final class AudioEngine {
             let sourceTrack: AVAssetTrack
             let actualDuration: Double
             let sourceKey: String
+            let sourceChannel: Int?
             if clip.isSilence {
                 sourceTrack = try silenceSource.get().track
                 actualDuration = clip.duration
                 sourceKey = "__silence__"
+                sourceChannel = nil
             } else {
                 guard let source = sourceMap[clip.sourceID] else { throw StudioError.message("A clip's source file is missing from the project.") }
                 let loaded: (asset: AVURLAsset, track: AVAssetTrack, duration: Double)
@@ -445,6 +597,7 @@ final class AudioEngine {
                 sourceTrack = loaded.track
                 actualDuration = min(clip.duration, assetDuration - clip.sourceStart)
                 sourceKey = source.id
+                sourceChannel = source.effectiveChannelIndex
             }
             // Keep each composition lane homogeneous in source/format so
             // MTAudioProcessingTap never hits a mid-track codec or sample-rate switch.
@@ -494,7 +647,7 @@ final class AudioEngine {
                     trackLastEnvelope[clip.track] = envelopes.count
                 }
             }
-            envelopes.append((clip, actualDuration, lanes[index].compositionTrack))
+            envelopes.append((clip, actualDuration, lanes[index].compositionTrack, sourceChannel))
             lanes[index].end = clip.start + actualDuration
         }
         let audioMix = buildMix ? try mixStarting(at: 0, envelopes: envelopes, trackVolumes: trackVolumeMap) : AVMutableAudioMix()
@@ -516,6 +669,7 @@ final class AudioEngine {
     private static func mixStarting(at position: Double, envelopes: [StudioRender.Envelope], trackVolumes: [Int: StudioTrackVolume]) throws -> AVMutableAudioMix {
         var parameters = [CMPersistentTrackID: AVMutableAudioMixInputParameters]()
         var laneLogicalTrack = [CMPersistentTrackID: Int]()
+        var laneSourceChannel = [CMPersistentTrackID: Int]()
         var laneBoosts = [CMPersistentTrackID: [TrackVolumeTapContext.ClipBoost]]()
         var laneState = [CMPersistentTrackID: LaneEnvelopeState]()
         for envelope in envelopes where envelope.clip.start + envelope.duration > position {
@@ -524,6 +678,7 @@ final class AudioEngine {
             if initialize {
                 parameters[id] = AVMutableAudioMixInputParameters(track: envelope.track)
                 laneLogicalTrack[id] = envelope.clip.track
+                if let ch = envelope.sourceChannel { laneSourceChannel[id] = ch }
             }
             if envelope.clip.gain > 1.0 {
                 laneBoosts[id, default: []].append(TrackVolumeTapContext.ClipBoost(
@@ -545,9 +700,10 @@ final class AudioEngine {
             let logicalTrack = laneLogicalTrack[compTrackID]
             let tv = logicalTrack.flatMap { trackVolumes[$0] }
             let boosts = laneBoosts[compTrackID] ?? []
-            if tv?.needsTap == true || !boosts.isEmpty {
+            let sourceChannel = laneSourceChannel[compTrackID]
+            if tv?.needsTap == true || !boosts.isEmpty || sourceChannel != nil {
                 let effectiveTV = try tv ?? StudioTrackVolume(["id": logicalTrack ?? 0, "gain": 1.0])
-                params.audioTapProcessor = try makeTrackVolumeTap(context: TrackVolumeTapContext(effectiveTV, clipBoosts: boosts))
+                params.audioTapProcessor = try makeTrackVolumeTap(context: TrackVolumeTapContext(effectiveTV, clipBoosts: boosts, sourceChannel: sourceChannel))
             }
         }
         let mix = AVMutableAudioMix()
@@ -1353,6 +1509,93 @@ final class AudioEngine {
         guard afterSwitch - timeAtSwitch >= 0.30 && afterSwitch - timeAtSwitch <= 0.75 else {
             throw StudioError.message("Self-test: live setRate did not keep timeline in sync (delta=\(afterSwitch - timeAtSwitch)).")
         }
-        print("PASS: audio import, waveform peaks, reordered clip frequencies, timeline gap, overlapping tracks, audible fade/volume envelopes, seeking within fades, trailing and pure silence, WAV/M4A parity, review playback identity, invalid input rejection, original source protection (direct, symlink, hardlink), 3-speaker non-ripple merged render, track global/local volume mixing & soft limiter, and playback speed clock sync.")
+        print("Testing split-stereo import (L/R), channel isolation, centered mono export, and loudness parity…")
+        let stereoSplitURL = directory.appendingPathComponent("interview_lr.wav")
+        var stereoSplitData = wavHeader(dataSize: UInt32(sampleRate * 2 * 4), sampleRate: UInt32(sampleRate), channels: 2)
+        for frame in 0..<(sampleRate * 2) {
+            let lSample: Int16 = frame < sampleRate
+                ? Int16(sin(Double(frame) / Double(sampleRate) * 440.0 * 2 * .pi) * 8_000)
+                : 0
+            let rSample: Int16 = frame >= sampleRate
+                ? Int16(sin(Double(frame) / Double(sampleRate) * 880.0 * 2 * .pi) * 8_000)
+                : 0
+            var lLE = lSample.littleEndian
+            var rLE = rSample.littleEndian
+            withUnsafeBytes(of: &lLE) { stereoSplitData.append(contentsOf: $0) }
+            withUnsafeBytes(of: &rLE) { stereoSplitData.append(contentsOf: $0) }
+        }
+        try stereoSplitData.write(to: stereoSplitURL)
+        // Mono file must be rejected by inspectSplitStereo
+        do {
+            _ = try inspectSplitStereo(url: sourceURL)
+            throw StudioError.message("Self-test: inspectSplitStereo should reject mono WAV.")
+        } catch let err as StudioError {
+            guard err.localizedDescription.contains("mono") else { throw err }
+        }
+        let splitSources = try inspectSplitStereo(url: stereoSplitURL)
+        guard splitSources.count == 2,
+              (splitSources[0]["channelIndex"] as? Int) == 0,
+              (splitSources[1]["channelIndex"] as? Int) == 1,
+              (splitSources[0]["channels"] as? Int) == 1,
+              (splitSources[1]["channels"] as? Int) == 1,
+              let lPeaks = splitSources[0]["peaks"] as? [Double],
+              let rPeaks = splitSources[1]["peaks"] as? [Double],
+              lPeaks.count == 200, rPeaks.count == 200 else {
+            throw StudioError.message("Self-test: inspectSplitStereo metadata/peaks invalid.")
+        }
+        let lFirstHalf = lPeaks[10..<90].max() ?? 0
+        let lSecondHalf = lPeaks[110..<190].max() ?? 0
+        let rFirstHalf = rPeaks[10..<90].max() ?? 0
+        let rSecondHalf = rPeaks[110..<190].max() ?? 0
+        guard lFirstHalf > 0.2, lSecondHalf < 0.001, rFirstHalf < 0.001, rSecondHalf > 0.2 else {
+            throw StudioError.message("Self-test: split-stereo peaks leaked across channels (L=\(lFirstHalf)/\(lSecondHalf), R=\(rFirstHalf)/\(rSecondHalf)).")
+        }
+        func stereoChannelRms(_ from: Double, _ to: Double, channel: Int, in bytes: Data) -> Double {
+            let first = Int(from * Double(sampleRate)), last = Int(to * Double(sampleRate))
+            var sum = 0.0
+            for f in first..<last {
+                let offset = 44 + f * 4 + channel * 2
+                let sample = Double(Int16(littleEndian: bytes.subdata(in: offset..<(offset + 2)).withUnsafeBytes { $0.load(as: Int16.self) })) / 32768.0
+                sum += sample * sample
+            }
+            return sqrt(sum / Double(max(1, last - first)))
+        }
+        // Export Left speaker alone -> must be centered mono (L == R), loud in [0,1], silent in [1,2]
+        let leftOnlyURL = directory.appendingPathComponent("split_left_only.wav")
+        let leftOnlyRender = try render(payload: [
+            "sources": splitSources,
+            "clips": [["id": "spL", "sourceId": splitSources[0]["id"]!, "sourceStart": 0.0, "duration": 2.0, "start": 0.0, "track": 0]]
+        ])
+        try exportWAV(composition: leftOnlyRender.composition, audioMix: leftOnlyRender.audioMix, to: leftOnlyURL, progress: { _ in })
+        let leftBytes = try Data(contentsOf: leftOnlyURL)
+        let lOutL0 = stereoChannelRms(0.2, 0.8, channel: 0, in: leftBytes)
+        let lOutR0 = stereoChannelRms(0.2, 0.8, channel: 1, in: leftBytes)
+        let lOutL1 = stereoChannelRms(1.2, 1.8, channel: 0, in: leftBytes)
+        let lOutR1 = stereoChannelRms(1.2, 1.8, channel: 1, in: leftBytes)
+        guard lOutL0 > 0.10, abs(lOutL0 - lOutR0) < 0.005, lOutL1 < 0.001, lOutR1 < 0.001 else {
+            throw StudioError.message("Self-test: split-stereo Left export not centered or leaked Right (L0=\(lOutL0), R0=\(lOutR0), L1=\(lOutL1), R1=\(lOutR1)).")
+        }
+        // Export Right speaker alone -> must be centered mono (L == R), silent in [0,1], loud in [1,2]
+        let rightOnlyURL = directory.appendingPathComponent("split_right_only.wav")
+        let rightOnlyRender = try render(payload: [
+            "sources": splitSources,
+            "clips": [["id": "spR", "sourceId": splitSources[1]["id"]!, "sourceStart": 0.0, "duration": 2.0, "start": 0.0, "track": 1]]
+        ])
+        try exportWAV(composition: rightOnlyRender.composition, audioMix: rightOnlyRender.audioMix, to: rightOnlyURL, progress: { _ in })
+        let rightBytes = try Data(contentsOf: rightOnlyURL)
+        let rOutL0 = stereoChannelRms(0.2, 0.8, channel: 0, in: rightBytes)
+        let rOutR0 = stereoChannelRms(0.2, 0.8, channel: 1, in: rightBytes)
+        let rOutL1 = stereoChannelRms(1.2, 1.8, channel: 0, in: rightBytes)
+        let rOutR1 = stereoChannelRms(1.2, 1.8, channel: 1, in: rightBytes)
+        guard rOutL0 < 0.001, rOutR0 < 0.001, rOutL1 > 0.10, abs(rOutL1 - rOutR1) < 0.005 else {
+            throw StudioError.message("Self-test: split-stereo Right export not centered or leaked Left (L0=\(rOutL0), R0=\(rOutR0), L1=\(rOutL1), R1=\(rOutR1)).")
+        }
+        let monoRefNormalized = fullVolume / 32768.0
+        print("Split-stereo loudness check: monoRef=\(monoRefNormalized), splitL=\(lOutL0), splitR=\(rOutL1)")
+        // Verify loudness parity with native 1-channel mono WAV (same 8000 peak sine)
+        guard abs(lOutL0 - monoRefNormalized) < 0.005, abs(rOutL1 - monoRefNormalized) < 0.005 else {
+            throw StudioError.message("Self-test: split-stereo loudness mismatch vs native mono (mono=\(monoRefNormalized), splitL=\(lOutL0), splitR=\(rOutL1)).")
+        }
+        print("PASS: audio import, waveform peaks, reordered clip frequencies, timeline gap, overlapping tracks, audible fade/volume envelopes, seeking within fades, trailing and pure silence, WAV/M4A parity, review playback identity, invalid input rejection, original source protection (direct, symlink, hardlink), 3-speaker non-ripple merged render, track global/local volume mixing & soft limiter, playback speed clock sync, and split-stereo L/R channel isolation.")
     }
 }
