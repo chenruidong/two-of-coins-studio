@@ -772,7 +772,9 @@ enum CloudSyncManager {
         UserDefaults.standard.set(url.path, forKey: customFolderPathKey)
         invalidateCachedRoot()
         let info = resolveCloudRoot()
-        if let projectsURL = info.projectsURL {
+        let isSingleProjectDir = ProjectStore.isProjectDirectory(url)
+            || FileManager.default.fileExists(atPath: url.appendingPathComponent(".project.podcaststudio.icloud").path)
+        if !isSingleProjectDir, let projectsURL = info.projectsURL {
             try? FileManager.default.createDirectory(at: projectsURL, withIntermediateDirectories: true)
         }
         return info
@@ -846,11 +848,15 @@ enum CloudSyncManager {
         return url
     }
 
-    /// Resolves the projects directory inside a user-linked folder, supporting both a parent
-    /// sync folder (containing `projects/`) and directly linking a `projects/` or projects-list folder.
+    /// Resolves the projects directory inside a user-linked folder, supporting a parent sync
+    /// folder (containing `projects/`), a `projects/` or projects-list folder, or a single project folder.
     static func projectsDirectory(for customRoot: URL) -> URL {
         let fm = FileManager.default
         if customRoot.lastPathComponent.lowercased() == projectsSubpath {
+            return customRoot
+        }
+        if ProjectStore.findManifest(in: customRoot) != nil
+            || fm.fileExists(atPath: customRoot.appendingPathComponent(".project.podcaststudio.icloud").path) {
             return customRoot
         }
         let nested = customRoot.appendingPathComponent(projectsSubpath, isDirectory: true)
@@ -1049,46 +1055,145 @@ enum CloudSyncManager {
         ]
     }
 
-    /// Triggers iCloud download for lightweight project files (.podcaststudio, transcripts, sync, peaks).
-    static func ensureDownloaded(projectDirectory: URL, waitSeconds: TimeInterval = 4.0) {
+    /// Triggers iCloud download for lightweight project files (.podcaststudio, transcripts, sync, peaks)
+    /// and waits for evicted manifest and transcript files to finish materializing before load.
+    static func ensureDownloaded(projectDirectory: URL, waitSeconds: TimeInterval = 20.0) {
         let fm = FileManager.default
-        func triggerDownloadIfNeeded(_ url: URL) {
-            var actualURL = url
+        let deadline = Date().addingTimeInterval(waitSeconds)
+
+        func resolvedItemURL(_ url: URL) -> URL {
             let name = url.lastPathComponent
             if name.hasPrefix(".") && name.hasSuffix(".icloud") {
                 let trimmed = String(name.dropFirst().dropLast(".icloud".count))
-                actualURL = url.deletingLastPathComponent().appendingPathComponent(trimmed)
+                return url.deletingLastPathComponent().appendingPathComponent(trimmed)
             }
-            if let values = try? actualURL.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]),
+            return url
+        }
+
+        func triggerDownloadIfNeeded(_ url: URL) {
+            let actualURL = resolvedItemURL(url)
+            let placeholder = ProjectStore.cloudPlaceholderURL(for: actualURL)
+            let hasPlaceholder = fm.fileExists(atPath: placeholder.path)
+            if !hasPlaceholder,
+               let values = try? actualURL.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]),
                let status = values.ubiquitousItemDownloadingStatus,
                status == .current {
                 return
             }
+            if hasPlaceholder {
+                try? fm.startDownloadingUbiquitousItem(at: placeholder)
+            }
             try? fm.startDownloadingUbiquitousItem(at: actualURL)
         }
 
+        func needsCloudDownloadWait(_ url: URL) -> Bool {
+            let actualURL = resolvedItemURL(url)
+            let placeholder = ProjectStore.cloudPlaceholderURL(for: actualURL)
+            if fm.fileExists(atPath: placeholder.path) {
+                if let vals = try? placeholder.resourceValues(forKeys: [.ubiquitousItemDownloadingErrorKey]),
+                   vals.ubiquitousItemDownloadingError != nil {
+                    return false
+                }
+                return true
+            }
+            guard fm.fileExists(atPath: actualURL.path) else {
+                return false
+            }
+            guard let vals = try? actualURL.resourceValues(forKeys: [
+                .isUbiquitousItemKey,
+                .ubiquitousItemDownloadingStatusKey,
+                .ubiquitousItemDownloadingErrorKey
+            ]) else {
+                return false
+            }
+            if vals.ubiquitousItemDownloadingError != nil {
+                return false
+            }
+            return vals.isUbiquitousItem == true && vals.ubiquitousItemDownloadingStatus == .notDownloaded
+        }
+
+        func coordinatedDirectoryItems(at dir: URL) -> [URL] {
+            try? fm.startDownloadingUbiquitousItem(at: dir)
+            var result = [URL]()
+            var coordErr: NSError?
+            let coordinator = NSFileCoordinator(filePresenter: nil)
+            coordinator.coordinate(readingItemAt: dir, options: [], error: &coordErr) { targetDir in
+                result = (try? fm.contentsOfDirectory(
+                    at: targetDir,
+                    includingPropertiesForKeys: [.ubiquitousItemDownloadingStatusKey],
+                    options: []
+                )) ?? []
+            }
+            if result.isEmpty {
+                result = (try? fm.contentsOfDirectory(
+                    at: dir,
+                    includingPropertiesForKeys: [.ubiquitousItemDownloadingStatusKey],
+                    options: []
+                )) ?? []
+            }
+            return result
+        }
+
+        try? fm.startDownloadingUbiquitousItem(at: projectDirectory)
         let topFiles = ["project.podcaststudio", "sync.json", "audio-processing.json", "history.jsonl"]
         for f in topFiles {
             triggerDownloadIfNeeded(projectDirectory.appendingPathComponent(f))
-            let placeholder = projectDirectory.appendingPathComponent(".\(f).icloud")
-            if fm.fileExists(atPath: placeholder.path) {
-                triggerDownloadIfNeeded(placeholder)
+        }
+
+        // Wait for primary manifest first if it is still materializing from iCloud
+        let manifestURL = projectDirectory.appendingPathComponent("project.podcaststudio")
+        while (needsCloudDownloadWait(manifestURL) || (!fm.fileExists(atPath: manifestURL.path) && fm.fileExists(atPath: ProjectStore.cloudPlaceholderURL(for: manifestURL).path))) && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+
+        // Collect transcript files from both the transcripts/ directory and the manifest's transcribed sources
+        let transcriptsDir = projectDirectory.appendingPathComponent("transcripts", isDirectory: true)
+        var transcriptTargets = [URL]()
+        var seenTranscriptPaths = Set<String>()
+        func addTranscriptTarget(_ url: URL) {
+            let actual = resolvedItemURL(url)
+            guard actual.pathExtension.lowercased() == "json" else { return }
+            if seenTranscriptPaths.insert(actual.standardizedFileURL.path).inserted {
+                transcriptTargets.append(actual)
             }
         }
-        for sub in ["transcripts", "cache/peaks"] {
-            let subDir = projectDirectory.appendingPathComponent(sub, isDirectory: true)
-            if let items = try? fm.contentsOfDirectory(at: subDir, includingPropertiesForKeys: [.ubiquitousItemDownloadingStatusKey], options: []) {
-                for item in items {
-                    triggerDownloadIfNeeded(item)
+
+        for item in coordinatedDirectoryItems(at: transcriptsDir) {
+            addTranscriptTarget(item)
+            triggerDownloadIfNeeded(item)
+        }
+
+        // Also inspect the manifest to find any expected transcripts even if transcripts/ hasn't finished enumerating
+        if fm.fileExists(atPath: manifestURL.path) {
+            var manifestData: Data?
+            var coordErr: NSError?
+            NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: manifestURL, options: [], error: &coordErr) { targetURL in
+                manifestData = try? Data(contentsOf: targetURL)
+            }
+            if let data = manifestData,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let sources = obj["sources"] as? [[String: Any]] {
+                for src in sources {
+                    guard let sid = src["id"] as? String, !sid.isEmpty,
+                          src["transcriptionModel"] != nil else { continue }
+                    let tURL = transcriptsDir.appendingPathComponent("\(sid).json")
+                    addTranscriptTarget(tURL)
+                    triggerDownloadIfNeeded(tURL)
                 }
             }
         }
 
-        // Briefly wait if the primary manifest is still materializing from iCloud
-        let manifestURL = projectDirectory.appendingPathComponent("project.podcaststudio")
-        let deadline = Date().addingTimeInterval(waitSeconds)
-        while !fm.fileExists(atPath: manifestURL.path) && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.1)
+        // Kick off non-blocking downloads for waveform peaks
+        let peaksDir = projectDirectory.appendingPathComponent("cache/peaks", isDirectory: true)
+        for item in coordinatedDirectoryItems(at: peaksDir) {
+            triggerDownloadIfNeeded(item)
+        }
+
+        // Wait for any evicted / downloading transcript files to finish materializing
+        while Date() < deadline {
+            let stillPending = transcriptTargets.contains { needsCloudDownloadWait($0) }
+            if !stillPending { break }
+            Thread.sleep(forTimeInterval: 0.15)
         }
     }
 
@@ -1508,6 +1613,20 @@ enum CloudSyncManager {
     static func triggerCloudManifestDownloads(in projectsURL: URL) {
         let fm = FileManager.default
         try? fm.startDownloadingUbiquitousItem(at: projectsURL)
+        func triggerInProjectDir(_ dir: URL) {
+            let manifest = dir.appendingPathComponent("project.podcaststudio")
+            let placeholder = dir.appendingPathComponent(".project.podcaststudio.icloud")
+            if fm.fileExists(atPath: placeholder.path) {
+                try? fm.startDownloadingUbiquitousItem(at: placeholder)
+                try? fm.startDownloadingUbiquitousItem(at: manifest)
+            } else if fm.fileExists(atPath: manifest.path) {
+                if let status = (try? manifest.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]))?.ubiquitousItemDownloadingStatus,
+                   status != .current {
+                    try? fm.startDownloadingUbiquitousItem(at: manifest)
+                }
+            }
+        }
+        triggerInProjectDir(projectsURL)
         guard let children = try? fm.contentsOfDirectory(
             at: projectsURL,
             includingPropertiesForKeys: [.isDirectoryKey],
@@ -1516,16 +1635,7 @@ enum CloudSyncManager {
         for child in children {
             let isDir = (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
             guard isDir else { continue }
-            let manifest = child.appendingPathComponent("project.podcaststudio")
-            let placeholder = child.appendingPathComponent(".project.podcaststudio.icloud")
-            if fm.fileExists(atPath: placeholder.path) {
-                try? fm.startDownloadingUbiquitousItem(at: placeholder)
-            } else if fm.fileExists(atPath: manifest.path) {
-                if let status = (try? manifest.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]))?.ubiquitousItemDownloadingStatus,
-                   status != .current {
-                    try? fm.startDownloadingUbiquitousItem(at: manifest)
-                }
-            }
+            triggerInProjectDir(child)
         }
     }
 

@@ -27,6 +27,7 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
     private var resourceDirectory: URL!
     private var projectURL: URL?
     private var projectDirectoryURL: URL?
+    private var activeProjectSecurityScopedURL: URL?
     private var currentProjectKey: String?
     private var dirty = false
     private var pageReady = false
@@ -133,6 +134,8 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
 
     deinit {
         cloudWatcher.stop()
+        activeProjectSecurityScopedURL?.stopAccessingSecurityScopedResource()
+        activeProjectSecurityScopedURL = nil
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "studio")
     }
 
@@ -853,6 +856,8 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
             guard let self else { return }
             guard proceed else { self.resolve(id: id, result: ["cancelled": true]); return }
             self.cloudWatcher.stop()
+            self.activeProjectSecurityScopedURL?.stopAccessingSecurityScopedResource()
+            self.activeProjectSecurityScopedURL = nil
             self.audio.pause()
             self.projectURL = nil
             self.projectDirectoryURL = nil
@@ -1042,8 +1047,10 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
         audio.pause()
         pendingOperations += 1
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            defer { securityScopedURL?.stopAccessingSecurityScopedResource() }
-            guard let self else { return }
+            guard let self else {
+                securityScopedURL?.stopAccessingSecurityScopedResource()
+                return
+            }
             do {
                 let loaded = try CloudSyncManager.loadProject(url: url, isIPad: true)
                 guard let project = loaded["project"] as? [String: Any] else {
@@ -1055,6 +1062,12 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
                 let updatedAt = (project["updatedAt"] as? String) ?? ""
                 DispatchQueue.main.async {
                     self.pendingOperations -= 1
+                    if self.activeProjectSecurityScopedURL?.path != securityScopedURL?.path {
+                        self.activeProjectSecurityScopedURL?.stopAccessingSecurityScopedResource()
+                        self.activeProjectSecurityScopedURL = securityScopedURL
+                    } else if let securityScopedURL {
+                        securityScopedURL.stopAccessingSecurityScopedResource()
+                    }
                     self.audio.pause()
                     let pathStr = (loaded["path"] as? String) ?? url.path
                     self.projectURL = URL(fileURLWithPath: pathStr)
@@ -1071,6 +1084,7 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
                     if let id = id { self.resolve(id: id, result: bridgeLoaded) } else { self.emit("projectOpened", bridgeLoaded) }
                 }
             } catch {
+                securityScopedURL?.stopAccessingSecurityScopedResource()
                 DispatchQueue.main.async {
                     self.pendingOperations -= 1
                     if let id = id { self.resolve(id: id, error: error) } else { self.emit("error", ["message": error.localizedDescription]) }
