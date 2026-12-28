@@ -1148,5 +1148,8 @@
   "Finish or cancel the current operation before reloading the project.": "请先完成或取消当前操作，再重新加载项目。",
   "Local source copy must reside inside the app's local media vault.": "本地源音频副本必须保存在应用的本地媒体库中。",
   "To add source audio to an episode, open the episode and tap Copy Source Audio to iPad.": "要为节目添加源音频，请先打开对应节目，然后轻点“将源音频复制到 iPad”。",
-  "Delete selection": "删除选中内容"
+  "Delete selection": "删除选中内容",
+  "Save As…": "另存为…",
+  "Preprocess": "预处理",
+  "Export": "导出"
 }
