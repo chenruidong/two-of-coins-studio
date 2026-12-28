@@ -206,6 +206,108 @@ enum AudioSyncTests {
             throw StudioError.message("Clap sync should still require at least two tracks.")
         }
 
-        print("PASS: 2-speaker & 3-speaker clap sync (<5ms), single-track Zoom replacement sync (<15ms), and Zoom AAC reference correlation (<15ms, including negative pre-roll offset).")
+        // 6. Test auto-sync (method: "auto"):
+        //    6a) Acoustic Zoom reference detection when Zoom file is renamed without "zoom"
+        let renamedZoomURL = dir.appendingPathComponent("backup_recording.m4a")
+        try FileManager.default.copyItem(at: zoomM4AURL, to: renamedZoomURL)
+        let autoAcoustic = try AudioSync.handle(payload: [
+            "method": "auto",
+            "tracks": [
+                ["id": "sp0", "name": "Alice.wav", "path": sp0URL.path],
+                ["id": "sp1", "name": "Bob.wav", "path": sp1URL.path],
+                ["id": "backup", "name": "backup_recording.m4a", "path": renamedZoomURL.path]
+            ]
+        ])
+        guard (autoAcoustic["detectedMethod"] as? String) == "zoom",
+              (autoAcoustic["zoomDetection"] as? String) == "acoustic",
+              (autoAcoustic["referenceId"] as? String) == "backup" else {
+            throw StudioError.message("Auto-sync failed to acoustically detect Zoom combined reference: \(autoAcoustic)")
+        }
+        let aaAl = autoAcoustic["alignments"] as! [[String: Any]]
+        let aa0 = aaAl.first(where: { ($0["sourceId"] as? String) == "sp0" })!["syncOffset"] as! Double
+        let aa1 = aaAl.first(where: { ($0["sourceId"] as? String) == "sp1" })!["syncOffset"] as! Double
+        guard aaAl.count == 2, abs((aa1 - aa0) - 3.5) < 0.015 else {
+            throw StudioError.message("Auto-sync acoustic Zoom offset mismatch: \(aa1 - aa0) != 3.5")
+        }
+
+        //    6b) Filename Zoom detection (GMT Zoom naming convention)
+        let autoFilename = try AudioSync.handle(payload: [
+            "method": "auto",
+            "tracks": [
+                ["id": "sp0", "name": "Alice.wav", "path": sp0URL.path],
+                ["id": "sp1", "name": "Bob.wav", "path": sp1URL.path],
+                ["id": "gmt", "name": "GMT20261228-140000_Recording.m4a", "path": renamedZoomURL.path]
+            ]
+        ])
+        guard (autoFilename["detectedMethod"] as? String) == "zoom",
+              (autoFilename["zoomDetection"] as? String) == "filename",
+              (autoFilename["referenceId"] as? String) == "gmt" else {
+            throw StudioError.message("Auto-sync failed to detect Zoom by filename: \(autoFilename)")
+        }
+
+        //    6c) 3 separate speaker tracks (no Zoom combined track) -> falls back to clap sync
+        let autoClap = try AudioSync.handle(payload: [
+            "method": "auto",
+            "tracks": [
+                ["id": "sp0", "name": "Alice.wav", "path": sp0URL.path],
+                ["id": "sp1", "name": "Bob.wav", "path": sp1URL.path],
+                ["id": "sp2", "name": "Carol.wav", "path": sp2URL.path]
+            ]
+        ])
+        guard (autoClap["detectedMethod"] as? String) == "clap",
+              (autoClap["zoomDetection"] as? String) == "none" else {
+            throw StudioError.message("Auto-sync should fall back to clap for 3 independent speakers: \(autoClap)")
+        }
+        let acAl = autoClap["alignments"] as! [[String: Any]]
+        let ac0 = acAl[0]["syncOffset"] as! Double
+        let ac1 = acAl[1]["syncOffset"] as! Double
+        let ac2 = acAl[2]["syncOffset"] as! Double
+        guard acAl.count == 3, abs((ac0 - ac2) - 2.0) < 0.005, abs((ac1 - ac2) - 5.5) < 0.005 else {
+            throw StudioError.message("Auto-sync clap fallback offset mismatch: \(ac0), \(ac1), \(ac2)")
+        }
+
+        //    6d) 3 speakers + renamed Zoom combined track (4 tracks total) -> acoustic Zoom detection
+        let auto4 = try AudioSync.handle(payload: [
+            "method": "auto",
+            "tracks": [
+                ["id": "sp0", "name": "Alice.wav", "path": sp0URL.path],
+                ["id": "sp1", "name": "Bob.wav", "path": sp1URL.path],
+                ["id": "sp2", "name": "Carol.wav", "path": sp2URL.path],
+                ["id": "backup4", "name": "track_04.m4a", "path": renamedZoomURL.path]
+            ]
+        ])
+        guard (auto4["detectedMethod"] as? String) == "zoom",
+              (auto4["zoomDetection"] as? String) == "acoustic",
+              (auto4["referenceId"] as? String) == "backup4" else {
+            throw StudioError.message("Auto-sync failed to detect Zoom among 4 tracks: \(auto4)")
+        }
+        let a4Al = auto4["alignments"] as! [[String: Any]]
+        let a4_0 = a4Al.first(where: { ($0["sourceId"] as? String) == "sp0" })!["syncOffset"] as! Double
+        let a4_1 = a4Al.first(where: { ($0["sourceId"] as? String) == "sp1" })!["syncOffset"] as! Double
+        let a4_2 = a4Al.first(where: { ($0["sourceId"] as? String) == "sp2" })!["syncOffset"] as! Double
+        guard a4Al.count == 3, abs((a4_0 - a4_2) - 2.0) < 0.015, abs((a4_1 - a4_2) - 5.5) < 0.015 else {
+            throw StudioError.message("Auto-sync 4-track acoustic Zoom offset mismatch: \(a4_0), \(a4_1), \(a4_2)")
+        }
+
+        //    6e) 2 speakers -> direct clap sync
+        let auto2 = try AudioSync.handle(payload: [
+            "method": "auto",
+            "tracks": [
+                ["id": "sp0", "name": "Alice.wav", "path": sp0URL.path],
+                ["id": "sp1", "name": "Bob.wav", "path": sp1URL.path]
+            ]
+        ])
+        guard (auto2["detectedMethod"] as? String) == "clap",
+              (auto2["zoomDetection"] as? String) == "none" else {
+            throw StudioError.message("Auto-sync should use clap for 2 speakers: \(auto2)")
+        }
+        let a2Al = auto2["alignments"] as! [[String: Any]]
+        let a2_0 = a2Al[0]["syncOffset"] as! Double
+        let a2_1 = a2Al[1]["syncOffset"] as! Double
+        guard a2Al.count == 2, abs((a2_1 - a2_0) - 3.5) < 0.005 else {
+            throw StudioError.message("Auto-sync 2-speaker clap offset mismatch: \(a2_1 - a2_0) != 3.5")
+        }
+
+        print("PASS: 2-speaker & 3-speaker clap sync (<5ms), single-track Zoom replacement sync (<15ms), Zoom AAC reference correlation (<15ms), and auto-sync Zoom acoustic/filename detection + clap fallback.")
     }
 }
