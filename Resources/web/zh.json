@@ -1006,5 +1006,6 @@
   "No high-confidence mic bleed found above {db} dB separation.": "未发现高于 {db} dB 电平差的高置信度串音。",
   "Suppressed {count} mic bleed segment{suffix} across {tracks} track{trackSuffix} ({sec}s). ⌘Z to undo.": "已在 {tracks} 条轨道消除 {count} 段串音（共 {sec} 秒）。按 ⌘Z 撤销。",
   "Suppressed {count} mic bleed segment{suffix} across {tracks} track{trackSuffix} ({sec}s, {words} transcript word{wordSuffix} removed). ⌘Z to undo.": "已在 {tracks} 条轨道消除 {count} 段串音（共 {sec} 秒，已移除 {words} 个转录词）。按 ⌘Z 撤销。",
-  "Balance loudness over time (preserves emphasis)": "平衡时间轴响度（保留语气强调）"
+  "Balance loudness over time (preserves emphasis)": "平衡时间轴响度（保留语气强调）",
+  "Click to dismiss": "点击关闭"
 }

@@ -459,3 +459,18 @@ test('UI transcribe forwards activeRanges when source was debleeded before trans
   assert.ok(Array.isArray(txCall.payload.activeRanges), 'expected activeRanges in transcribe payload');
   assert.equal(txCall.payload.activeRanges.length, 2);
 });
+
+test('cutTimingNotice dismisses on click and schedules auto-hide', () => {
+  const project = makeRoomTwoTrackProject();
+  const { el, run } = createUIHarness(project);
+  run(`timingIssues = [{ label: '然后', reason: 'Transcript timing lands mostly in quiet audio. Locate the spoken word in the waveform before cutting.' }]; renderTimingNotice(true);`);
+  assert.equal(el('cutTimingNotice').hidden, false);
+  assert.match(el('cutTimingNotice').textContent, /然后/);
+  assert.ok(run('timingNoticeTimer !== null'), 'expected auto-hide timer to be scheduled');
+
+  // Clicking the notice immediately dismisses it and clears the timer
+  el('cutTimingNotice').onclick();
+  assert.equal(el('cutTimingNotice').hidden, true);
+  assert.equal(run('timingIssues.length'), 0);
+  assert.equal(run('timingNoticeTimer'), null);
+});

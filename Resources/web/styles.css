@@ -74,7 +74,9 @@ html[lang="zh-CN"] .brand{width:190px}html[lang="zh-CN"] .brand small{letter-spa
 .review-end button{width:100%}
 .review-end #reviewApproveAll,.review-end #reviewCommit{font-size:11px;text-decoration:none;border:1px solid #607657;color:#deebd5;background:#374635;margin-bottom:9px}
 .review-end #reviewCommit{background:#506b41;color:white}
-#cutTimingNotice{position:fixed;left:14px;bottom:8px;max-width:190px;max-height:120px;overflow:auto;z-index:6;background:#392e24;padding:10px;color:#ffd7a1;border-radius:6px;line-height:1.5;font-size:11px}
+#cutTimingNotice{position:fixed;left:14px;bottom:8px;max-width:220px;max-height:120px;overflow:auto;z-index:6;background:#392e24;padding:10px 24px 10px 10px;color:#ffd7a1;border:1px solid #6b5239;border-radius:6px;line-height:1.5;font-size:11px;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.45)}
+#cutTimingNotice::after{content:'×';position:sticky;float:right;top:0;margin:-2px -16px 0 6px;font-size:14px;line-height:1;color:#ffd7a1;opacity:.75}
+#cutTimingNotice:hover::after{opacity:1}
 
 /* Multi-speaker timeline, sync lock, and session setup dialog */
 .multispeaker-button{margin-top:8px;background:#2f3d42;border-color:#4b6770;color:#c9eaef}
