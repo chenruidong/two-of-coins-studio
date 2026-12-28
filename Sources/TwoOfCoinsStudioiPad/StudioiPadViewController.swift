@@ -95,9 +95,25 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
         cloudWatcher.onRemoteChange = { [weak self] info in self?.emit("cloudSyncUpdate", info) }
         cloudWatcher.onConflict = { [weak self] conflicts in self?.emit("cloudSyncConflict", ["conflicts": conflicts]) }
 
-        // Resolve iCloud container off the main thread at startup so the first status call is instant
-        DispatchQueue.global(qos: .utility).async {
-            _ = CloudSyncManager.resolveCloudRoot()
+        // Resolve iCloud container off the main thread at startup, materialize projects/,
+        // and promote any devicectl-preloaded project into iCloud + mark local vault excluded from backup.
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let root = CloudSyncManager.resolveCloudRoot()
+            if let projectsURL = root.projectsURL {
+                try? FileManager.default.createDirectory(at: projectsURL, withIntermediateDirectories: true)
+            }
+            if let promoted = Self.promotePreloadedProjectsIfNeeded(cloudProjectsURL: root.projectsURL) {
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if self.projectDirectoryURL == nil && self.pendingProject == nil {
+                        if self.pageReady {
+                            self.loadProject(url: promoted, id: nil)
+                        } else {
+                            self.pendingProject = promoted
+                        }
+                    }
+                }
+            }
         }
 
         resourceDirectory = Bundle.main.resourceURL?.appendingPathComponent("web", isDirectory: true)
@@ -138,6 +154,74 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
 
     func enqueueExternalURL(_ url: URL) {
         pendingProject = url
+    }
+
+    private static func markExcludedFromBackupRecursively(_ root: URL) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: root.path) else { return }
+        func mark(_ u: URL) {
+            var mutable = u
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try? mutable.setResourceValues(values)
+        }
+        mark(root)
+        if let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: nil) {
+            for case let item as URL in enumerator {
+                mark(item)
+            }
+        }
+    }
+
+    /// Promotes any project staged under Documents/PreloadToCloud/<slug>/ (e.g. via devicectl)
+    /// into the live iCloud ubiquity container (or Documents/Projects fallback) and removes the staging copy.
+    private static func promotePreloadedProjectsIfNeeded(cloudProjectsURL: URL?) -> URL? {
+        markExcludedFromBackupRecursively(LocalMediaVault.baseDirectory)
+        markExcludedFromBackupRecursively(LocalMediaVault.processedCacheRoot)
+        let fm = FileManager.default
+        guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return nil }
+        let preloadRoot = docs.appendingPathComponent("PreloadToCloud", isDirectory: true)
+        guard let entries = try? fm.contentsOfDirectory(
+            at: preloadRoot,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ), !entries.isEmpty else { return nil }
+
+        let targetRoot = cloudProjectsURL ?? ProjectStore.baseDirectory
+        try? fm.createDirectory(at: targetRoot, withIntermediateDirectories: true)
+
+        var firstPromoted: URL?
+        for srcDir in entries {
+            let vals = try? srcDir.resourceValues(forKeys: [.isDirectoryKey])
+            guard vals?.isDirectory == true, ProjectStore.isProjectDirectory(srcDir) else { continue }
+            let dstDir = targetRoot.appendingPathComponent(srcDir.lastPathComponent, isDirectory: true)
+            if fm.fileExists(atPath: dstDir.path) {
+                try? fm.removeItem(at: srcDir)
+                if firstPromoted == nil { firstPromoted = dstDir }
+                continue
+            }
+            var movedOK = false
+            var coordErr: NSError?
+            let coordinator = NSFileCoordinator(filePresenter: nil)
+            coordinator.coordinate(writingItemAt: dstDir, options: .forReplacing, error: &coordErr) { targetURL in
+                do {
+                    try fm.moveItem(at: srcDir, to: targetURL)
+                    movedOK = true
+                } catch {
+                    if (try? fm.copyItem(at: srcDir, to: targetURL)) != nil {
+                        try? fm.removeItem(at: srcDir)
+                        movedOK = true
+                    }
+                }
+            }
+            if movedOK && firstPromoted == nil {
+                firstPromoted = dstDir
+            }
+        }
+        if let remaining = try? fm.contentsOfDirectory(atPath: preloadRoot.path), remaining.isEmpty {
+            try? fm.removeItem(at: preloadRoot)
+        }
+        return firstPromoted
     }
 
     func handleExternalURL(_ url: URL) {
