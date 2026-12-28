@@ -13,13 +13,15 @@ enum AudioPreprocess {
         let path: String
         let role: String
         let channelIndex: Int?
+        let activeRanges: [(start: Double, end: Double)]?
 
-        init(id: String, name: String, path: String, role: String, channelIndex: Int? = nil) {
+        init(id: String, name: String, path: String, role: String, channelIndex: Int? = nil, activeRanges: [(start: Double, end: Double)]? = nil) {
             self.id = id
             self.name = name
             self.path = path
             self.role = role
             self.channelIndex = channelIndex
+            self.activeRanges = activeRanges
         }
     }
 
@@ -28,7 +30,17 @@ enum AudioPreprocess {
         let denoiseStrength: Double
         let highPassHz: Double
         let equalizeLoudness: Bool
+        let levelOverTime: Bool
         let targetLufs: Double
+
+        init(denoise: Bool, denoiseStrength: Double, highPassHz: Double, equalizeLoudness: Bool, levelOverTime: Bool = true, targetLufs: Double) {
+            self.denoise = denoise
+            self.denoiseStrength = denoiseStrength
+            self.highPassHz = highPassHz
+            self.equalizeLoudness = equalizeLoudness
+            self.levelOverTime = levelOverTime
+            self.targetLufs = targetLufs
+        }
     }
 
     private struct BiquadHPF {
@@ -109,8 +121,13 @@ enum AudioPreprocess {
         let fftSize: Int
         let noisePSD: [Float]
         let noiseFloorDb: Double
+        let meanQuietEnergy: Double
         let measuredLufs: Double
         let speechDetected: Bool
+        let channelLufs: [Double]
+        let channelSpeechDetected: [Bool]
+        let blockEnergies: [Double]
+        let blockActiveMask: [Bool]
     }
 
     static func handle(payload: [String: Any], progress: ((String, Double) -> Void)? = nil) throws -> [String: Any] {
@@ -127,8 +144,9 @@ enum AudioPreprocess {
         let denoiseStrength = max(0.0, min(1.0, (payload["denoiseStrength"] as? NSNumber)?.doubleValue ?? 0.65))
         let highPassHz = max(0.0, min(300.0, (payload["highPassHz"] as? NSNumber)?.doubleValue ?? 80.0))
         let equalizeLoudness = (payload["equalizeLoudness"] as? Bool) ?? true
+        let levelOverTime = (payload["levelOverTime"] as? Bool) ?? equalizeLoudness
         let targetLufs = max(-36.0, min(-6.0, (payload["targetLufs"] as? NSNumber)?.doubleValue ?? -18.0))
-        let options = Options(denoise: denoise, denoiseStrength: denoiseStrength, highPassHz: highPassHz, equalizeLoudness: equalizeLoudness, targetLufs: targetLufs)
+        let options = Options(denoise: denoise, denoiseStrength: denoiseStrength, highPassHz: highPassHz, equalizeLoudness: equalizeLoudness, levelOverTime: levelOverTime, targetLufs: targetLufs)
 
         let sources = try rawSources.map { item -> SourceInput in
             guard let id = item["id"] as? String, !id.isEmpty,
@@ -147,7 +165,19 @@ enum AudioPreprocess {
             } else {
                 channelIndex = nil
             }
-            return SourceInput(id: id, name: name, path: path, role: role, channelIndex: channelIndex)
+            let activeRanges: [(start: Double, end: Double)]?
+            if let rawRanges = item["activeRanges"] as? [[String: Any]] {
+                let parsed = rawRanges.compactMap { r -> (start: Double, end: Double)? in
+                    guard let s = (r["start"] as? NSNumber)?.doubleValue,
+                          let e = (r["end"] as? NSNumber)?.doubleValue,
+                          s.isFinite, e.isFinite, s >= 0, e > s else { return nil }
+                    return (s, e)
+                }
+                activeRanges = parsed.isEmpty ? nil : parsed
+            } else {
+                activeRanges = nil
+            }
+            return SourceInput(id: id, name: name, path: path, role: role, channelIndex: channelIndex, activeRanges: activeRanges)
         }
 
         let totalSteps = Double(sources.count * 2)
@@ -157,7 +187,7 @@ enum AudioPreprocess {
         for (index, src) in sources.enumerated() {
             progress?("Analyzing \(src.name)…", Double(index) / totalSteps)
             let url = URL(fileURLWithPath: src.path)
-            analyses.append(try analyzeSource(url: url, channelIndex: src.channelIndex, options: options))
+            analyses.append(try analyzeSource(url: url, channelIndex: src.channelIndex, activeRanges: src.activeRanges, options: options))
         }
 
         var results = [[String: Any]]()
@@ -170,6 +200,36 @@ enum AudioPreprocess {
             } else {
                 gainDb = 0.0
             }
+            // Spatial balance across channels for stereo sources (e.g. Left vs Right imbalance)
+            var channelGainsDb = [Double](repeating: gainDb, count: analysis.channels)
+            if options.equalizeLoudness && analysis.channels >= 2 && analysis.channelLufs.count == analysis.channels {
+                let allActive = analysis.channelSpeechDetected.allSatisfy { $0 }
+                if allActive {
+                    let rawPerCh = analysis.channelLufs.map { max(-18.0, min(24.0, options.targetLufs - $0)) }
+                    let meanChGain = rawPerCh.reduce(0, +) / Double(rawPerCh.count)
+                    // Clamp per-channel spatial offset to +-12 dB around mean so natural stereo balance is preserved safely
+                    channelGainsDb = rawPerCh.map { g in
+                        let offset = max(-12.0, min(12.0, g - meanChGain))
+                        return max(-18.0, min(24.0, meanChGain + offset))
+                    }
+                }
+            }
+            // Temporal phrase-level gain rider (smooth macro loudness over time without squashing emphasis)
+            let timeDeltaCurveDb: [Float]
+            if options.levelOverTime && analysis.speechDetected {
+                timeDeltaCurveDb = computeTimeGainCurve(
+                    blockEnergies: analysis.blockEnergies,
+                    activeMask: analysis.blockActiveMask,
+                    meanQuietEnergy: analysis.meanQuietEnergy,
+                    globalLufs: analysis.measuredLufs,
+                    targetLufs: options.targetLufs,
+                    baseGainDb: gainDb
+                )
+            } else {
+                timeDeltaCurveDb = []
+            }
+            let minDelta = Double(timeDeltaCurveDb.min() ?? 0)
+            let maxDelta = Double(timeDeltaCurveDb.max() ?? 0)
             let outURL = outputDir.appendingPathComponent("\(src.id).wav")
             progress?("Cleaning & leveling \(src.name)…", Double(sources.count + index) / totalSteps)
             let renderStats = try renderProcessedWAV(
@@ -177,7 +237,8 @@ enum AudioPreprocess {
                 destinationURL: outURL,
                 analysis: analysis,
                 options: options,
-                gainDb: gainDb
+                channelGainsDb: channelGainsDb,
+                timeDeltaCurveDb: timeDeltaCurveDb
             )
             results.append([
                 "sourceId": src.id,
@@ -185,6 +246,8 @@ enum AudioPreprocess {
                 "measuredLufs": analysis.measuredLufs,
                 "targetLufs": options.targetLufs,
                 "appliedGainDb": gainDb,
+                "channelGainsDb": channelGainsDb,
+                "levelerRangeDb": [minDelta, maxDelta],
                 "noiseFloorDb": analysis.noiseFloorDb,
                 "peakReductionDb": renderStats.peakReductionDb,
                 "processedPeaks": renderStats.peaks
@@ -197,14 +260,150 @@ enum AudioPreprocess {
             "denoiseStrength": options.denoiseStrength,
             "highPassHz": options.highPassHz,
             "equalizeLoudness": options.equalizeLoudness,
+            "levelOverTime": options.levelOverTime,
             "targetLufs": options.targetLufs,
             "results": results
         ]
     }
 
+    // MARK: - Temporal Speech-Gated Loudness Rider (Preserves Vocal Emphasis)
+
+    /// Computes a smooth, zero-phase gain delta curve (dB per 100 ms block) around `baseGainDb`.
+    /// Uses an 8.1-second (±4.0 s) speech-gated phrase window + two-pass ±2.0 s zero-phase smoothing
+    /// and a 1.5 dB/s slew cap so macro level drift over minutes is leveled while short stressed
+    /// words, laughs, and punchlines keep their natural dynamic emphasis.
+    static func computeTimeGainCurve(
+        blockEnergies: [Double],
+        activeMask: [Bool],
+        meanQuietEnergy: Double,
+        globalLufs: Double,
+        targetLufs: Double,
+        baseGainDb: Double,
+        maxBoostDb: Double = 10.0,
+        maxCutDb: Double = 8.0
+    ) -> [Float] {
+        let n = blockEnergies.count
+        guard n >= 100 else { return [] }
+
+        let globalEnergy = pow(10.0, (globalLufs + 0.691) / 10.0)
+        let sortedEnergies = blockEnergies.sorted()
+        let p5Energy = sortedEnergies[min(n - 1, max(0, Int(Double(n) * 0.05)))]
+        let estNoiseEnergy = (meanQuietEnergy > 0 && meanQuietEnergy < globalEnergy * 0.05) ? max(p5Energy, meanQuietEnergy) : p5Energy
+        let estNoiseDb = min(10.0 * log10(max(estNoiseEnergy, 1e-12)), globalLufs - 24.0)
+        let speechGateDb = max(-55.0, max(estNoiseDb + 6.0, globalLufs - 20.0))
+        var speechBlock = [Bool](repeating: false, count: n)
+        var speechIndices = [Int]()
+        speechIndices.reserveCapacity(n / 2)
+        for i in 0..<n {
+            let inRange = i < activeMask.count ? activeMask[i] : true
+            guard inRange else { continue }
+            let e = blockEnergies[i]
+            let blockDb = -0.691 + 10.0 * log10(max(e, 1e-12))
+            if blockDb > speechGateDb {
+                speechBlock[i] = true
+                speechIndices.append(i)
+            }
+        }
+        guard speechIndices.count >= 10 else { return [] }
+
+        // Prefix sums of active speech energies & counts for O(n) ±4.0 s sliding window
+        var sumEnergy = [Double](repeating: 0, count: n + 1)
+        var sumCount = [Int](repeating: 0, count: n + 1)
+        for i in 0..<n {
+            sumEnergy[i + 1] = sumEnergy[i] + (speechBlock[i] ? blockEnergies[i] : 0)
+            sumCount[i + 1] = sumCount[i] + (speechBlock[i] ? 1 : 0)
+        }
+
+        let halfWin = 40 // ±4.0 s (8.1 s total phrase window preserves word-level emphasis)
+        var rawDelta = [Double](repeating: 0, count: n)
+        for i in speechIndices {
+            let lo = max(0, i - halfWin)
+            let hi = min(n, i + halfWin + 1)
+            let cnt = sumCount[hi] - sumCount[lo]
+            let localMean = cnt > 0 ? (sumEnergy[hi] - sumEnergy[lo]) / Double(cnt) : globalEnergy
+            // Blend sparse windows (< 0.8 s speech) gently toward global energy to avoid boosting isolated clicks/syllables
+            let weight = min(1.0, Double(cnt) / 8.0)
+            let blendedEnergy = weight * localMean + (1.0 - weight) * globalEnergy
+            let localLufs = -0.691 + 10.0 * log10(max(blendedEnergy, 1e-12))
+            let desiredTotal = targetLufs - localLufs
+            let delta = max(-maxCutDb, min(maxBoostDb, desiredTotal - baseGainDb))
+            rawDelta[i] = delta
+        }
+
+        // Hold & linearly interpolate across non-speech gaps (never pump background noise during pauses)
+        let firstSpeech = speechIndices[0]
+        for i in 0..<firstSpeech { rawDelta[i] = rawDelta[firstSpeech] }
+        for k in 0..<(speechIndices.count - 1) {
+            let a = speechIndices[k]
+            let b = speechIndices[k + 1]
+            let span = b - a
+            if span > 1 {
+                let va = rawDelta[a]
+                let vb = rawDelta[b]
+                for i in (a + 1)..<b {
+                    let frac = Double(i - a) / Double(span)
+                    rawDelta[i] = va + (vb - va) * frac
+                }
+            }
+        }
+        let lastSpeech = speechIndices[speechIndices.count - 1]
+        if lastSpeech + 1 < n {
+            for i in (lastSpeech + 1)..<n { rawDelta[i] = rawDelta[lastSpeech] }
+        }
+
+        // Two-pass zero-phase moving average (±2.0 s -> smooth triangular/Gaussian-like response)
+        func boxSmooth(_ input: [Double], half: Int) -> [Double] {
+            var ps = [Double](repeating: 0, count: n + 1)
+            for i in 0..<n { ps[i + 1] = ps[i] + input[i] }
+            var out = [Double](repeating: 0, count: n)
+            for i in 0..<n {
+                let lo = max(0, i - half)
+                let hi = min(n, i + half + 1)
+                out[i] = (ps[hi] - ps[lo]) / Double(hi - lo)
+            }
+            return out
+        }
+        var smooth = boxSmooth(boxSmooth(rawDelta, half: 20), half: 20)
+
+        // Gentle bidirectional slew-rate cap (max 1.5 dB/s = 0.15 dB per 100 ms block)
+        let maxStep = 0.15
+        for i in 1..<n {
+            if smooth[i] > smooth[i - 1] + maxStep { smooth[i] = smooth[i - 1] + maxStep }
+            else if smooth[i] < smooth[i - 1] - maxStep { smooth[i] = smooth[i - 1] - maxStep }
+        }
+        for i in stride(from: n - 2, through: 0, by: -1) {
+            if smooth[i] > smooth[i + 1] + maxStep { smooth[i] = smooth[i + 1] + maxStep }
+            else if smooth[i] < smooth[i + 1] - maxStep { smooth[i] = smooth[i + 1] - maxStep }
+        }
+
+        return smooth.map { Float(max(-maxCutDb, min(maxBoostDb, $0))) }
+    }
+
     // MARK: - Pass 1: Streaming Noise Spectrum & Gated Speech Loudness
 
-    private static func analyzeSource(url: URL, channelIndex: Int? = nil, options: Options) throws -> AnalysisResult {
+    private static func gatedLufs(energies: [Double], activeMask: [Bool], meanQuietEnergy: Double) -> (lufs: Double, detected: Bool) {
+        var gated: [Double] = []
+        gated.reserveCapacity(energies.count)
+        for i in 0..<energies.count {
+            if i < activeMask.count && !activeMask[i] { continue }
+            let e = energies[i]
+            if (-0.691 + 10.0 * log10(max(e, 1e-12))) > -70.0 {
+                gated.append(e)
+            }
+        }
+        let speechCandidates = gated.filter { $0 > meanQuietEnergy * 3.0 }
+        let gatePool = speechCandidates.isEmpty ? gated : speechCandidates
+        guard !gatePool.isEmpty else { return (-70.0, false) }
+        let zAbs = gatePool.reduce(0, +) / Double(gatePool.count)
+        let relGate = -0.691 + 10.0 * log10(max(zAbs, 1e-12)) - 10.0
+        let relGated = gatePool.filter { (-0.691 + 10.0 * log10(max($0, 1e-12))) > relGate }
+        let finalBlocks = relGated.isEmpty ? gatePool : relGated
+        let zRel = finalBlocks.reduce(0, +) / Double(finalBlocks.count)
+        let lufs = -0.691 + 10.0 * log10(max(zRel, 1e-12))
+        return (lufs, lufs > -65.0)
+    }
+
+    private static func analyzeSource(url: URL, channelIndex: Int? = nil, activeRanges: [(start: Double, end: Double)]? = nil, options: Options) throws -> AnalysisResult {
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw StudioError.message("Audio file not found: \(url.path)")
         }
@@ -230,8 +429,10 @@ enum AudioPreprocess {
 
         var sampleRate = 48_000.0
         var channels = 1
+        var outChannels = 1
         var totalFrames: Int64 = 0
         var hpf: BiquadHPF?
+        var chHpfs = [BiquadHPF]()
         var fftSize = 1024
         var hop = 512
         var halfN = 512
@@ -242,7 +443,9 @@ enum AudioPreprocess {
         var stftBuffer = [Float]()
         var frameEnergySamples = [(energy: Float, power: [Float])]()
         var blockEnergies = [Double]()
+        var channelBlockEnergies = [[Double]]()
         var blockSumSq = 0.0
+        var chBlockSumSq = [Double]()
         var blockCount = 0
         var blockSize = 4800 // 100 ms
 
@@ -251,7 +454,12 @@ enum AudioPreprocess {
         func initFormat(sr: Double, ch: Int) throws {
             sampleRate = sr
             channels = max(1, ch)
-            hpf = BiquadHPF(sampleRate: sr, cutoffHz: options.highPassHz > 0 ? options.highPassHz : 80.0)
+            outChannels = channelIndex == nil ? channels : 1
+            let cutoff = options.highPassHz > 0 ? options.highPassHz : 80.0
+            hpf = BiquadHPF(sampleRate: sr, cutoffHz: cutoff)
+            chHpfs = (0..<outChannels).map { _ in BiquadHPF(sampleRate: sr, cutoffHz: cutoff) }
+            channelBlockEnergies = Array(repeating: [Double](), count: outChannels)
+            chBlockSumSq = [Double](repeating: 0, count: outChannels)
             fftSize = sr > 24_000 ? 1024 : 512
             hop = fftSize / 2
             halfN = fftSize / 2
@@ -293,11 +501,16 @@ enum AudioPreprocess {
                     if let chIdx = channelIndex {
                         let s = samples[f * ch + chIdx]
                         mono = s.isFinite ? s : 0
+                        let cf = chHpfs[0].process(mono)
+                        chBlockSumSq[0] += Double(cf) * Double(cf)
                     } else {
                         var sum: Float = 0
                         for c in 0..<ch {
                             let s = samples[f * ch + c]
-                            sum += s.isFinite ? s : 0
+                            let clean = s.isFinite ? s : 0
+                            sum += clean
+                            let cf = chHpfs[c].process(clean)
+                            chBlockSumSq[c] += Double(cf) * Double(cf)
                         }
                         mono = sum / Float(ch)
                     }
@@ -307,6 +520,10 @@ enum AudioPreprocess {
                     blockCount += 1
                     if blockCount == blockSize {
                         blockEnergies.append(blockSumSq / Double(blockSize))
+                        for c in 0..<outChannels {
+                            channelBlockEnergies[c].append(chBlockSumSq[c] / Double(blockSize))
+                            chBlockSumSq[c] = 0
+                        }
                         blockSumSq = 0
                         blockCount = 0
                     }
@@ -338,6 +555,9 @@ enum AudioPreprocess {
         if reader.status == .failed { throw reader.error ?? StudioError.message("Audio decoding failed.") }
         if blockCount > 0 {
             blockEnergies.append(blockSumSq / Double(blockCount))
+            for c in 0..<outChannels {
+                channelBlockEnergies[c].append(chBlockSumSq[c] / Double(blockCount))
+            }
         }
 
         // Compute stationary noise PSD from quietest frames
@@ -361,28 +581,37 @@ enum AudioPreprocess {
             noiseFloorDb = 10.0 * log10(max(meanQuietEnergy, 1e-12))
         }
 
-        // Compute two-stage gated LUFS approximation above stationary noise floor
-        let absGated = blockEnergies.filter { (-0.691 + 10.0 * log10(max($0, 1e-12))) > -70.0 }
-        let speechCandidates = absGated.filter { $0 > meanQuietEnergy * 3.0 }
-        let gatePool = speechCandidates.isEmpty ? absGated : speechCandidates
-        let measuredLufs: Double
-        let speechDetected: Bool
-        if !gatePool.isEmpty {
-            let zAbs = gatePool.reduce(0, +) / Double(gatePool.count)
-            let relGate = -0.691 + 10.0 * log10(max(zAbs, 1e-12)) - 10.0
-            let relGated = gatePool.filter { (-0.691 + 10.0 * log10(max($0, 1e-12))) > relGate }
-            let finalBlocks = relGated.isEmpty ? gatePool : relGated
-            let zRel = finalBlocks.reduce(0, +) / Double(finalBlocks.count)
-            measuredLufs = -0.691 + 10.0 * log10(max(zRel, 1e-12))
-            speechDetected = measuredLufs > -65.0
-        } else {
-            measuredLufs = -70.0
-            speechDetected = false
+        // Restrict speech loudness measurement to active (non-cut/non-bleed) clip ranges when provided
+        var blockActiveMask = [Bool](repeating: true, count: blockEnergies.count)
+        if let ranges = activeRanges, !ranges.isEmpty, !blockEnergies.isEmpty {
+            blockActiveMask = [Bool](repeating: false, count: blockEnergies.count)
+            let sortedRanges = ranges.sorted { $0.start < $1.start }
+            var rIdx = 0
+            for b in 0..<blockEnergies.count {
+                let bStart = Double(b) * 0.1
+                let bEnd = bStart + 0.1
+                while rIdx < sortedRanges.count && sortedRanges[rIdx].end <= bStart { rIdx += 1 }
+                if rIdx < sortedRanges.count && sortedRanges[rIdx].start < bEnd {
+                    blockActiveMask[b] = true
+                }
+            }
+            if !blockActiveMask.contains(true) {
+                blockActiveMask = [Bool](repeating: true, count: blockEnergies.count)
+            }
+        }
+
+        let overall = gatedLufs(energies: blockEnergies, activeMask: blockActiveMask, meanQuietEnergy: meanQuietEnergy)
+        var channelLufs = [Double]()
+        var channelSpeechDetected = [Bool]()
+        for c in 0..<outChannels {
+            let res = gatedLufs(energies: channelBlockEnergies[c], activeMask: blockActiveMask, meanQuietEnergy: meanQuietEnergy)
+            channelLufs.append(res.lufs)
+            channelSpeechDetected.append(res.detected)
         }
 
         return AnalysisResult(
             sampleRate: sampleRate,
-            channels: channelIndex == nil ? channels : 1,
+            channels: outChannels,
             sourceChannels: channels,
             channelIndex: channelIndex,
             totalFrames: totalFrames,
@@ -390,19 +619,25 @@ enum AudioPreprocess {
             fftSize: fftSize,
             noisePSD: noisePSD,
             noiseFloorDb: noiseFloorDb,
-            measuredLufs: measuredLufs,
-            speechDetected: speechDetected
+            meanQuietEnergy: meanQuietEnergy,
+            measuredLufs: overall.lufs,
+            speechDetected: overall.detected,
+            channelLufs: channelLufs,
+            channelSpeechDetected: channelSpeechDetected,
+            blockEnergies: blockEnergies,
+            blockActiveMask: blockActiveMask
         )
     }
 
-    // MARK: - Pass 2: Streaming Denoise + Gain + Limiter -> Atomic WAV
+    // MARK: - Pass 2: Streaming Denoise + Spatial/Temporal Gain + Limiter -> Atomic WAV
 
     private static func renderProcessedWAV(
         sourceURL: URL,
         destinationURL: URL,
         analysis: AnalysisResult,
         options: Options,
-        gainDb: Double
+        channelGainsDb: [Double],
+        timeDeltaCurveDb: [Float]
     ) throws -> (peaks: [Double], peakReductionDb: Double) {
         let asset = AVURLAsset(url: sourceURL)
         guard let track = asset.tracks(withMediaType: .audio).first else {
@@ -458,7 +693,10 @@ enum AudioPreprocess {
             defer { try? file.close() }
             try file.seekToEnd()
 
-            let linearGain = Float(pow(10.0, gainDb / 20.0))
+            let baseChannelGainsDb = (0..<ch).map { c in c < channelGainsDb.count ? channelGainsDb[c] : (channelGainsDb.first ?? 0.0) }
+            let baseLinearGains = baseChannelGainsDb.map { Float(pow(10.0, $0 / 20.0)) }
+            let hasTimeCurve = !timeDeltaCurveDb.isEmpty
+            let blockFrames = max(1.0, (sr * 0.1).rounded())
             let alpha: Float = 0.92
             let beta = Float(1.0 + 1.5 * options.denoiseStrength)
             let floorGain = Float(pow(10.0, -(6.0 + 18.0 * options.denoiseStrength) / 20.0))
@@ -475,6 +713,16 @@ enum AudioPreprocess {
             var skippedInitialPad = false
             var writtenFrames: Int64 = 0
 
+            func timeMultiplier(at globalFrame: Int64) -> Float {
+                guard hasTimeCurve else { return 1.0 }
+                let pos = Double(globalFrame) / blockFrames
+                let idx0 = max(0, min(timeDeltaCurveDb.count - 1, Int(floor(pos))))
+                let idx1 = min(timeDeltaCurveDb.count - 1, idx0 + 1)
+                let frac = Float(max(0.0, min(1.0, pos - Double(idx0))))
+                let deltaDb = timeDeltaCurveDb[idx0] + (timeDeltaCurveDb[idx1] - timeDeltaCurveDb[idx0]) * frac
+                return pow(10.0, deltaDb / 20.0)
+            }
+
             func emitFrames(_ perChannel: [[Float]], count: Int) throws {
                 let toWrite = Int(min(Int64(count), totalFrames - writtenFrames))
                 guard toWrite > 0 else { return }
@@ -484,9 +732,10 @@ enum AudioPreprocess {
                     for f in 0..<toWrite {
                         let globalFrame = writtenFrames + Int64(f)
                         let peakIndex = min(peakCount - 1, max(0, Int(Double(globalFrame) / Double(max(1, totalFrames)) * Double(peakCount))))
+                        let tMul = timeMultiplier(at: globalFrame)
                         var framePeak: Float = 0
                         for c in 0..<ch {
-                            let gained = perChannel[c][f] * linearGain
+                            let gained = perChannel[c][f] * baseLinearGains[c] * tMul
                             let limited = limiters[c].process(gained)
                             if limited.reductionDb > maxReductionDb { maxReductionDb = limited.reductionDb }
                             framePeak = max(framePeak, abs(limited.sample))

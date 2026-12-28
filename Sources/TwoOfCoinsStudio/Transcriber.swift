@@ -545,7 +545,7 @@ final class Transcriber: NSObject, NativeTranscribing, URLSessionDataDelegate {
             process.arguments = ["-m", store.path(op.model).path, "-f", wav.path, "-l", "auto", "-ojf", "-of", output.path,
                                  "-pp", "-t", String(min(8, max(2, ProcessInfo.processInfo.activeProcessorCount - 2))),
                                  "-p", "1", "-dtw", op.model.id.replacingOccurrences(of: "-", with: "."), "-nfa",
-                                 "-nf", "-mc", "32", "--carry-initial-prompt",
+                                 "-mc", "32", "--carry-initial-prompt",
                                  "--prompt", "这是一段中英混合播客。嗯, 那个, 就是, 然后, 呃, um, you know, uh, like, I mean, um, you know."]
             let pipe = Pipe(); process.standardError = pipe; process.standardOutput = FileHandle.nullDevice
             // A lock protects the bounded diagnostic tail consumed by the pipe queue.

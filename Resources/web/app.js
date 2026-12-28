@@ -4038,6 +4038,7 @@ function openPreprocessDialog(){
   $('ppDenoise').checked=ap.denoise!==false;
   $('ppDenoiseStrength').value=String(ap.denoiseStrength??0.65);
   $('ppEqualize').checked=ap.equalizeLoudness!==false;
+  if($('ppLevelOverTime'))$('ppLevelOverTime').checked=ap.levelOverTime!==false;
   $('ppTargetLufs').value=String(ap.targetLufs??-18);
   $('ppBypass').hidden=!ap.perSource;
   if(ap.perSource){
@@ -4063,7 +4064,7 @@ $('ppBypass').onclick=()=>{
 $('ppRun').onclick=async()=>{
   if(busy||arrangementBlocked()||!project.sources.length)return;
   const denoise=$('ppDenoise').checked,denoiseStrength=Number($('ppDenoiseStrength').value)||0.65;
-  const equalizeLoudness=$('ppEqualize').checked,targetLufs=Number($('ppTargetLufs').value)||-18;
+  const equalizeLoudness=$('ppEqualize').checked,levelOverTime=$('ppLevelOverTime')?Boolean($('ppLevelOverTime').checked):equalizeLoudness,targetLufs=Number($('ppTargetLufs').value)||-18;
   $('preprocessDialog').close();
   work('Preprocessing audio');
   try{
@@ -4073,18 +4074,21 @@ $('ppRun').onclick=async()=>{
     const targetSources=speakerSources.length?speakerSources:project.sources;
     const res=await native('preprocessAudio',{
       projectName:project.name,
-      sources:targetSources.map(s=>({id:s.id,name:s.name,path:s.path,role:'speaker',...(Number.isInteger(s.channelIndex)?{channelIndex:s.channelIndex}:{})})),
-      denoise,denoiseStrength,highPassHz:80,equalizeLoudness,targetLufs
+      sources:targetSources.map(s=>{
+        const activeRanges=C.sourceActiveRanges(project,s.id);
+        return {id:s.id,name:s.name,path:s.path,role:'speaker',...(Number.isInteger(s.channelIndex)?{channelIndex:s.channelIndex}:{}),...(activeRanges?{activeRanges}:{})};
+      }),
+      denoise,denoiseStrength,highPassHz:80,equalizeLoudness,levelOverTime,targetLufs
     });
     const perSource={...(project.audioProcessing?.perSource||{})};
     const nextSources=project.sources.map(s=>{
       const hit=(res.results||[]).find(r=>r.sourceId===s.id);
       if(!hit)return s;
-      perSource[s.id]={processedPath:hit.processedPath,measuredLufs:hit.measuredLufs,appliedGainDb:hit.appliedGainDb,noiseFloorDb:hit.noiseFloorDb,peakReductionDb:hit.peakReductionDb};
+      perSource[s.id]={processedPath:hit.processedPath,measuredLufs:hit.measuredLufs,appliedGainDb:hit.appliedGainDb,noiseFloorDb:hit.noiseFloorDb,peakReductionDb:hit.peakReductionDb,...(Array.isArray(hit.channelGainsDb)?{channelGainsDb:hit.channelGainsDb}:{}),...(Array.isArray(hit.levelerRangeDb)?{levelerRangeDb:hit.levelerRangeDb}:{})};
       return {...s,processedPath:hit.processedPath,processedPeaks:hit.processedPeaks};
     });
-    checkpoint('preprocess','Preprocessed audio (denoise & equalize)',{denoise,denoiseStrength,equalizeLoudness,targetLufs});
-    project={...project,sources:nextSources,audioProcessing:{enabled:true,denoise,denoiseStrength,highPassHz:80,equalizeLoudness,targetLufs,perSource}};
+    checkpoint('preprocess','Preprocessed audio (denoise & equalize)',{denoise,denoiseStrength,equalizeLoudness,levelOverTime,targetLufs});
+    project={...project,sources:nextSources,audioProcessing:{enabled:true,denoise,denoiseStrength,highPassHz:80,equalizeLoudness,levelOverTime,targetLufs,perSource}};
     changed(true);
     toast('Audio cleaned and equalized across speakers.');
   }catch(e){fail(e,true);}finally{finished();}

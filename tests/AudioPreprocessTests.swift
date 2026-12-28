@@ -172,6 +172,93 @@ import AVFoundation
         let splitLevelDiffDb = abs(20.0 * log10(max(lInL, 1e-6) / max(rInR, 1e-6)))
         assert(splitLevelDiffDb < 2.5, "Split-stereo speakers should equalize to similar loudness (diff=\(splitLevelDiffDb) dB)")
 
-        print("PASS: STFT Wiener denoising (\(String(format: "%.1f", noiseReductionDb)) dB reduction), cross-speaker equalization (\(String(format: "%.2f", diffDb)) dB delta), zero-latency alignment, limiter, and split-stereo mono preprocessing.")
+        // 1. Spatial L/R balance on an unsplit stereo recording (Left 10 dB louder than Right)
+        let imbURL = dir.appendingPathComponent("stereo_imbalanced.wav")
+        let imbBuf = AVAudioPCMBuffer(pcmFormat: stereoFmt, frameCapacity: AVAudioFrameCount(totalFrames))!
+        imbBuf.frameLength = AVAudioFrameCount(totalFrames)
+        for i in 0..<totalFrames {
+            let t = Double(i) / Double(sr)
+            let on = (t >= 0.5 && t <= 3.5)
+            imbBuf.floatChannelData![0][i] = on ? Float(0.32 * sin(2 * .pi * 340 * t)) : 0
+            imbBuf.floatChannelData![1][i] = on ? Float(0.10 * sin(2 * .pi * 340 * t)) : 0
+        }
+        do { let f = try AVAudioFile(forWriting: imbURL, settings: stSettings); try f.write(from: imbBuf) }
+        let imbResp = try AudioPreprocess.handle(payload: [
+            "outputDir": dir.appendingPathComponent("processed_imb", isDirectory: true).path,
+            "denoise": false,
+            "equalizeLoudness": true,
+            "levelOverTime": false,
+            "targetLufs": -18.0,
+            "sources": [["id": "st1", "name": "Imbalanced", "path": imbURL.path, "role": "speaker"]]
+        ])
+        let imbOutURL = URL(fileURLWithPath: (imbResp["results"] as! [[String: Any]])[0]["processedPath"] as! String)
+        let imbFile = try AVAudioFile(forReading: imbOutURL)
+        assert(imbFile.processingFormat.channelCount == 2)
+        let imbOutBuf = AVAudioPCMBuffer(pcmFormat: stereoFmt, frameCapacity: AVAudioFrameCount(imbFile.length))!
+        try imbFile.read(into: imbOutBuf)
+        let imbL = Array(UnsafeBufferPointer(start: imbOutBuf.floatChannelData![0], count: Int(imbOutBuf.frameLength)))
+        let imbR = Array(UnsafeBufferPointer(start: imbOutBuf.floatChannelData![1], count: Int(imbOutBuf.frameLength)))
+        let imbDiffDb = abs(20.0 * log10(max(rms(imbL, startSec: 1.0, endSec: 3.0, sr: Double(sr)), 1e-6) / max(rms(imbR, startSec: 1.0, endSec: 3.0, sr: Double(sr)), 1e-6)))
+        assert(imbDiffDb < 1.5, "Unsplit stereo L/R channels should balance spatially (got \(imbDiffDb) dB diff)")
+
+        // 2. Temporal loudness leveling: evens out 12 dB macro drift over 36 s while preserving a 0.5 s +5 dB emphasized word
+        let longDur = 36
+        let longFrames = sr * longDur
+        var drift = [Float](repeating: 0, count: longFrames)
+        for i in 0..<longFrames {
+            let t = Double(i) / Double(sr)
+            let amp: Float
+            if t >= 0.5 && t < 15.0 {
+                amp = 0.08 // quiet first half
+            } else if t >= 15.0 && t < 18.0 {
+                amp = 0.0 // pause (must stay silent, no pumping)
+            } else if t >= 26.0 && t < 26.5 {
+                amp = 0.56 // +4.9 dB emphasized word inside loud second half!
+            } else if t >= 18.0 && t < 35.5 {
+                amp = 0.32 // loud second half (+12 dB louder than first half)
+            } else {
+                amp = 0.0
+            }
+            drift[i] = amp * Float(sin(2 * .pi * 380 * t)) + 0.001 * nextWhite()
+        }
+        let driftURL = dir.appendingPathComponent("drift_emphasis.wav")
+        try writeTestWav(url: driftURL, sampleRate: sr, samples: drift)
+        let driftResp = try AudioPreprocess.handle(payload: [
+            "outputDir": dir.appendingPathComponent("processed_drift", isDirectory: true).path,
+            "denoise": false,
+            "equalizeLoudness": true,
+            "levelOverTime": true,
+            "targetLufs": -18.0,
+            "sources": [["id": "dr", "name": "Drift", "path": driftURL.path, "role": "speaker"]]
+        ])
+        let driftRes = (driftResp["results"] as! [[String: Any]])[0]
+        let driftOut = try readMonoFloat(url: URL(fileURLWithPath: driftRes["processedPath"] as! String)).samples
+        let firstHalfRms = rms(driftOut, startSec: 2.0, endSec: 13.0, sr: Double(sr))
+        let secondHalfRms = rms(driftOut, startSec: 20.0, endSec: 24.5, sr: Double(sr))
+        let emphWordRms = rms(driftOut, startSec: 26.05, endSec: 26.45, sr: Double(sr))
+        let pauseRms = rms(driftOut, startSec: 15.5, endSec: 17.5, sr: Double(sr))
+        let macroGapAfterDb = abs(20.0 * log10(max(secondHalfRms, 1e-6) / max(firstHalfRms, 1e-6)))
+        let emphasisContrastDb = 20.0 * log10(max(emphWordRms, 1e-6) / max(secondHalfRms, 1e-6))
+        assert(macroGapAfterDb < 2.5, "Temporal leveler should collapse 12 dB macro drift to < 2.5 dB (got \(macroGapAfterDb) dB)")
+        assert(emphasisContrastDb >= 3.5, "Temporal leveler must preserve short vocal emphasis (>= 3.5 dB contrast, got \(emphasisContrastDb) dB)")
+        assert(pauseRms < 0.005, "Temporal leveler must not pump silence pauses (got pauseRms=\(pauseRms))")
+
+        // 3. activeRanges scopes speech LUFS measurement to kept clips (ignoring long bleed spans)
+        let activeResp = try AudioPreprocess.handle(payload: [
+            "outputDir": dir.appendingPathComponent("processed_active", isDirectory: true).path,
+            "denoise": false,
+            "equalizeLoudness": true,
+            "levelOverTime": false,
+            "targetLufs": -18.0,
+            "sources": [[
+                "id": "act", "name": "ActiveOnly", "path": driftURL.path, "role": "speaker",
+                "activeRanges": [["start": 18.0, "end": 35.0]]
+            ]]
+        ])
+        let actLufs = (activeResp["results"] as! [[String: Any]])[0]["measuredLufs"] as! Double
+        // Active region is amp=0.32 sine => RMS=0.226 => ~ -13.6 LUFS (not dragged down by amp=0.08 first half!)
+        assert(actLufs > -15.5 && actLufs < -11.5, "activeRanges LUFS should reflect loud active span only (got \(actLufs) LUFS)")
+
+        print("PASS: STFT Wiener denoising (\(String(format: "%.1f", noiseReductionDb)) dB reduction), cross-speaker equalization (\(String(format: "%.2f", diffDb)) dB delta), stereo L/R balance (\(String(format: "%.2f", imbDiffDb)) dB), temporal leveling (12 dB -> \(String(format: "%.2f", macroGapAfterDb)) dB, emphasis +\(String(format: "%.2f", emphasisContrastDb)) dB), activeRanges, zero-latency alignment, limiter, and split-stereo mono preprocessing.")
     }
 }
