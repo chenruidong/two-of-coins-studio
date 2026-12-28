@@ -6,15 +6,41 @@ enum ProjectStore {
     static let schemaVersion = "3.1.0"
     static let studioVersion = "3.9.0"
 
+    struct SaveOptions {
+        var canonicalSourcesById: [String: [String: Any]] = [:]
+        var externalProcessedCacheDir: URL? = nil
+        var cloudSync: [String: Any]? = nil
+        var coordinated: Bool = false
+        var deviceName: String? = nil
+        var preferCompactPeaks: Bool = false
+    }
+
+    struct LoadOptions {
+        var localSourcePathsById: [String: String] = [:]
+        var extraSearchDirs: [URL] = []
+        var externalProcessedCacheDir: URL? = nil
+        var coordinated: Bool = false
+        var preserveCanonicalPaths: Bool = false
+    }
+
     static var baseDirectory: URL {
         if let override = ProcessInfo.processInfo.environment["TWOOFCOINS_PROJECTS_DIR"], !override.isEmpty {
             return URL(fileURLWithPath: override, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL
         }
+        #if os(iOS)
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return docs
+            .appendingPathComponent("Projects", isDirectory: true)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+        #else
         return FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("two-of-coins-studio", isDirectory: true)
             .appendingPathComponent("projects", isDirectory: true)
             .resolvingSymlinksInPath()
             .standardizedFileURL
+        #endif
     }
 
     private static let isoFormatter: ISO8601DateFormatter = {
@@ -159,18 +185,58 @@ enum ProjectStore {
         return false
     }
 
-    private static func writeJSON(_ object: Any, to url: URL) throws {
+    private static func writeData(_ data: Data, to url: URL, coordinated: Bool) throws {
+        if !coordinated {
+            try data.write(to: url, options: .atomic)
+            return
+        }
+        var coordinatorError: NSError?
+        var writeError: Error?
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(writingItemAt: url, options: .forReplacing, error: &coordinatorError) { targetURL in
+            do {
+                try data.write(to: targetURL, options: .atomic)
+            } catch {
+                writeError = error
+            }
+        }
+        if let writeError { throw writeError }
+        if let coordinatorError { throw coordinatorError }
+    }
+
+    private static func readData(at url: URL, coordinated: Bool) throws -> Data {
+        if !coordinated {
+            return try Data(contentsOf: url)
+        }
+        var coordinatorError: NSError?
+        var readError: Error?
+        var result: Data?
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(readingItemAt: url, options: [], error: &coordinatorError) { targetURL in
+            do {
+                result = try Data(contentsOf: targetURL)
+            } catch {
+                readError = error
+            }
+        }
+        if let readError { throw readError }
+        if let coordinatorError { throw coordinatorError }
+        guard let result else { throw StudioError.message("Could not read \(url.lastPathComponent).") }
+        return result
+    }
+
+    private static func writeJSON(_ object: Any, to url: URL, coordinated: Bool = false) throws {
         let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
-        try data.write(to: url, options: .atomic)
+        try writeData(data, to: url, coordinated: coordinated)
     }
 
-    private static func readJSON(at url: URL) -> [String: Any]? {
-        readJSONDetailed(at: url).object
+    private static func readJSON(at url: URL, coordinated: Bool = false) -> [String: Any]? {
+        readJSONDetailed(at: url, coordinated: coordinated).object
     }
 
-    private static func readJSONDetailed(at url: URL) -> (object: [String: Any]?, error: Error?) {
+    private static func readJSONDetailed(at url: URL, coordinated: Bool = false) -> (object: [String: Any]?, error: Error?) {
         do {
-            let data = try Data(contentsOf: url)
+            let data = try readData(at: url, coordinated: coordinated)
             guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 return (nil, StudioError.message("Invalid JSON structure in \(url.lastPathComponent)."))
             }
@@ -178,6 +244,58 @@ enum ProjectStore {
         } catch {
             return (nil, error)
         }
+    }
+
+    static func writeCompactPeaks(_ rawPeaks: Any, to url: URL, coordinated: Bool = false) throws {
+        var bytes: Data
+        if let floats = rawPeaks as? [Float] {
+            bytes = Data(count: floats.count * 2)
+            bytes.withUnsafeMutableBytes { outBuf in
+                let out = outBuf.bindMemory(to: UInt16.self)
+                for i in 0..<floats.count {
+                    let v = floats[i]
+                    let clamped = v.isFinite ? min(1.0, max(0.0, abs(v))) : 0.0
+                    out[i] = UInt16(clamped * 65535.0 + 0.5).littleEndian
+                }
+            }
+        } else if let doubles = rawPeaks as? [Double] {
+            bytes = Data(count: doubles.count * 2)
+            bytes.withUnsafeMutableBytes { outBuf in
+                let out = outBuf.bindMemory(to: UInt16.self)
+                for i in 0..<doubles.count {
+                    let v = doubles[i]
+                    let clamped = v.isFinite ? min(1.0, max(0.0, abs(v))) : 0.0
+                    out[i] = UInt16(clamped * 65535.0 + 0.5).littleEndian
+                }
+            }
+        } else if let nums = rawPeaks as? [NSNumber] {
+            bytes = Data(count: nums.count * 2)
+            bytes.withUnsafeMutableBytes { outBuf in
+                let out = outBuf.bindMemory(to: UInt16.self)
+                for i in 0..<nums.count {
+                    let v = nums[i].doubleValue
+                    let clamped = v.isFinite ? min(1.0, max(0.0, abs(v))) : 0.0
+                    out[i] = UInt16(clamped * 65535.0 + 0.5).littleEndian
+                }
+            }
+        } else {
+            return
+        }
+        guard !bytes.isEmpty else { return }
+        try writeData(bytes, to: url, coordinated: coordinated)
+    }
+
+    static func readCompactPeaks(at url: URL) -> [Float]? {
+        guard let data = try? Data(contentsOf: url), data.count >= 2, data.count % 2 == 0 else { return nil }
+        let count = data.count / 2
+        var out = [Float](repeating: 0, count: count)
+        data.withUnsafeBytes { rawBuf in
+            let src = rawBuf.bindMemory(to: UInt16.self)
+            for i in 0..<count {
+                out[i] = Float(UInt16(littleEndian: src[i])) / 65535.0
+            }
+        }
+        return out
     }
 
     static func findManifest(in directory: URL) -> URL? {
@@ -519,7 +637,8 @@ enum ProjectStore {
         historyEntry: [String: Any]? = nil,
         syncDetails: [String: Any]? = nil,
         uiState: [String: Any]? = nil,
-        forceWriteTranscripts: Bool = false
+        forceWriteTranscripts: Bool = false,
+        options: SaveOptions = SaveOptions()
     ) throws -> [String: Any] {
         guard JSONSerialization.isValidJSONObject(project) else {
             throw StudioError.message("The project could not be saved because its contents are invalid.")
@@ -527,6 +646,7 @@ enum ProjectStore {
         try ensureSubdirectories(in: directory)
         let fm = FileManager.default
         let now = nowISO()
+        let coordinated = options.coordinated
         let manifestURL = directory.appendingPathComponent("project.podcaststudio")
         let manifestKey = cacheKey(for: manifestURL)
         let cachedCreatedAt: String? = {
@@ -539,7 +659,7 @@ enum ProjectStore {
             createdAt = existing
         } else if let cached = cachedCreatedAt, !cached.isEmpty {
             createdAt = cached
-        } else if let existingManifest = readJSON(at: manifestURL), let existing = existingManifest["createdAt"] as? String, !existing.isEmpty {
+        } else if let existingManifest = readJSON(at: manifestURL, coordinated: coordinated), let existing = existingManifest["createdAt"] as? String, !existing.isEmpty {
             createdAt = existing
         } else {
             createdAt = now
@@ -559,6 +679,12 @@ enum ProjectStore {
             if stdProcessed.hasPrefix(processedPrefix) {
                 return "cache/processed/" + fileName
             }
+            if let extDir = options.externalProcessedCacheDir {
+                let extPrefix = extDir.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+                if stdProcessed.hasPrefix(extPrefix) {
+                    return "cache/processed/" + fileName
+                }
+            }
             if !fileName.isEmpty && fm.fileExists(atPath: processedDir.appendingPathComponent(fileName).path) {
                 return "cache/processed/" + fileName
             }
@@ -568,11 +694,15 @@ enum ProjectStore {
         let actionName = historyEntry?["action"] as? String
         for source in rawSources {
             guard let sourceId = source["id"] as? String, !sourceId.isEmpty,
-                  let sourcePath = source["path"] as? String else { continue }
+                  let runtimePath = source["path"] as? String else { continue }
+            let canonicalOverride = options.canonicalSourcesById[sourceId]
+            let preservedCanonicalPath = (canonicalOverride?["path"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                ?? (source["canonicalPath"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let manifestSourcePath = preservedCanonicalPath ?? runtimePath
             var ptr: [String: Any] = [
                 "id": sourceId,
-                "name": (source["name"] as? String) ?? URL(fileURLWithPath: sourcePath).lastPathComponent,
-                "path": sourcePath,
+                "name": (source["name"] as? String) ?? URL(fileURLWithPath: manifestSourcePath).lastPathComponent,
+                "path": manifestSourcePath,
                 "duration": source["duration"] ?? 0
             ]
             if let sr = source["sampleRate"] { ptr["sampleRate"] = sr }
@@ -580,10 +710,26 @@ enum ProjectStore {
             if let chIdx = source["channelIndex"] { ptr["channelIndex"] = chIdx }
             if let srcCh = source["sourceChannels"] { ptr["sourceChannels"] = srcCh }
             if let model = source["transcriptionModel"] { ptr["transcriptionModel"] = model }
-            if let attrs = try? fm.attributesOfItem(atPath: sourcePath) {
+            if preservedCanonicalPath != nil {
+                // Saving from a companion device (e.g. iPad) using local source copies:
+                // keep the canonical (Mac) path/relativePath intact while preserving fileSize/modifiedAt.
+                if let rel = (canonicalOverride?["relativePath"] as? String) ?? (source["canonicalRelativePath"] as? String) ?? (source["relativePath"] as? String), !rel.isEmpty {
+                    ptr["relativePath"] = rel
+                }
+                if let existingSize = canonicalOverride?["fileSize"] ?? source["fileSize"] {
+                    ptr["fileSize"] = existingSize
+                } else if let attrs = try? fm.attributesOfItem(atPath: runtimePath), let size = attrs[.size] as? NSNumber {
+                    ptr["fileSize"] = size
+                }
+                if let existingMod = canonicalOverride?["modifiedAt"] ?? source["modifiedAt"] {
+                    ptr["modifiedAt"] = existingMod
+                } else if let attrs = try? fm.attributesOfItem(atPath: runtimePath), let mdate = attrs[.modificationDate] as? Date {
+                    ptr["modifiedAt"] = isoFormatter.string(from: mdate)
+                }
+            } else if let attrs = try? fm.attributesOfItem(atPath: manifestSourcePath) {
                 if let size = attrs[.size] as? NSNumber { ptr["fileSize"] = size }
                 if let mdate = attrs[.modificationDate] as? Date { ptr["modifiedAt"] = isoFormatter.string(from: mdate) }
-                if let rel = relativePath(from: directory, to: URL(fileURLWithPath: sourcePath)) {
+                if let rel = relativePath(from: directory, to: URL(fileURLWithPath: manifestSourcePath)) {
                     ptr["relativePath"] = rel
                 }
             } else {
@@ -592,7 +738,7 @@ enum ProjectStore {
                 if let existingMod = source["modifiedAt"] { ptr["modifiedAt"] = existingMod }
                 if let existingRel = source["relativePath"] as? String, !existingRel.isEmpty {
                     ptr["relativePath"] = existingRel
-                } else if let rel = relativePath(from: directory, to: URL(fileURLWithPath: sourcePath)) {
+                } else if let rel = relativePath(from: directory, to: URL(fileURLWithPath: manifestSourcePath)) {
                     ptr["relativePath"] = rel
                 }
             }
@@ -603,17 +749,28 @@ enum ProjectStore {
 
             // Cache waveform peaks externally so project.podcaststudio stays readable
             if let peaks = source["peaks"] as? [Any], !peaks.isEmpty {
-                let peaksURL = directory.appendingPathComponent("cache/peaks/\(sourceId).json")
-                if !fm.fileExists(atPath: peaksURL.path) {
+                let peaksJSONURL = directory.appendingPathComponent("cache/peaks/\(sourceId).json")
+                let peaksU16URL = directory.appendingPathComponent("cache/peaks/\(sourceId).u16")
+                if options.preferCompactPeaks {
+                    if !fm.fileExists(atPath: peaksU16URL.path) && !fm.fileExists(atPath: peaksJSONURL.path) {
+                        try writeCompactPeaks(peaks, to: peaksU16URL, coordinated: coordinated)
+                    }
+                } else if !fm.fileExists(atPath: peaksJSONURL.path) {
                     let peakDoc: [String: Any] = ["sourceId": sourceId, "duration": source["duration"] ?? 0, "peaks": peaks]
-                    try writeJSON(peakDoc, to: peaksURL)
+                    try writeJSON(peakDoc, to: peaksJSONURL, coordinated: coordinated)
                 }
             }
             if let pPeaks = source["processedPeaks"] as? [Any], !pPeaks.isEmpty {
-                let pPeaksURL = directory.appendingPathComponent("cache/peaks/\(sourceId).processed.json")
-                if !fm.fileExists(atPath: pPeaksURL.path) || actionName == "preprocess" || actionName == "magic_edit" || forceWriteTranscripts {
+                let pPeaksJSONURL = directory.appendingPathComponent("cache/peaks/\(sourceId).processed.json")
+                let pPeaksU16URL = directory.appendingPathComponent("cache/peaks/\(sourceId).processed.u16")
+                if options.preferCompactPeaks {
+                    if (!fm.fileExists(atPath: pPeaksU16URL.path) && !fm.fileExists(atPath: pPeaksJSONURL.path))
+                        || actionName == "preprocess" || actionName == "magic_edit" || forceWriteTranscripts {
+                        try writeCompactPeaks(pPeaks, to: pPeaksU16URL, coordinated: coordinated)
+                    }
+                } else if !fm.fileExists(atPath: pPeaksJSONURL.path) || actionName == "preprocess" || actionName == "magic_edit" || forceWriteTranscripts {
                     let pDoc: [String: Any] = ["sourceId": sourceId, "duration": source["duration"] ?? 0, "peaks": pPeaks]
-                    try writeJSON(pDoc, to: pPeaksURL)
+                    try writeJSON(pDoc, to: pPeaksJSONURL, coordinated: coordinated)
                 }
             }
 
@@ -636,7 +793,7 @@ enum ProjectStore {
                     existingCount = cachedMeta.count
                     existingModel = cachedMeta.model
                     existingLocked = cachedMeta.locked
-                } else if let existingTranscript = readJSON(at: tURL) {
+                } else if let existingTranscript = readJSON(at: tURL, coordinated: coordinated) {
                     let existingWords = existingTranscript["words"] as? [[String: Any]]
                     existingCount = existingWords?.count ?? -1
                     existingModel = existingTranscript["model"] as? String
@@ -653,12 +810,12 @@ enum ProjectStore {
                         "schemaVersion": schemaVersion,
                         "sourceId": sourceId,
                         "sourceName": ptr["name"] ?? "",
-                        "sourcePath": sourcePath,
+                        "sourcePath": manifestSourcePath,
                         "updatedAt": now,
                         "words": words
                     ]
                     if let newModel { tDoc["model"] = newModel }
-                    try writeJSON(tDoc, to: tURL)
+                    try writeJSON(tDoc, to: tURL, coordinated: coordinated)
                     if let newStamp = fileStamp(at: tURL) {
                         cacheLock.lock()
                         transcriptMetaCache[tKey] = TranscriptMeta(stamp: newStamp, count: words.count, model: newModel, locked: newLocked)
@@ -671,7 +828,7 @@ enum ProjectStore {
         // Write sync.json when sync metadata is present
         if let syncObj = project["sync"] as? [String: Any] {
             let syncURL = directory.appendingPathComponent("sync.json")
-            var syncDoc = readJSON(at: syncURL) ?? [:]
+            var syncDoc = readJSON(at: syncURL, coordinated: coordinated) ?? [:]
             syncDoc["schemaVersion"] = schemaVersion
             syncDoc["updatedAt"] = now
             syncDoc["locked"] = syncObj["locked"] ?? false
@@ -702,7 +859,7 @@ enum ProjectStore {
                     return item
                 }
             }
-            try writeJSON(syncDoc, to: syncURL)
+            try writeJSON(syncDoc, to: syncURL, coordinated: coordinated)
         }
 
         // Write audio-processing.json when preprocessing or track mixing overrides exist
@@ -743,7 +900,7 @@ enum ProjectStore {
                     "volumeRegions": t["volumeRegions"] ?? []
                 ]
             }
-            try writeJSON(apDoc, to: directory.appendingPathComponent("audio-processing.json"))
+            try writeJSON(apDoc, to: directory.appendingPathComponent("audio-processing.json"), coordinated: coordinated)
         }
 
         // Build clean manifest project.podcaststudio
@@ -762,6 +919,9 @@ enum ProjectStore {
         if let sync = project["sync"] { manifest["sync"] = sync }
         if let review = project["review"] { manifest["review"] = review }
         if let ui = uiState ?? (project["uiState"] as? [String: Any]) { manifest["uiState"] = ui }
+        if let cloudSync = options.cloudSync ?? (project["cloudSync"] as? [String: Any]) {
+            manifest["cloudSync"] = cloudSync
+        }
         if var ap = project["audioProcessing"] as? [String: Any] {
             if var perSource = ap["perSource"] as? [String: [String: Any]] {
                 for (sid, var info) in perSource {
@@ -776,7 +936,7 @@ enum ProjectStore {
             }
             manifest["audioProcessing"] = ap
         }
-        try writeJSON(manifest, to: manifestURL)
+        try writeJSON(manifest, to: manifestURL, coordinated: coordinated)
 
         // Append step-by-step edit history to history.jsonl
         let historyURL = directory.appendingPathComponent("history.jsonl")
@@ -797,6 +957,9 @@ enum ProjectStore {
                 "action": action,
                 "summary": (entry["summary"] as? String) ?? "Edit"
             ]
+            if let deviceName = options.deviceName, !deviceName.isEmpty {
+                record["device"] = deviceName
+            }
             if includeFullState {
                 var compactState: [String: Any] = [
                     "name": manifest["name"] ?? "Untitled episode",
@@ -1241,7 +1404,7 @@ enum ProjectStore {
         ]
     }
 
-    static func load(url: URL) throws -> [String: Any] {
+    static func load(url: URL, options: LoadOptions = LoadOptions()) throws -> [String: Any] {
         let fm = FileManager.default
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else {
@@ -1268,7 +1431,8 @@ enum ProjectStore {
             manifestURL = url
         }
 
-        let manifestRead = readJSONDetailed(at: manifestURL)
+        let coordinated = options.coordinated
+        let manifestRead = readJSONDetailed(at: manifestURL, coordinated: coordinated)
         guard var project = manifestRead.object,
               project["clips"] is [[String: Any]],
               var sources = project["sources"] as? [[String: Any]] else {
@@ -1283,33 +1447,44 @@ enum ProjectStore {
         var missingProcessedCache = false
         var history = [[String: Any]]()
         var historyCount = 0
+        var canonicalSourcesById = [String: [String: Any]]()
 
         if let dir {
             // Merge audio-processing.json if present
-            let apFile = readJSON(at: dir.appendingPathComponent("audio-processing.json"))
+            let apFile = readJSON(at: dir.appendingPathComponent("audio-processing.json"), coordinated: coordinated)
             var apObj = (project["audioProcessing"] as? [String: Any]) ?? (apFile?["preprocessing"] as? [String: Any])
             var processedBySource = [String: String]()
             if var perSource = apObj?["perSource"] as? [String: [String: Any]] {
                 for (sid, var info) in perSource {
                     if let rel = info["processedPath"] as? String, !rel.isEmpty {
-                        let resolved: URL
-                        if rel.hasPrefix("/") {
-                            let absURL = URL(fileURLWithPath: rel)
-                            let localCacheURL = dir.appendingPathComponent("cache/processed/\(absURL.lastPathComponent)")
-                            if fm.fileExists(atPath: absURL.path) {
-                                resolved = absURL
-                            } else if fm.fileExists(atPath: localCacheURL.path) {
-                                resolved = localCacheURL
-                            } else {
-                                resolved = absURL
+                        let fileName = URL(fileURLWithPath: rel).lastPathComponent
+                        var resolved: URL? = nil
+                        if let extDir = options.externalProcessedCacheDir, !fileName.isEmpty {
+                            let extURL = extDir.appendingPathComponent(fileName)
+                            if fm.fileExists(atPath: extURL.path) {
+                                resolved = extURL
                             }
-                        } else {
-                            resolved = dir.appendingPathComponent(rel)
                         }
-                        if fm.fileExists(atPath: resolved.path) {
+                        if resolved == nil {
+                            if rel.hasPrefix("/") {
+                                let absURL = URL(fileURLWithPath: rel)
+                                let localCacheURL = dir.appendingPathComponent("cache/processed/\(absURL.lastPathComponent)")
+                                if fm.fileExists(atPath: absURL.path) {
+                                    resolved = absURL
+                                } else if fm.fileExists(atPath: localCacheURL.path) {
+                                    resolved = localCacheURL
+                                }
+                            } else {
+                                let candidate = dir.appendingPathComponent(rel)
+                                if fm.fileExists(atPath: candidate.path) {
+                                    resolved = candidate
+                                }
+                            }
+                        }
+                        if let resolved {
                             info["processedPath"] = resolved.path
                             processedBySource[sid] = resolved.path
-                        } else {
+                        } else if !options.preserveCanonicalPaths {
                             missingProcessedCache = true
                         }
                     }
@@ -1322,6 +1497,7 @@ enum ProjectStore {
             // Hydrate sources concurrently from transcripts/, cache/peaks/, and audio-processing paths
             struct HydratedSource {
                 var source: [String: Any]
+                var canonicalMeta: [String: Any]?
                 var missingFile: String?
                 var missingSourceId: String?
                 var relocated: [String: Any]?
@@ -1330,6 +1506,9 @@ enum ProjectStore {
             }
             let rawSourcesSnapshot = sources
             let processedSnapshot = processedBySource
+            let localSourcePaths = options.localSourcePathsById
+            let extraSearchDirs = options.extraSearchDirs
+            let preserveCanonical = options.preserveCanonicalPaths
             let hydratedBuffer = UnsafeMutablePointer<HydratedSource?>.allocate(capacity: rawSourcesSnapshot.count)
             hydratedBuffer.initialize(repeating: nil, count: rawSourcesSnapshot.count)
             defer {
@@ -1345,22 +1524,50 @@ enum ProjectStore {
                     return
                 }
                 var item = HydratedSource(source: src)
-                var resolvedPath = src["path"] as? String
-                var exists = resolvedPath.map { localFM.fileExists(atPath: $0) } ?? false
-                if !exists, let autoPath = resolveSourcePath(source: src, in: dir) {
-                    let oldPath = resolvedPath ?? ""
-                    src["path"] = autoPath
-                    if let rel = relativePath(from: dir, to: URL(fileURLWithPath: autoPath)) {
-                        src["relativePath"] = rel
+                let manifestPath = src["path"] as? String
+                let manifestRelPath = src["relativePath"] as? String
+                if preserveCanonical, let manifestPath, !manifestPath.isEmpty {
+                    var cMeta: [String: Any] = ["path": manifestPath]
+                    if let manifestRelPath, !manifestRelPath.isEmpty { cMeta["relativePath"] = manifestRelPath }
+                    if let fs = src["fileSize"] { cMeta["fileSize"] = fs }
+                    if let mod = src["modifiedAt"] { cMeta["modifiedAt"] = mod }
+                    item.canonicalMeta = cMeta
+                    src["canonicalPath"] = manifestPath
+                    if let manifestRelPath, !manifestRelPath.isEmpty {
+                        src["canonicalRelativePath"] = manifestRelPath
                     }
-                    item.relocated = [
-                        "id": sid,
-                        "name": (src["name"] as? String) ?? URL(fileURLWithPath: autoPath).lastPathComponent,
-                        "from": oldPath,
-                        "to": autoPath
-                    ]
-                    resolvedPath = autoPath
+                }
+
+                var resolvedPath = manifestPath
+                var exists = false
+                if let localOverride = localSourcePaths[sid], localFM.fileExists(atPath: localOverride) {
+                    resolvedPath = localOverride
+                    src["path"] = localOverride
+                    src["localCopyCached"] = true
                     exists = true
+                } else {
+                    exists = resolvedPath.map { localFM.fileExists(atPath: $0) } ?? false
+                    if !exists, let autoPath = resolveSourcePath(source: src, in: dir, extraSearchDirs: extraSearchDirs) {
+                        let oldPath = resolvedPath ?? ""
+                        src["path"] = autoPath
+                        if !preserveCanonical, let rel = relativePath(from: dir, to: URL(fileURLWithPath: autoPath)) {
+                            src["relativePath"] = rel
+                        }
+                        if preserveCanonical {
+                            src["localCopyCached"] = true
+                        } else {
+                            item.relocated = [
+                                "id": sid,
+                                "name": (src["name"] as? String) ?? URL(fileURLWithPath: autoPath).lastPathComponent,
+                                "from": oldPath,
+                                "to": autoPath
+                            ]
+                        }
+                        resolvedPath = autoPath
+                        exists = true
+                    } else if preserveCanonical {
+                        src["localCopyCached"] = exists
+                    }
                 }
                 if !exists {
                     item.missingFile = resolvedPath ?? (src["name"] as? String) ?? "Unknown source"
@@ -1370,7 +1577,7 @@ enum ProjectStore {
                 // Transcript
                 let tURL = dir.appendingPathComponent("transcripts/\(sid).json")
                 if localFM.fileExists(atPath: tURL.path) {
-                    let tRead = readJSONDetailed(at: tURL)
+                    let tRead = readJSONDetailed(at: tURL, coordinated: coordinated)
                     if let tDoc = tRead.object, let words = tDoc["words"] as? [[String: Any]] {
                         src["words"] = words
                         if let model = tDoc["model"] as? String { src["transcriptionModel"] = model }
@@ -1383,27 +1590,37 @@ enum ProjectStore {
                     item.missingTranscript = (src["name"] as? String) ?? sid
                 }
 
-                // Peaks cache or regeneration from original file
+                // Peaks cache (.u16 compact binary or .json) or regeneration from local file
+                let pU16URL = dir.appendingPathComponent("cache/peaks/\(sid).u16")
                 let pURL = dir.appendingPathComponent("cache/peaks/\(sid).json")
                 let channelIndex = (src["channelIndex"] as? NSNumber)?.intValue
-                if let peaks = readPeaksArray(at: pURL), !peaks.isEmpty {
+                if let peaks = readCompactPeaks(at: pU16URL), !peaks.isEmpty {
+                    src["peaks"] = peaks
+                } else if let peaks = readPeaksArray(at: pURL), !peaks.isEmpty {
                     src["peaks"] = peaks
                 } else if exists, let path = resolvedPath, let inspected = try? AudioEngine.inspect(url: URL(fileURLWithPath: path), channelIndex: channelIndex),
                           let regenerated = inspected["peaks"] as? [Any] {
                     src["peaks"] = regenerated
-                    try? writeJSON(["sourceId": sid, "duration": src["duration"] ?? 0, "peaks": regenerated], to: pURL)
+                    if preserveCanonical {
+                        try? writeCompactPeaks(regenerated, to: pU16URL, coordinated: coordinated)
+                    } else {
+                        try? writeJSON(["sourceId": sid, "duration": src["duration"] ?? 0, "peaks": regenerated], to: pURL, coordinated: coordinated)
+                    }
                 }
 
                 // Processed peaks & path
                 if let pPath = processedSnapshot[sid] {
                     src["processedPath"] = pPath
+                    let ppU16URL = dir.appendingPathComponent("cache/peaks/\(sid).processed.u16")
                     let ppURL = dir.appendingPathComponent("cache/peaks/\(sid).processed.json")
-                    if let pPeaks = readPeaksArray(at: ppURL), !pPeaks.isEmpty {
+                    if let pPeaks = readCompactPeaks(at: ppU16URL), !pPeaks.isEmpty {
+                        src["processedPeaks"] = pPeaks
+                    } else if let pPeaks = readPeaksArray(at: ppURL), !pPeaks.isEmpty {
                         src["processedPeaks"] = pPeaks
                     } else if let inspected = try? AudioEngine.inspect(url: URL(fileURLWithPath: pPath)),
                               let pPeaks = inspected["peaks"] as? [Any] {
                         src["processedPeaks"] = pPeaks
-                        try? writeJSON(["sourceId": sid, "duration": src["duration"] ?? 0, "peaks": pPeaks], to: ppURL)
+                        try? writeJSON(["sourceId": sid, "duration": src["duration"] ?? 0, "peaks": pPeaks], to: ppURL, coordinated: coordinated)
                     }
                 }
                 item.source = src
@@ -1413,6 +1630,9 @@ enum ProjectStore {
             for i in sources.indices {
                 if let item = hydratedBuffer[i] {
                     sources[i] = item.source
+                    if let sid = item.source["id"] as? String, let cMeta = item.canonicalMeta {
+                        canonicalSourcesById[sid] = cMeta
+                    }
                     if let mf = item.missingFile { missingFiles.append(mf) }
                     if let msid = item.missingSourceId { missingSourceIds.append(msid) }
                     if let rel = item.relocated { relocatedFiles.append(rel) }
@@ -1435,7 +1655,7 @@ enum ProjectStore {
                 let sid = (src["id"] as? String) ?? ""
                 let path = src["path"] as? String
                 let exists = path.map { fm.fileExists(atPath: $0) } ?? false
-                if !exists, let autoPath = resolveSourcePath(source: src, in: parentDir) {
+                if !exists, let autoPath = resolveSourcePath(source: src, in: parentDir, extraSearchDirs: options.extraSearchDirs) {
                     src["path"] = autoPath
                     relocatedFiles.append([
                         "id": sid,
@@ -1464,6 +1684,9 @@ enum ProjectStore {
             "warnings": warnings,
             "missingProcessedCache": missingProcessedCache
         ]
+        if !canonicalSourcesById.isEmpty {
+            result["canonicalSourcesById"] = canonicalSourcesById
+        }
         if let dir {
             result["directory"] = dir.path
             result["history"] = history
@@ -1472,22 +1695,32 @@ enum ProjectStore {
         return result
     }
 
-    static func listRecentProjects(limit: Int = 12) -> [[String: Any]] {
+    static func listRecentProjects(limit: Int = 12, extraRoots: [(url: URL, isCloud: Bool)] = []) -> [[String: Any]] {
         let fm = FileManager.default
         let base = baseDirectory
-        var candidateDirs = [URL]()
+        var candidateDirs = [(url: URL, isCloud: Bool)]()
         var seenDirs = Set<String>()
-        func addDir(_ url: URL) {
+        func addDir(_ url: URL, isCloud: Bool) {
             let resolved = url.resolvingSymlinksInPath().standardizedFileURL
             if seenDirs.insert(resolved.path).inserted {
-                candidateDirs.append(resolved)
+                candidateDirs.append((resolved, isCloud))
+            }
+        }
+        for extra in extraRoots {
+            if let contents = try? fm.contentsOfDirectory(at: extra.url, includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey], options: [.skipsHiddenFiles]) {
+                for url in contents {
+                    let values = try? url.resourceValues(forKeys: [.isDirectoryKey])
+                    if values?.isDirectory == true {
+                        addDir(url, isCloud: extra.isCloud)
+                    }
+                }
             }
         }
         if let contents = try? fm.contentsOfDirectory(at: base, includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey], options: [.skipsHiddenFiles]) {
             for url in contents {
                 let values = try? url.resourceValues(forKeys: [.isDirectoryKey])
                 if values?.isDirectory == true {
-                    addDir(url)
+                    addDir(url, isCloud: false)
                 }
             }
         }
@@ -1496,28 +1729,60 @@ enum ProjectStore {
             for p in savedPaths {
                 var isDir: ObjCBool = false
                 if fm.fileExists(atPath: p, isDirectory: &isDir), isDir.boolValue {
-                    addDir(URL(fileURLWithPath: p, isDirectory: true))
+                    let url = URL(fileURLWithPath: p, isDirectory: true)
+                    let isCloudPath = extraRoots.contains { extra in
+                        extra.isCloud && url.resolvingSymlinksInPath().standardizedFileURL.path.hasPrefix(extra.url.resolvingSymlinksInPath().standardizedFileURL.path + "/")
+                    } || p.contains("/Library/Mobile Documents/")
+                    addDir(url, isCloud: isCloudPath)
                 }
             }
         }
         var items = [[String: Any]]()
-        for url in candidateDirs {
-            guard let manifestURL = findManifest(in: url), let manifest = readJSON(at: manifestURL) else { continue }
-            let values = try? manifestURL.resourceValues(forKeys: [.contentModificationDateKey])
-            let updatedAt = (manifest["updatedAt"] as? String) ?? (values?.contentModificationDate.map { isoFormatter.string(from: $0) } ?? "")
-            let tracks = manifest["tracks"] as? [[String: Any]] ?? []
-            let sources = manifest["sources"] as? [[String: Any]] ?? []
+        for entry in candidateDirs {
+            let url = entry.url
             let resolvedDir = url.resolvingSymlinksInPath().standardizedFileURL
-            let resolvedManifest = manifestURL.resolvingSymlinksInPath().standardizedFileURL
-            items.append([
-                "name": (manifest["name"] as? String) ?? resolvedDir.lastPathComponent,
-                "directory": resolvedDir.path,
-                "path": resolvedManifest.path,
-                "updatedAt": updatedAt,
-                "mode": (manifest["mode"] as? String) ?? "single",
-                "trackCount": tracks.count,
-                "sourceCount": sources.count
-            ])
+            if let manifestURL = findManifest(in: url), let manifest = readJSON(at: manifestURL) {
+                let values = try? manifestURL.resourceValues(forKeys: [.contentModificationDateKey])
+                let updatedAt = (manifest["updatedAt"] as? String) ?? (values?.contentModificationDate.map { isoFormatter.string(from: $0) } ?? "")
+                let tracks = manifest["tracks"] as? [[String: Any]] ?? []
+                let sources = manifest["sources"] as? [[String: Any]] ?? []
+                let resolvedManifest = manifestURL.resolvingSymlinksInPath().standardizedFileURL
+                let cloudMeta = manifest["cloudSync"] as? [String: Any]
+                var item: [String: Any] = [
+                    "name": (manifest["name"] as? String) ?? resolvedDir.lastPathComponent,
+                    "directory": resolvedDir.path,
+                    "path": resolvedManifest.path,
+                    "updatedAt": updatedAt,
+                    "mode": (manifest["mode"] as? String) ?? "single",
+                    "trackCount": tracks.count,
+                    "sourceCount": sources.count,
+                    "isCloud": entry.isCloud,
+                    "cloudStatus": entry.isCloud ? "synced" : "local"
+                ]
+                if let syncId = cloudMeta?["syncId"] as? String { item["syncId"] = syncId }
+                if let rev = cloudMeta?["revision"] { item["revision"] = rev }
+                if let dev = cloudMeta?["lastEditedByDevice"] as? String { item["lastEditedByDevice"] = dev }
+                if let plat = cloudMeta?["lastEditedByPlatform"] as? String { item["lastEditedByPlatform"] = plat }
+                items.append(item)
+            } else if entry.isCloud {
+                // Detect cloud placeholder manifest (`.project.podcaststudio.icloud`) that hasn't downloaded yet
+                let placeholder = url.appendingPathComponent(".project.podcaststudio.icloud")
+                if fm.fileExists(atPath: placeholder.path) {
+                    let values = try? placeholder.resourceValues(forKeys: [.contentModificationDateKey])
+                    let updatedAt = values?.contentModificationDate.map { isoFormatter.string(from: $0) } ?? ""
+                    items.append([
+                        "name": resolvedDir.lastPathComponent,
+                        "directory": resolvedDir.path,
+                        "path": resolvedDir.appendingPathComponent("project.podcaststudio").path,
+                        "updatedAt": updatedAt,
+                        "mode": "single",
+                        "trackCount": 0,
+                        "sourceCount": 0,
+                        "isCloud": true,
+                        "cloudStatus": "cloudOnly"
+                    ])
+                }
+            }
         }
         items.sort { ($0["updatedAt"] as? String ?? "") > ($1["updatedAt"] as? String ?? "") }
         return Array(items.prefix(limit))

@@ -448,9 +448,10 @@ test('Req 11: Selected segment shows top-center draggable bar that moves segment
   assert.doesNotThrow(() => review.validate(reviewed));
   assert.ok(reviewed.clips.some(c => c.track === 0 && Math.abs(c.start - 8.0) < 0.05));
 
-  // Swift validateProject honors manualPosition
-  assert.match(appSwift, /data\["manualPosition"\]/);
-  assert.match(appSwift, /if !entry\.manualPosition/);
+  // Swift validateProject honors manualPosition (shared in ProjectValidator.swift)
+  const validatorSwift = fs.readFileSync(path.join(__dirname, '../Sources/TwoOfCoinsStudio/ProjectValidator.swift'), 'utf8');
+  assert.match(validatorSwift, /data\["manualPosition"\]/);
+  assert.match(validatorSwift, /if !entry\.manualPosition/);
 });
 
 test('Req 12: Single-track silence detection & removal shows editable threshold and keep-gap and shortens silences cleanly', () => {

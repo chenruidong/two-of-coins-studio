@@ -361,11 +361,61 @@ final class AudioEngine {
     private var isSeeking = false
     private var activePlaybackID = ""
     var mutedForTesting = false
+    #if os(iOS)
+    private var interruptionObserver: NSObjectProtocol?
+    private var routeChangeObserver: NSObjectProtocol?
+    private var audioSessionConfigured = false
+    #endif
+
+    init() {
+        #if os(iOS)
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] notification in
+            guard let self,
+                  let info = notification.userInfo,
+                  let rawType = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: rawType),
+                  type == .began else { return }
+            self.pause()
+        }
+        routeChangeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] notification in
+            guard let self,
+                  let info = notification.userInfo,
+                  let rawReason = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason),
+                  reason == .oldDeviceUnavailable else { return }
+            self.pause()
+        }
+        #endif
+    }
 
     deinit {
         playbackTimer?.invalidate()
         if let endObserver = endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        #if os(iOS)
+        if let interruptionObserver { NotificationCenter.default.removeObserver(interruptionObserver) }
+        if let routeChangeObserver { NotificationCenter.default.removeObserver(routeChangeObserver) }
+        #endif
     }
+
+    #if os(iOS)
+    private func activateAudioSessionIfNeeded() {
+        guard !mutedForTesting else { return }
+        let session = AVAudioSession.sharedInstance()
+        if !audioSessionConfigured {
+            try? session.setCategory(.playback, mode: .spokenAudio, options: [.allowAirPlay])
+            audioSessionConfigured = true
+        }
+        try? session.setActive(true)
+    }
+    #endif
 
     static func inspect(url: URL, channelIndex: Int? = nil, progress: ((Double) -> Void)? = nil) throws -> [String: Any] {
         let asset = AVURLAsset(url: url)
@@ -805,6 +855,9 @@ final class AudioEngine {
     }
 
     func play(payload: [String: Any]) throws -> [String: Any] {
+        #if os(iOS)
+        activateAudioSessionIfNeeded()
+        #endif
         let rendered = try Self.render(payload: payload, buildMix: false)
         let composition = rendered.composition
         pause()

@@ -613,3 +613,96 @@ button.danger:hover:enabled{background:#a6443b;color:#fff}
 .export-ack-body{font-size:13px!important;color:#c6dce6!important;line-height:1.7!important;margin:0 0 16px}
 .export-ack-checkbox{font-size:12px;color:#a5becb;margin-top:0}
 .export-ack-checkbox input{accent-color:var(--cyan);cursor:pointer}
+
+/* Cloud Sync & iPad Studio UI */
+.cloud-foot-btn{display:inline-flex;align-items:center;gap:5px;width:100%;justify-content:center;margin-bottom:8px;padding:6px 9px;font-size:11px;background:#26343a;border:1px solid #415d67;color:#bfe8f1;border-radius:7px}
+.cloud-foot-btn:hover{background:#30454e;border-color:var(--cyan);color:#fff}
+.cloud-foot-btn.synced{background:#213d34;border-color:#44816c;color:#bff4df}
+.cloud-foot-btn.synced:hover{background:#294d42;color:#e8fff6}
+.cloud-sync-banner,.ipad-local-audio-banner{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:8px 18px 2px;padding:9px 14px;border-radius:8px;font-size:12px;flex-shrink:0}
+.cloud-sync-banner{background:#213942;border:1px solid #4b8194;color:#dcf5fc}
+.cloud-sync-banner.conflict{background:#452c26;border-color:#b56555;color:#ffe2db}
+.ipad-local-audio-banner{background:#3b311f;border:1px solid #8a6c35;color:#fae0aa}
+.cloud-banner-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}
+.cloud-banner-actions button{padding:5px 10px;font-size:11px;border-radius:6px;background:#2f454e;border:1px solid #4f707d;color:#e4f4f9}
+.cloud-banner-actions button.primary-sm{background:var(--cyan);border-color:var(--cyan);color:#082d34;font-weight:650}
+.ipad-local-audio-banner .cloud-banner-actions button{background:#524226;border-color:#8a6d39;color:#fff0cf}
+.ipad-local-audio-banner .cloud-banner-actions button.primary-sm{background:var(--amber);border-color:var(--amber);color:#261a05;font-weight:650}
+.recent-cloud-badge{display:inline-flex;align-items:center;gap:3px;font-size:9px;padding:1px 6px;border-radius:999px;background:#1f4048;border:1px solid #3f7c8b;color:#a5e6f2;margin-left:6px;vertical-align:middle}
+.recent-media-badge{display:inline-flex;align-items:center;font-size:9px;padding:1px 6px;border-radius:999px;background:#3b3220;border:1px solid #7d6637;color:#f5d593;margin-left:5px}
+.recent-media-badge.ready{background:#203c2f;border-color:#448063;color:#b2f0cf}
+#cloudSyncDialog,#ipadProjectsDialog{width:560px;max-width:94vw;max-height:88vh;overflow:auto}
+.cloud-dialog-badge{font-size:10px;padding:3px 8px;border-radius:999px;background:#2d3d44;border:1px solid #4d6773;color:#b8d7e0}
+.cloud-dialog-badge.synced{background:#1f3f35;border-color:#4b8c74;color:#bdf5df}
+.cloud-dialog-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.cloud-dialog-actions button{font-size:11px;padding:7px 11px;background:#2f4048;border:1px solid #4c6673;color:#d8edf5}
+.cloud-dialog-actions button.primary{background:var(--cyan);border-color:var(--cyan);color:#082f36;font-weight:650}
+.cloud-conflict-box{background:#34221f;border-color:#945144}
+.cloud-media-list{display:flex;flex-direction:column;gap:6px;margin-top:8px;max-height:200px;overflow:auto}
+.cloud-media-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border-radius:6px;background:#1a2328;border:1px solid #32434c;font-size:11px}
+.cloud-media-row b{display:block;color:#e0eef3;font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cloud-media-row small{color:#8fa6b2;font-size:10px}
+.cloud-media-pill{flex-shrink:0;font-size:10px;padding:3px 8px;border-radius:999px;background:#44341f;color:#f4cf88;border:1px solid #7d5f2c}
+.cloud-media-pill.cached{background:#1e3c2f;color:#aef2ce;border-color:#3d7a5e}
+.ipad-projects-actions{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+.ipad-projects-actions button{font-size:12px;padding:8px 13px;background:#2f4048;border:1px solid #4c6673;color:#dcf0f7}
+.ipad-projects-actions button.primary{background:var(--cyan);border-color:var(--cyan);color:#082f36;font-weight:650}
+.ipad-projects-list{display:flex;flex-direction:column;gap:7px;max-height:46vh;overflow:auto;margin-top:10px}
+.ipad-project-row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:11px 13px;background:#212c32;border:1px solid #384c56;border-radius:8px;text-align:left;color:#e2eff5}
+.ipad-project-row:hover{background:#2b3a42;border-color:var(--cyan);color:#fff}
+.ipad-project-row.current{border-color:var(--cyan);background:#243841}
+.ipad-project-row b{font-size:13px;font-weight:600}
+.ipad-project-row small{display:block;color:#8fa7b3;font-size:11px;margin-top:3px}
+.danger-subtle{color:#f6b4a8!important;border-color:#7d4740!important;background:#3b2421!important}
+.danger-subtle:hover:enabled{background:#55302b!important;color:#ffe6e1!important}
+
+/* Dedicated iPadOS layout & touch ergonomics */
+.ipad-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:calc(env(safe-area-inset-top,0px) + 6px) calc(env(safe-area-inset-right,0px) + 12px) 6px calc(env(safe-area-inset-left,0px) + 12px);min-height:calc(env(safe-area-inset-top,0px) + 52px);background:#25292c;border-bottom:1px solid #3b4246;flex-shrink:0;z-index:25}
+.ipad-toolbar-left,.ipad-toolbar-center,.ipad-toolbar-right{display:flex;align-items:center;gap:6px;min-width:0}
+.ipad-toolbar-center{overflow-x:auto;scrollbar-width:none}
+.ipad-toolbar-center::-webkit-scrollbar{display:none}
+.ipad-project-title{font-size:13px;font-weight:600;color:#e5f0f4;max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ipad-btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;min-height:36px;padding:6px 11px;font-size:12px;font-weight:550;background:#31383c;border:1px solid #475258;border-radius:8px;color:#dce8ed;white-space:nowrap;touch-action:manipulation}
+.ipad-btn:hover:enabled,.ipad-btn:active:enabled{background:#3e494f;color:#fff}
+.ipad-btn.icon-only{min-width:38px;padding:6px 8px;font-size:16px}
+.ipad-btn.active{background:#284e5a;border-color:var(--cyan);color:#e9fbff}
+.ipad-mute-btn{background:#3a3529;border-color:#7d683f;color:#ffe7b5}
+.ipad-mute-btn.muted-active{background:#24483a;border-color:#4fa380;color:#c9fae4}
+.ipad-mode-btn.select-mode{background:#473923;border-color:var(--amber);color:#ffe7b5}
+.ipad-sync-pill{display:inline-flex;align-items:center;gap:4px;min-height:32px;padding:4px 10px;border-radius:999px;font-size:11px;font-weight:550;background:#28343a;border:1px solid #445b66;color:#b8d7e2;white-space:nowrap;touch-action:manipulation}
+.ipad-sync-pill.synced{background:#1e3c33;border-color:#42856d;color:#bcf4df}
+.ipad-sync-pill.warning{background:#47351d;border-color:#9e7736;color:#ffe2a8}
+.ipad-sep{width:1px;height:22px;background:#444d52;margin:0 2px;flex-shrink:0}
+.ipad-more-menu{min-width:250px;max-height:76vh;overflow:auto}
+
+.platform-ipad body,.platform-ipad{height:100dvh;overflow:hidden;-webkit-touch-callout:none}
+body.platform-ipad{display:flex;flex-direction:column;height:100dvh}
+.platform-ipad .workspace{flex:1 1 0;height:auto!important;min-height:0;padding-left:env(safe-area-inset-left,0px);padding-right:env(safe-area-inset-right,0px)}
+.platform-ipad .transport{height:auto;min-height:92px;padding:10px 18px calc(env(safe-area-inset-bottom,0px) + 12px)}
+.platform-ipad .playback-buttons .play{width:54px;height:54px;font-size:22px}
+.platform-ipad .playback-buttons button{width:44px;height:44px;font-size:34px;touch-action:manipulation}
+.platform-ipad button{touch-action:manipulation}
+.platform-ipad .edge-handle{width:26px;font-size:15px}
+.platform-ipad .clip-move-bar{height:22px;min-width:52px}
+.platform-ipad .track-ms-btn{min-height:30px;min-width:28px;padding:4px 7px;font-size:12px}
+.platform-ipad .track-ms-controls{gap:4px}
+.platform-ipad .timeline-hscroll-wrap{height:30px;margin:6px 14px 4px 10px}
+.platform-ipad .timeline-hscroll{height:30px;border-radius:15px}
+.platform-ipad .timeline-hscroll-thumb{min-width:64px;border-radius:13px}
+.platform-ipad .tracks-container{margin:0 12px 0 8px}
+.platform-ipad .timeline,.platform-ipad .lane,.platform-ipad .clip,.platform-ipad .ruler{-webkit-touch-callout:none}
+.platform-ipad .transcribe-row{display:none!important}
+.platform-ipad .workspace:not(.library-hidden):not(.transcript-hidden){grid-template-columns:210px minmax(320px,1fr) 310px}
+.platform-ipad .workspace.library-hidden:not(.transcript-hidden){grid-template-columns:28px minmax(340px,1fr) 310px}
+.platform-ipad .workspace.library-hidden.transcript-hidden{grid-template-columns:28px minmax(340px,1fr) 28px}
+.platform-ipad .workspace:not(.library-hidden).transcript-hidden{grid-template-columns:210px minmax(340px,1fr) 28px}
+@media(max-width:960px){
+  .platform-ipad .ipad-project-title{display:none}
+  .platform-ipad .workspace{position:relative;grid-template-columns:1fr!important}
+  .platform-ipad .library-restore-btn,.platform-ipad .transcript-restore-btn{display:none!important}
+  .platform-ipad .library{position:fixed;top:calc(env(safe-area-inset-top,0px) + 52px);bottom:0;left:0;width:min(300px,82vw);z-index:32;box-shadow:12px 0 40px #0009}
+  .platform-ipad .transcript-panel{position:fixed;top:calc(env(safe-area-inset-top,0px) + 52px);bottom:0;right:0;width:min(340px,86vw);z-index:32;box-shadow:-12px 0 40px #0009}
+  .platform-ipad .transport-left{min-width:auto}
+  .platform-ipad .speed-control{min-width:auto}
+  .platform-ipad #rate{width:84px}
+}

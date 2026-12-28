@@ -427,7 +427,8 @@ test('Req 3: Segment right-click context menu supports Mute/Unmute (playback-onl
   const badStarred = structuredClone(ui.project());
   badStarred.clips[0].starred = 1;
   assert.throws(() => core.validate(badStarred), /Invalid timeline segment/);
-  assert.match(appSwift, /for optionalFlagKey in \["muted", "starred"\]/);
+  const validatorSwift = fs.readFileSync(path.join(__dirname, '../Sources/TwoOfCoinsStudio/ProjectValidator.swift'), 'utf8');
+  assert.match(validatorSwift, /for optionalFlagKey in \["muted", "starred"\]/);
 });
 
 test('Req 4: Left Resource Library panel has hide/restore controls and L shortcut; hiding both panels yields full workspace', () => {
