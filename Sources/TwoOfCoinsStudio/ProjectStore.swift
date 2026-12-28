@@ -787,7 +787,7 @@ enum ProjectStore {
             let clipsArray = (manifest["clips"] as? [Any]) ?? []
             let milestoneActions: Set<String> = [
                 "import", "magic_edit", "sync", "remove_silence", "remove_silence_in_place",
-                "collapse_dead_air", "delete_source", "preprocess", "review", "split_open_gap"
+                "suppress_mic_bleed", "collapse_dead_air", "delete_source", "preprocess", "review", "split_open_gap"
             ]
             let includeFullState = clipsArray.count <= 500 || historyCount == 1 || (historyCount % 50 == 0) || milestoneActions.contains(action)
 

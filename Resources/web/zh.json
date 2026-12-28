@@ -990,5 +990,20 @@
   "Multi-speaker tracks locked (already aligned).": "多轨说话人已锁定（已对齐）。",
   "Import split-stereo recording (L/R)": "导入立体声分声道录音（左/右）",
   "This audio file is mono (1 channel) and cannot be split into left and right speaker tracks.": "该音频为单声道（1 声道），无法拆分为左/右声道说话人轨道。",
-  "This audio file does not contain channel {channel}.": "该音频文件不包含第 {channel} 声道。"
+  "This audio file does not contain channel {channel}.": "该音频文件不包含第 {channel} 声道。",
+  "Mic bleed suppression": "串音消除",
+  "Min separation": "最小电平差",
+  "Speech guard": "语音保护",
+  "Minimum dB separation for mic bleed detection": "串音检测所需的最小音量差（dB）",
+  "Speech edge guard seconds": "语音边缘保护时长（秒）",
+  "Suppress mic bleed": "消除串音",
+  "Silence high-confidence secondary mic pickups when another speaker is talking (keeps overlapping speech) and remove their transcript": "静音高置信度的副麦串音（保留同时说话片段），并移除对应时段的转录文本",
+  "Mic bleed separation must be between 6 dB and 30 dB.": "串音最小电平差须在 6 dB 到 30 dB 之间。",
+  "Speech guard must be between 0 and 1 seconds.": "语音保护时长须在 0 到 1 秒之间。",
+  "Minimum bleed duration must be between 0.05 and 5 seconds.": "最短串音时长须在 0.05 到 5 秒之间。",
+  "Waveform data is unavailable for mic bleed detection.": "缺少波形数据，无法进行串音检测。",
+  "Finish review before suppressing mic bleed.": "请先结束剪切复核，再消除串音。",
+  "No high-confidence mic bleed found above {db} dB separation.": "未发现高于 {db} dB 电平差的高置信度串音。",
+  "Suppressed {count} mic bleed segment{suffix} across {tracks} track{trackSuffix} ({sec}s). ⌘Z to undo.": "已在 {tracks} 条轨道消除 {count} 段串音（共 {sec} 秒）。按 ⌘Z 撤销。",
+  "Suppressed {count} mic bleed segment{suffix} across {tracks} track{trackSuffix} ({sec}s, {words} transcript word{wordSuffix} removed). ⌘Z to undo.": "已在 {tracks} 条轨道消除 {count} 段串音（共 {sec} 秒，已移除 {words} 个转录词）。按 ⌘Z 撤销。"
 }

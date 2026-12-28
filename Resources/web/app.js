@@ -549,6 +549,9 @@ function renderControls(selectionUpdate=false){
   $('collapseDeadAir').disabled=busy||reviewing||!syncLocked;
   if($('silenceInPlacePanel'))$('silenceInPlacePanel').hidden=!(syncLocked||canInPlace);
   if($('removeSilenceInPlaceBtn'))$('removeSilenceInPlaceBtn').disabled=busy||reviewing||!canInPlace;
+  const canBleed=C.canSuppressMicBleed(project);
+  if($('bleedSuppressionPanel'))$('bleedSuppressionPanel').hidden=!canBleed;
+  if($('suppressBleedBtn'))$('suppressBleedBtn').disabled=busy||reviewing||!canBleed;
   $('silenceRemovalPanel').hidden=!singleTrack;
   $('removeSilenceBtn').disabled=busy||reviewing||!singleTrack;
   $('reviewSelection').disabled=busy||!hasSelection;
@@ -2575,6 +2578,28 @@ function removeSilenceInPlace(){
   }catch(e){fail(e);}
 }
 if($('removeSilenceInPlaceBtn'))$('removeSilenceInPlaceBtn').onclick=removeSilenceInPlace;
+function suppressMicBleed(){
+  if(busy||arrangementBlocked()||!C.canSuppressMicBleed(project))return;
+  const minMarginDb=Number($('bleedMarginDb')?.value);
+  const guardSec=Number($('bleedGuardSec')?.value);
+  try{
+    const res=C.suppressMicBleed(project,{minMarginDb,guardSec});
+    if(!res.count){
+      toast(`No high-confidence mic bleed found above ${minMarginDb} dB separation.`);
+      return;
+    }
+    const trackSuffix=res.trackCount===1?'':'s';
+    const wordSuffix=res.removedWords===1?'':'s';
+    const summary=res.removedWords>0
+      ?`Suppressed ${res.count} mic bleed segment${res.count===1?'':'s'} across ${res.trackCount} track${trackSuffix} (${res.removedSeconds.toFixed(1)}s, ${res.removedWords} transcript word${wordSuffix} removed)`
+      :`Suppressed ${res.count} mic bleed segment${res.count===1?'':'s'} across ${res.trackCount} track${trackSuffix} (${res.removedSeconds.toFixed(1)}s)`;
+    checkpoint('suppress_mic_bleed',summary,{count:res.count,trackCount:res.trackCount,seconds:res.removedSeconds,removedWords:res.removedWords,minMarginDb,guardSec,pairIsolation:res.pairIsolation});
+    project=res.project;
+    changed(true);
+    toast(summary+'. ⌘Z to undo.');
+  }catch(e){fail(e);}
+}
+if($('suppressBleedBtn'))$('suppressBleedBtn').onclick=suppressMicBleed;
 function setTranscriptHidden(hidden){
   transcriptHidden=Boolean(hidden);
   document.querySelector?.('.workspace')?.classList?.toggle?.('transcript-hidden',transcriptHidden);

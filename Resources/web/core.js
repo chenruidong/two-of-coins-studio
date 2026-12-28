@@ -2533,6 +2533,338 @@
     next.clips = deleteRanges(next.clips, cuts, false);
     return { project: validate(next), count: cuts.length, trackCount: affectedTracks.size, removedSeconds, cuts };
   }
+  function bleedSpeakerTrackIds(project) {
+    if (!project || !Array.isArray(project.clips) || !project.clips.length) return [];
+    const clipTrackSet = new Set();
+    for (const c of project.clips) {
+      if (c && c.kind !== 'silence' && !c.muted) clipTrackSet.add(c.track);
+    }
+    return projectTracks(project)
+      .filter(t => t.role === 'speaker' && !t.muted && clipTrackSet.has(t.id))
+      .map(t => t.id);
+  }
+  function canSuppressMicBleed(project) {
+    return bleedSpeakerTrackIds(project).length >= 2;
+  }
+  function validateBleedOptions({ minMarginDb = 12, guardSec = 0.15, minDuration = 0.25 } = {}) {
+    if (!Number.isFinite(minMarginDb) || minMarginDb < 6 || minMarginDb > 30) {
+      throw Error('Mic bleed separation must be between 6 dB and 30 dB.');
+    }
+    if (!Number.isFinite(guardSec) || guardSec < 0 || guardSec > 1) {
+      throw Error('Speech guard must be between 0 and 1 seconds.');
+    }
+    if (!Number.isFinite(minDuration) || minDuration < 0.05 || minDuration > 5) {
+      throw Error('Minimum bleed duration must be between 0.05 and 5 seconds.');
+    }
+    return { minMarginDb, guardSec, minDuration };
+  }
+  function sampledPercentile(values, count, p) {
+    if (!count) return -120;
+    const maxSample = 40000;
+    const stride = Math.max(1, Math.floor(count / maxSample));
+    const sample = [];
+    for (let i = 0; i < count; i += stride) sample.push(values[i]);
+    sample.sort((a, b) => a - b);
+    const idx = Math.min(sample.length - 1, Math.max(0, Math.floor((sample.length - 1) * p)));
+    return sample[idx];
+  }
+  function findMicBleedRanges(project, { minMarginDb = 12, guardSec = 0.15, minDuration = 0.25, bleedToleranceDb = 6.0 } = {}) {
+    validateBleedOptions({ minMarginDb, guardSec, minDuration });
+    const trackIds = bleedSpeakerTrackIds(project);
+    if (trackIds.length < 2) return { ranges: [], pairIsolation: {} };
+    const trackMap = new Map(projectTracks(project).map(t => [t.id, t]));
+    const sources = new Map((project.sources || []).map(s => [s.id, s]));
+    const useProcessed = Boolean(project.audioProcessing?.enabled);
+    const BIN_HZ = 50; // 20 ms timeline resolution
+    const clipsByTrack = new Map();
+    let totalDuration = 0;
+    for (const tid of trackIds) {
+      const list = (project.clips || [])
+        .filter(c => c.track === tid && c.kind !== 'silence' && !c.muted)
+        .sort((a, b) => a.start - b.start);
+      clipsByTrack.set(tid, list);
+      for (const c of list) {
+        if (c.start + c.duration > totalDuration) totalDuration = c.start + c.duration;
+      }
+    }
+    if (totalDuration <= EPS) return { ranges: [], pairIsolation: {} };
+    const nBins = Math.max(1, Math.ceil(totalDuration * BIN_HZ));
+    const smoothHalf = 3; // 7 bins = 140 ms RMS smoothing
+    const releaseDecay = Math.exp(-1 / (0.10 * BIN_HZ)); // ~100 ms room reverb tail
+    const lookaheadBins = 1; // 20 ms lookahead for acoustic delay / bin alignment
+    const trackData = new Map();
+
+    for (const tid of trackIds) {
+      const trackMeta = trackMap.get(tid);
+      const rawAmp = new Float32Array(nBins);
+      const hasClip = new Uint8Array(nBins);
+      const trackClips = clipsByTrack.get(tid);
+      const sourceNoiseSamples = [];
+      const seenSources = new Set();
+      for (const c of trackClips) {
+        const source = sources.get(c.sourceId);
+        const peaks = (useProcessed && isPeakArray(source?.processedPeaks))
+          ? source.processedPeaks
+          : source?.peaks;
+        if (!isPeakArray(peaks) || !Number.isFinite(source?.duration) || source.duration <= EPS) {
+          throw Error('Waveform data is unavailable for mic bleed detection.');
+        }
+        const effect = normalizeClip(c);
+        const constantGain = trackMeta?.volumeRegions?.length ? null : trackGainAt(trackMeta, 0);
+        if (!seenSources.has(source.id)) {
+          seenSources.add(source.id);
+          const stride = Math.max(1, Math.floor(peaks.length / 8000));
+          const baseScale = (constantGain ?? trackGainAt(trackMeta, c.start)) * effect.gain;
+          for (let p = 0; p < peaks.length; p += stride) {
+            sourceNoiseSamples.push(20 * Math.log10(Math.max((peaks[p] || 0) * baseScale, 1e-6)));
+          }
+        }
+        const pps = peaks.length / source.duration;
+        const b0 = Math.max(0, Math.floor(c.start * BIN_HZ));
+        const b1 = Math.min(nBins, Math.ceil((c.start + c.duration) * BIN_HZ));
+        const flat = constantGain !== null && !effect.fadeIn && !effect.fadeOut;
+        const flatGain = flat ? effect.gain * constantGain : 0;
+        for (let b = b0; b < b1; b++) {
+          const binStartTl = Math.max(c.start, b / BIN_HZ);
+          const binEndTl = Math.min(c.start + c.duration, (b + 1) / BIN_HZ);
+          if (binEndTl <= binStartTl + EPS) continue;
+          const srcA = c.sourceStart + (binStartTl - c.start);
+          const srcB = c.sourceStart + (binEndTl - c.start);
+          const i0 = Math.max(0, Math.floor(srcA * pps));
+          const i1 = Math.min(peaks.length, Math.max(i0 + 1, Math.ceil(srcB * pps)));
+          let sqSum = 0;
+          for (let i = i0; i < i1; i++) {
+            const v = peaks[i] || 0;
+            sqSum += v * v;
+          }
+          const binRms = Math.sqrt(sqSum / Math.max(1, i1 - i0));
+          const gain = flat
+            ? flatGain
+            : normalizedClipGain(effect, (binStartTl + binEndTl) / 2 - c.start) * (constantGain ?? trackGainAt(trackMeta, (binStartTl + binEndTl) / 2));
+          const eff = binRms * gain;
+          if (eff > rawAmp[b]) rawAmp[b] = eff;
+          hasClip[b] = 1;
+        }
+      }
+      // Centered RMS smoothing via prefix sums
+      const ps = new Float64Array(nBins + 1);
+      for (let b = 0; b < nBins; b++) ps[b + 1] = ps[b] + rawAmp[b] * rawAmp[b];
+      const rms = new Float32Array(nBins);
+      const db = new Float32Array(nBins);
+      const coveredDb = [];
+      for (let b = 0; b < nBins; b++) {
+        const a = Math.max(0, b - smoothHalf);
+        const e = Math.min(nBins, b + smoothHalf + 1);
+        const r = Math.sqrt((ps[e] - ps[a]) / (e - a) + 1e-12);
+        rms[b] = r;
+        const d = 20 * Math.log10(Math.max(r, 1e-6));
+        db[b] = d;
+        if (hasClip[b]) coveredDb.push(d);
+      }
+      // Room-reverb release envelope + 1-bin lookahead
+      const revRms = new Float32Array(nBins);
+      let cur = 0;
+      for (let b = 0; b < nBins; b++) {
+        cur = Math.max(rms[b], cur * releaseDecay);
+        revRms[b] = cur;
+      }
+      const revDb = new Float32Array(nBins);
+      for (let b = 0; b < nBins; b++) {
+        let mx = revRms[b];
+        const end = Math.min(nBins - 1, b + lookaheadBins);
+        for (let k = b + 1; k <= end; k++) if (revRms[k] > mx) mx = revRms[k];
+        revDb[b] = 20 * Math.log10(Math.max(mx, 1e-6));
+      }
+      const p95 = sampledPercentile(coveredDb, coveredDb.length, 0.95);
+      const sourceNf = sourceNoiseSamples.length
+        ? sampledPercentile(sourceNoiseSamples, sourceNoiseSamples.length, 0.10)
+        : sampledPercentile(coveredDb, coveredDb.length, 0.10);
+      const activeFloor = Math.min(p95 - 16, Math.max(sourceNf + 8, -45));
+      trackData.set(tid, { tid, hasClip, db, revDb, p95, noiseFloor: sourceNf, activeFloor });
+    }
+
+    // Per-pair adaptive acoustic isolation estimation (Delta_{j -> i})
+    const reqMargins = new Map();
+    const pairIsolation = {};
+    const minIsoSamples = Math.min(100, Math.max(20, Math.floor(nBins * 0.01)));
+    for (const jId of trackIds) {
+      const tdJ = trackData.get(jId);
+      const jStrongFloor = Math.max(tdJ.activeFloor, tdJ.p95 - 20);
+      for (const iId of trackIds) {
+        if (iId === jId) continue;
+        const tdI = trackData.get(iId);
+        const bleedFloorI = Math.min(tdI.noiseFloor + 3, -46);
+        const diffs = [];
+        for (let b = 0; b < nBins; b++) {
+          if (!tdJ.hasClip[b] || !tdI.hasClip[b]) continue;
+          if (tdJ.db[b] < jStrongFloor) continue;
+          if (tdI.db[b] < bleedFloorI) continue;
+          const d = tdJ.db[b] - tdI.db[b];
+          if (d >= minMarginDb) diffs.push(d);
+        }
+        const key = `${jId}->${iId}`;
+        if (diffs.length >= minIsoSamples) {
+          const iso = sampledPercentile(diffs, diffs.length, 0.50);
+          const req = Math.max(minMarginDb, iso - bleedToleranceDb);
+          reqMargins.set(key, req);
+          pairIsolation[key] = Math.round(iso * 10) / 10;
+        } else {
+          reqMargins.set(key, minMarginDb);
+        }
+      }
+    }
+
+    // Classify each speaker track and extract high-confidence bleed suppression ranges
+    const allRanges = [];
+    const minWeakOwnBins = Math.max(1, Math.round(0.07 * BIN_HZ));
+    const padBins = Math.round(guardSec * BIN_HZ);
+    const minBleedBins = Math.max(1, Math.round(Math.min(minDuration, 0.15) * BIN_HZ));
+    const edgeSnapSec = 0.06;
+
+    for (const iId of trackIds) {
+      const tdI = trackData.get(iId);
+      const others = trackIds.filter(id => id !== iId).map(id => ({
+        td: trackData.get(id),
+        req: reqMargins.get(`${id}->${iId}`)
+      }));
+      const state = new Uint8Array(nBins); // 0 = quiet, 1 = confident bleed, 2 = own/ambiguous speech
+      const strongOwn = new Uint8Array(nBins);
+      for (let b = 0; b < nBins; b++) {
+        if (!tdI.hasClip[b]) continue;
+        const selfDb = tdI.db[b];
+        let dominated = false;
+        let maxOtherExcess = -Infinity;
+        for (let o = 0; o < others.length; o++) {
+          const { td: tdJ, req } = others[o];
+          if (!tdJ.hasClip[b]) continue;
+          if (tdJ.revDb[b] >= tdJ.activeFloor && tdJ.revDb[b] - selfDb >= req) {
+            dominated = true;
+            break;
+          }
+          if (tdJ.db[b] >= tdJ.activeFloor) {
+            const ex = tdJ.db[b] - selfDb;
+            if (ex > maxOtherExcess) maxOtherExcess = ex;
+          }
+        }
+        if (dominated) {
+          state[b] = 1;
+        } else if (selfDb >= tdI.activeFloor) {
+          state[b] = 2;
+          if (maxOtherExcess < minMarginDb - 2) strongOwn[b] = 1;
+        }
+      }
+
+      // De-glitch brief (< 70 ms) weak reverb-tail blips surrounded by bleed/quiet
+      for (let b = 0; b < nBins; ) {
+        if (state[b] !== 2) { b++; continue; }
+        let e = b;
+        let hasStrong = false;
+        while (e < nBins && state[e] === 2) {
+          if (strongOwn[e]) hasStrong = true;
+          e++;
+        }
+        if (!hasStrong && (e - b) < minWeakOwnBins) {
+          for (let k = b; k < e; k++) {
+            let stillBleed = false;
+            for (let o = 0; o < others.length; o++) {
+              const { td: tdJ } = others[o];
+              if (tdJ.hasClip[k] && tdJ.revDb[k] >= tdJ.activeFloor && tdJ.revDb[k] - tdI.db[k] >= minMarginDb) {
+                stillBleed = true;
+                break;
+              }
+            }
+            state[k] = stillBleed ? 1 : 0;
+          }
+        }
+        b = e;
+      }
+
+      // Dilate own/ambiguous speech by guardSec on both sides
+      const prot = new Uint8Array(nBins);
+      let lastOwn = -1e9;
+      for (let b = 0; b < nBins; b++) {
+        if (state[b] === 2) lastOwn = b;
+        if (b - lastOwn <= padBins) prot[b] = 1;
+      }
+      let nextOwn = 1e9;
+      for (let b = nBins - 1; b >= 0; b--) {
+        if (state[b] === 2) nextOwn = b;
+        if (nextOwn - b <= padBins) prot[b] = 1;
+      }
+
+      // Collect contiguous unprotected bleed runs
+      const rawRanges = [];
+      for (let b = 0; b < nBins; ) {
+        if (prot[b]) { b++; continue; }
+        let e = b, bleedCount = 0, firstBleed = -1, lastBleed = -1;
+        while (e < nBins && !prot[e]) {
+          if (state[e] === 1) {
+            bleedCount++;
+            if (firstBleed < 0) firstBleed = e;
+            lastBleed = e;
+          }
+          e++;
+        }
+        if (bleedCount >= minBleedBins) {
+          const a = firstBleed / BIN_HZ;
+          const end = Math.min(totalDuration, (lastBleed + 1) / BIN_HZ);
+          if (end - a >= minDuration - EPS) rawRanges.push({ start: a, end });
+        }
+        b = e;
+      }
+
+      // Clip ranges to existing unmuted non-silence clips on this track and snap tiny unprotected outer slivers
+      const trackClips = clipsByTrack.get(iId);
+      const clipIntervals = mergeRanges(trackClips.map(c => ({ start: c.start, end: c.start + c.duration })));
+      let first = 0;
+      for (const r of rawRanges) {
+        while (first < clipIntervals.length && clipIntervals[first].end <= r.start + EPS) first++;
+        for (let k = first; k < clipIntervals.length; k++) {
+          const ci = clipIntervals[k];
+          if (ci.start >= r.end - EPS) break;
+          let a = Math.max(r.start, ci.start);
+          let b = Math.min(r.end, ci.end);
+          if (a - ci.start > 0 && a - ci.start < edgeSnapSec) {
+            const bi = Math.min(nBins - 1, Math.max(0, Math.floor(ci.start * BIN_HZ)));
+            if (!prot[bi]) a = ci.start;
+          }
+          if (ci.end - b > 0 && ci.end - b < edgeSnapSec) {
+            const bi = Math.min(nBins - 1, Math.max(0, Math.floor((ci.end - 0.001) * BIN_HZ)));
+            if (!prot[bi]) b = ci.end;
+          }
+          if (b - a >= Math.max(MIN_CLIP_DURATION, 0.05)) {
+            allRanges.push({ start: a, end: b, track: iId });
+          }
+        }
+      }
+    }
+
+    return { ranges: allRanges, pairIsolation };
+  }
+  function suppressMicBleed(project, { minMarginDb = 12, guardSec = 0.15, minDuration = 0.25 } = {}) {
+    if (project?.review) throw Error('Finish review before suppressing mic bleed.');
+    const { ranges, pairIsolation } = findMicBleedRanges(project, { minMarginDb, guardSec, minDuration });
+    if (!ranges.length) {
+      return { project: copyArrangement(project), count: 0, trackCount: 0, removedSeconds: 0, removedWords: 0, ranges: [], pairIsolation };
+    }
+    const hasWords = (project.sources || []).some(s => Array.isArray(s?.words) && s.words.length > 0);
+    const wordsBefore = hasWords ? projectWords(project).length : 0;
+    const removedSeconds = ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
+    const affectedTracks = new Set(ranges.map(r => r.track));
+    const next = copyArrangement(project);
+    next.clips = pruneSingletonGroups(deleteRanges(next.clips, ranges, false));
+    const validated = validate(next);
+    const wordsAfter = hasWords ? projectWords(validated).length : 0;
+    return {
+      project: validated,
+      count: ranges.length,
+      trackCount: affectedTracks.size,
+      removedSeconds,
+      removedWords: Math.max(0, wordsBefore - wordsAfter),
+      ranges,
+      pairIsolation
+    };
+  }
   function pasteClip(clips,copiedClip,time,track=copiedClip?.track??0,options={}) {
     if(options.lockedTracks?.has(track))throw Error('Sync lock is active. Clips cannot be pasted onto synced tracks.');
     if(!copiedClip||!Number.isFinite(copiedClip.duration)||copiedClip.duration<=EPS)return clips.map(c=>({...c}));
@@ -3008,6 +3340,6 @@
     }
     return p;
   }
-  const api={uid,MIN_CLIP_DURATION,DEFAULT_COLORS,DEFAULT_VOLUME_RAMP,magicFillerLabels,collapsedBefore,insertedBefore,masterToTimeline,syncedOpeningRanges,timelineToMasterPoint,regionMultiplierAt,trackGainAt,projectTracks,ensureProjectTracks,remapVolumeRegionsForRemovals,remapVolumeRegionsForGap,isFreeTrack,nextTrackId,ensureMusicTrack,buildSyncedTrackClips,deleteTrack,isSourceInUse,deleteSource,addMusicTrack,addSyncedVoiceTrack,setTrackGain,upsertTrackVolumeRegion,removeTrackVolumeRegion,isMultiSpeaker,isSyncLocked,isSyncedTrack,validTrackIds,assertSyncEditAllowed,trimSyncedPreRoll,collapseSyncedRanges,splitSpeakersAndOpenGap,findFillerOnlySilences,findCollapsibleEditGaps,areSourcesSameDuration,createMultiSpeakerProject,renderableClips,renderableTracks,muteProjectRanges,deleteProjectRanges,normalizeClip,clipGain,normalizedClipGain,trimClip,placeOnFreeTrack,insertionPoint,moveClip,collectSegmentBoundaries,prepareScrub,prepareSlideDrag,prepareGroupSlideDrag,snapTimeToBoundaries,snapSegmentStart,setClipMuted,setClipStarred,setClipsMuted,setClipsStarred,pruneSingletonGroups,groupMembers,inspectGroupSelection,groupClips,ungroupClips,toggleGroupClips,deleteClips,prepareEditorProject,editLockedSegment,slideClip,slideClips,clipEdgeContext,prepareEdgeDrag,snapSegmentEdge,resizeClipEdge,isSingleTrackProject,inPlaceSilenceTrackIds,canRemoveSilenceInPlace,findSingleTrackSilences,removeSingleTrackSilences,findInPlaceSilences,removeSilencesInPlace,pasteClip,insertSilence,duration,mergeRanges,deleteRanges,split,prepareTranscript,projectTranscriptClip,projectWords,wordIndex,wordsIn,sentences,labels,searchIndex,findIndexedMatches,findMatches,isMatchLocked,filterUnlockedMatches,setWordsLocked,mergeMatchProposals,exportSubtitles,searchable,validate};
+  const api={uid,MIN_CLIP_DURATION,DEFAULT_COLORS,DEFAULT_VOLUME_RAMP,magicFillerLabels,collapsedBefore,insertedBefore,masterToTimeline,syncedOpeningRanges,timelineToMasterPoint,regionMultiplierAt,trackGainAt,projectTracks,ensureProjectTracks,remapVolumeRegionsForRemovals,remapVolumeRegionsForGap,isFreeTrack,nextTrackId,ensureMusicTrack,buildSyncedTrackClips,deleteTrack,isSourceInUse,deleteSource,addMusicTrack,addSyncedVoiceTrack,setTrackGain,upsertTrackVolumeRegion,removeTrackVolumeRegion,isMultiSpeaker,isSyncLocked,isSyncedTrack,validTrackIds,assertSyncEditAllowed,trimSyncedPreRoll,collapseSyncedRanges,splitSpeakersAndOpenGap,findFillerOnlySilences,findCollapsibleEditGaps,areSourcesSameDuration,createMultiSpeakerProject,renderableClips,renderableTracks,muteProjectRanges,deleteProjectRanges,normalizeClip,clipGain,normalizedClipGain,trimClip,placeOnFreeTrack,insertionPoint,moveClip,collectSegmentBoundaries,prepareScrub,prepareSlideDrag,prepareGroupSlideDrag,snapTimeToBoundaries,snapSegmentStart,setClipMuted,setClipStarred,setClipsMuted,setClipsStarred,pruneSingletonGroups,groupMembers,inspectGroupSelection,groupClips,ungroupClips,toggleGroupClips,deleteClips,prepareEditorProject,editLockedSegment,slideClip,slideClips,clipEdgeContext,prepareEdgeDrag,snapSegmentEdge,resizeClipEdge,isSingleTrackProject,inPlaceSilenceTrackIds,canRemoveSilenceInPlace,findSingleTrackSilences,removeSingleTrackSilences,findInPlaceSilences,removeSilencesInPlace,bleedSpeakerTrackIds,canSuppressMicBleed,findMicBleedRanges,suppressMicBleed,pasteClip,insertSilence,duration,mergeRanges,deleteRanges,split,prepareTranscript,projectTranscriptClip,projectWords,wordIndex,wordsIn,sentences,labels,searchIndex,findIndexedMatches,findMatches,isMatchLocked,filterUnlockedMatches,setWordsLocked,mergeMatchProposals,exportSubtitles,searchable,validate};
   if(typeof module!=='undefined')module.exports=api;else root.StudioCore=api;
 })(typeof window!=='undefined'?window:this);
