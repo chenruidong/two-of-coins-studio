@@ -169,6 +169,119 @@ enum LocalMediaVault {
         return out
     }
 
+    /// Returns remembered per-Mac external source paths (outside LocalMediaVault) that exist on this Mac.
+    static func externalSourcePaths(for projectKey: String) -> [String: String] {
+        let key = sanitizeKey(projectKey)
+        let fm = FileManager.default
+        mapLock.lock()
+        let map = readMapLocked()
+        let projects = map["projects"] as? [String: [String: Any]]
+        let srcMap = (projects?[key]?["sources"] as? [String: [String: Any]]) ?? [:]
+        mapLock.unlock()
+
+        var out = [String: String]()
+        for (sid, rec) in srcMap {
+            if let ext = rec["localExternalPath"] as? String, !ext.isEmpty, fm.fileExists(atPath: ext) {
+                out[sid] = ext
+            }
+        }
+        return out
+    }
+
+    /// Remembers a device-local external audio file path (e.g. on a second Mac with a different
+    /// username or folder layout) without copying the file or overwriting the shared manifest path.
+    static func recordExternalSourcePath(
+        sourceId: String,
+        localPath: String,
+        projectKey: String,
+        canonicalPath: String? = nil,
+        canonicalRelativePath: String? = nil
+    ) {
+        let trimmed = localPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sourceId.isEmpty, !trimmed.isEmpty, !isInsideVault(trimmed) else { return }
+        let stdLocal = URL(fileURLWithPath: trimmed).resolvingSymlinksInPath().standardizedFileURL.path
+        let key = sanitizeKey(projectKey)
+
+        mapLock.lock()
+        defer { mapLock.unlock() }
+        var map = readMapLocked()
+        var projects = (map["projects"] as? [String: [String: Any]]) ?? [:]
+        var projEntry = projects[key] ?? ["sources": [String: [String: Any]]()]
+        var srcMap = (projEntry["sources"] as? [String: [String: Any]]) ?? [:]
+        var rec = srcMap[sourceId] ?? [:]
+        var changed = false
+        if rec["localExternalPath"] as? String != stdLocal {
+            rec["localExternalPath"] = stdLocal
+            rec["updatedAt"] = ProjectStore.nowISO()
+            changed = true
+        }
+        if let canonicalPath, !canonicalPath.isEmpty, !isInsideVault(canonicalPath),
+           (rec["canonicalPath"] as? String)?.isEmpty != false {
+            rec["canonicalPath"] = canonicalPath
+            changed = true
+        }
+        if let canonicalRelativePath, !canonicalRelativePath.isEmpty,
+           (rec["canonicalRelativePath"] as? String)?.isEmpty != false {
+            rec["canonicalRelativePath"] = canonicalRelativePath
+            changed = true
+        }
+        if changed {
+            srcMap[sourceId] = rec
+            projEntry["sources"] = srcMap
+            projects[key] = projEntry
+            map["projects"] = projects
+            try? writeMapLocked(map)
+        }
+    }
+
+    /// Batch-records valid on-disk source paths for this Mac so switching between multiple Macs
+    /// on a shared iCloud Drive folder never ping-pongs paths or prompts to relocate audio twice.
+    static func recordExternalSourcePaths(from sources: [[String: Any]], projectKey: String) {
+        let key = sanitizeKey(projectKey)
+        let fm = FileManager.default
+        mapLock.lock()
+        defer { mapLock.unlock() }
+        var map = readMapLocked()
+        var projects = (map["projects"] as? [String: [String: Any]]) ?? [:]
+        var projEntry = projects[key] ?? ["sources": [String: [String: Any]]()]
+        var srcMap = (projEntry["sources"] as? [String: [String: Any]]) ?? [:]
+        var changed = false
+
+        for src in sources {
+            guard let sid = src["id"] as? String, !sid.isEmpty,
+                  let runtimePath = src["path"] as? String, !runtimePath.isEmpty,
+                  !isInsideVault(runtimePath), fm.fileExists(atPath: runtimePath) else { continue }
+            let stdLocal = URL(fileURLWithPath: runtimePath).resolvingSymlinksInPath().standardizedFileURL.path
+            var rec = srcMap[sid] ?? [:]
+            if rec["localExternalPath"] as? String != stdLocal {
+                rec["localExternalPath"] = stdLocal
+                rec["updatedAt"] = ProjectStore.nowISO()
+                changed = true
+            }
+            if (rec["canonicalPath"] as? String)?.isEmpty != false {
+                let cPath = (src["canonicalPath"] as? String) ?? runtimePath
+                if !cPath.isEmpty && !isInsideVault(cPath) {
+                    rec["canonicalPath"] = cPath
+                    changed = true
+                }
+            }
+            if (rec["canonicalRelativePath"] as? String)?.isEmpty != false,
+               let cRel = (src["canonicalRelativePath"] as? String) ?? (src["relativePath"] as? String),
+               !cRel.isEmpty {
+                rec["canonicalRelativePath"] = cRel
+                changed = true
+            }
+            srcMap[sid] = rec
+        }
+
+        if changed {
+            projEntry["sources"] = srcMap
+            projects[key] = projEntry
+            map["projects"] = projects
+            try? writeMapLocked(map)
+        }
+    }
+
     static func recordLocalSource(sourceId: String, localURL: URL, projectKey: String, canonicalPath: String? = nil, canonicalRelativePath: String? = nil) throws {
         let key = sanitizeKey(projectKey)
         let stdBase = baseDirectory.resolvingSymlinksInPath().standardizedFileURL.path + "/"
@@ -733,6 +846,34 @@ enum CloudSyncManager {
         return url
     }
 
+    /// Resolves the projects directory inside a user-linked folder, supporting both a parent
+    /// sync folder (containing `projects/`) and directly linking a `projects/` or projects-list folder.
+    static func projectsDirectory(for customRoot: URL) -> URL {
+        let fm = FileManager.default
+        if customRoot.lastPathComponent.lowercased() == projectsSubpath {
+            return customRoot
+        }
+        let nested = customRoot.appendingPathComponent(projectsSubpath, isDirectory: true)
+        var nestedIsDir: ObjCBool = false
+        if fm.fileExists(atPath: nested.path, isDirectory: &nestedIsDir), nestedIsDir.boolValue {
+            return nested
+        }
+        if let children = try? fm.contentsOfDirectory(
+            at: customRoot,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for child in children {
+                let isDir = (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+                if isDir && (ProjectStore.findManifest(in: child) != nil
+                    || fm.fileExists(atPath: child.appendingPathComponent(".project.podcaststudio.icloud").path)) {
+                    return customRoot
+                }
+            }
+        }
+        return nested
+    }
+
     static func resolveCloudRoot() -> RootInfo {
         let fm = FileManager.default
 
@@ -750,9 +891,9 @@ enum CloudSyncManager {
             )
         }
 
-        // 2. User-linked custom folder (iCloud Drive folder bookmark)
+        // 2. User-linked custom folder (shared iCloud Drive folder bookmark)
         if let custom = resolveCustomBookmarkURL() {
-            let projects = custom.appendingPathComponent(projectsSubpath, isDirectory: true)
+            let projects = projectsDirectory(for: custom)
             return RootInfo(
                 rootURL: custom,
                 projectsURL: projects,
@@ -862,7 +1003,17 @@ enum CloudSyncManager {
                 return true
             }
         }
-        return std.contains("/Library/Mobile Documents/")
+        if std.contains("/Library/Mobile Documents/") {
+            return true
+        }
+        if (try? directory.resourceValues(forKeys: [.isUbiquitousItemKey]).isUbiquitousItem) == true {
+            return true
+        }
+        let manifest = directory.appendingPathComponent("project.podcaststudio")
+        if (try? manifest.resourceValues(forKeys: [.isUbiquitousItemKey]).isUbiquitousItem) == true {
+            return true
+        }
+        return false
     }
 
     static func projectKey(for directory: URL?, project: [String: Any]? = nil) -> String {
@@ -1049,26 +1200,32 @@ enum CloudSyncManager {
         loadOpts.coordinated = isCloud
         if isCloud {
             loadOpts.externalProcessedCacheDir = LocalMediaVault.processedCacheDirectory(for: pKey)
+            loadOpts.preserveCanonicalPaths = true
         }
         if isIPad {
             loadOpts.localSourcePathsById = LocalMediaVault.localSourcePaths(for: pKey)
             loadOpts.extraSearchDirs = [LocalMediaVault.projectMediaDirectory(for: pKey)]
             loadOpts.preserveCanonicalPaths = true
+        } else if isCloud {
+            loadOpts.localSourcePathsById = LocalMediaVault.externalSourcePaths(for: pKey)
         }
 
         var loaded = try ProjectStore.load(url: url, options: loadOpts)
         if let proj = loaded["project"] as? [String: Any] {
             let resolvedKey = projectKey(for: targetDir, project: proj)
-            if isIPad, let sources = proj["sources"] as? [[String: Any]] {
-                LocalMediaVault.rememberCanonicalSources(from: sources, projectKey: resolvedKey)
+            if let sources = proj["sources"] as? [[String: Any]] {
+                if isCloud || isIPad {
+                    LocalMediaVault.rememberCanonicalSources(from: sources, projectKey: resolvedKey)
+                }
+                if isCloud && !isIPad {
+                    LocalMediaVault.recordExternalSourcePaths(from: sources, projectKey: resolvedKey)
+                }
+                loaded["localMedia"] = LocalMediaVault.mediaStatus(for: sources, projectKey: resolvedKey)
             }
             loaded["projectKey"] = resolvedKey
             loaded["isCloud"] = isCloud
             if let cloudSync = proj["cloudSync"] as? [String: Any] {
                 loaded["cloudSync"] = cloudSync
-            }
-            if let sources = proj["sources"] as? [[String: Any]] {
-                loaded["localMedia"] = LocalMediaVault.mediaStatus(for: sources, projectKey: resolvedKey)
             }
         }
         if isCloud, let dir = targetDir {
@@ -1110,7 +1267,11 @@ enum CloudSyncManager {
             saveOpts.cloudSync = nextCloudSyncMetadata(existing: existingCloudMeta)
         }
 
-        if isIPad {
+        if isCloud && !isIPad, let sources = project["sources"] as? [[String: Any]] {
+            LocalMediaVault.recordExternalSourcePaths(from: sources, projectKey: pKey)
+        }
+
+        if isCloud || isIPad {
             var canonical = LocalMediaVault.canonicalSources(for: pKey)
             if let sources = project["sources"] as? [[String: Any]] {
                 for src in sources {
@@ -1342,26 +1503,67 @@ enum CloudSyncManager {
         ]
     }
 
+    /// Proactively asks iCloud / File Provider to start downloading evicted project manifests
+    /// inside a shared or container projects root so newly shared projects become visible quickly.
+    static func triggerCloudManifestDownloads(in projectsURL: URL) {
+        let fm = FileManager.default
+        try? fm.startDownloadingUbiquitousItem(at: projectsURL)
+        guard let children = try? fm.contentsOfDirectory(
+            at: projectsURL,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        for child in children {
+            let isDir = (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+            guard isDir else { continue }
+            let manifest = child.appendingPathComponent("project.podcaststudio")
+            let placeholder = child.appendingPathComponent(".project.podcaststudio.icloud")
+            if fm.fileExists(atPath: placeholder.path) {
+                try? fm.startDownloadingUbiquitousItem(at: placeholder)
+            } else if fm.fileExists(atPath: manifest.path) {
+                if let status = (try? manifest.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]))?.ubiquitousItemDownloadingStatus,
+                   status != .current {
+                    try? fm.startDownloadingUbiquitousItem(at: manifest)
+                }
+            }
+        }
+    }
+
     static func listAllRecentProjects(limit: Int = 20, isIPad: Bool) -> [[String: Any]] {
         let root = resolveCloudRoot()
         var extraRoots = [(url: URL, isCloud: Bool)]()
         if let projectsURL = root.projectsURL {
+            if root.mode != "simulator_local" {
+                triggerCloudManifestDownloads(in: projectsURL)
+            }
             extraRoots.append((projectsURL, true))
         }
         var items = ProjectStore.listRecentProjects(limit: limit, extraRoots: extraRoots)
         if isIPad {
             for i in items.indices {
+                if (items[i]["cloudStatus"] as? String) == "cloudOnly" { continue }
                 let dirPath = items[i]["directory"] as? String
                 let syncId = items[i]["syncId"] as? String
                 let pKey = syncId ?? dirPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? ""
-                if !pKey.isEmpty, let manifestPath = items[i]["path"] as? String,
-                   let data = try? Data(contentsOf: URL(fileURLWithPath: manifestPath)),
-                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let sources = obj["sources"] as? [[String: Any]] {
-                    let status = LocalMediaVault.mediaStatus(for: sources, projectKey: pKey)
-                    items[i]["localMediaCached"] = status["cachedCount"] ?? 0
-                    items[i]["localMediaTotal"] = status["totalCount"] ?? 0
-                    items[i]["localMediaBytes"] = status["totalLocalBytes"] ?? 0
+                if !pKey.isEmpty, let manifestPath = items[i]["path"] as? String {
+                    let manifestURL = URL(fileURLWithPath: manifestPath)
+                    var manifestData: Data?
+                    if (items[i]["isCloud"] as? Bool) == true {
+                        var coordErr: NSError?
+                        NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: manifestURL, options: [], error: &coordErr) { targetURL in
+                            manifestData = try? Data(contentsOf: targetURL)
+                        }
+                    } else {
+                        manifestData = try? Data(contentsOf: manifestURL)
+                    }
+                    if let data = manifestData,
+                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let sources = obj["sources"] as? [[String: Any]] {
+                        let status = LocalMediaVault.mediaStatus(for: sources, projectKey: pKey)
+                        items[i]["localMediaCached"] = status["cachedCount"] ?? 0
+                        items[i]["localMediaTotal"] = status["totalCount"] ?? 0
+                        items[i]["localMediaBytes"] = status["totalLocalBytes"] ?? 0
+                    }
                 }
             }
         }

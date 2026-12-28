@@ -4,7 +4,7 @@ import Foundation
 /// ~/two-of-coins-studio/projects/<project_slug>/ without copying raw audio files.
 enum ProjectStore {
     static let schemaVersion = "3.1.0"
-    static let studioVersion = "4.0.0"
+    static let studioVersion = "4.0.1"
 
     struct SaveOptions {
         var canonicalSourcesById: [String: [String: Any]] = [:]
@@ -285,8 +285,8 @@ enum ProjectStore {
         try writeData(bytes, to: url, coordinated: coordinated)
     }
 
-    static func readCompactPeaks(at url: URL) -> [Float]? {
-        guard let data = try? Data(contentsOf: url), data.count >= 2, data.count % 2 == 0 else { return nil }
+    static func readCompactPeaks(at url: URL, coordinated: Bool = false) -> [Float]? {
+        guard let data = try? readData(at: url, coordinated: coordinated), data.count >= 2, data.count % 2 == 0 else { return nil }
         let count = data.count / 2
         var out = [Float](repeating: 0, count: count)
         data.withUnsafeBytes { rawBuf in
@@ -1597,7 +1597,7 @@ enum ProjectStore {
                 let pU16URL = dir.appendingPathComponent("cache/peaks/\(sid).u16")
                 let pURL = dir.appendingPathComponent("cache/peaks/\(sid).json")
                 let channelIndex = (src["channelIndex"] as? NSNumber)?.intValue
-                if let peaks = readCompactPeaks(at: pU16URL), !peaks.isEmpty {
+                if let peaks = readCompactPeaks(at: pU16URL, coordinated: coordinated), !peaks.isEmpty {
                     src["peaks"] = peaks
                 } else if let peaks = readPeaksArray(at: pURL), !peaks.isEmpty {
                     src["peaks"] = peaks
@@ -1616,7 +1616,7 @@ enum ProjectStore {
                     src["processedPath"] = pPath
                     let ppU16URL = dir.appendingPathComponent("cache/peaks/\(sid).processed.u16")
                     let ppURL = dir.appendingPathComponent("cache/peaks/\(sid).processed.json")
-                    if let pPeaks = readCompactPeaks(at: ppU16URL), !pPeaks.isEmpty {
+                    if let pPeaks = readCompactPeaks(at: ppU16URL, coordinated: coordinated), !pPeaks.isEmpty {
                         src["processedPeaks"] = pPeaks
                     } else if let pPeaks = readPeaksArray(at: ppURL), !pPeaks.isEmpty {
                         src["processedPeaks"] = pPeaks
@@ -1744,7 +1744,7 @@ enum ProjectStore {
         for entry in candidateDirs {
             let url = entry.url
             let resolvedDir = url.resolvingSymlinksInPath().standardizedFileURL
-            if let manifestURL = findManifest(in: url), let manifest = readJSON(at: manifestURL) {
+            if let manifestURL = findManifest(in: url), let manifest = readJSON(at: manifestURL, coordinated: entry.isCloud) {
                 let values = try? manifestURL.resourceValues(forKeys: [.contentModificationDateKey])
                 let updatedAt = (manifest["updatedAt"] as? String) ?? (values?.contentModificationDate.map { isoFormatter.string(from: $0) } ?? "")
                 let tracks = manifest["tracks"] as? [[String: Any]] ?? []
@@ -1771,6 +1771,7 @@ enum ProjectStore {
                 // Detect cloud placeholder manifest (`.project.podcaststudio.icloud`) that hasn't downloaded yet
                 let placeholder = url.appendingPathComponent(".project.podcaststudio.icloud")
                 if fm.fileExists(atPath: placeholder.path) {
+                    try? fm.startDownloadingUbiquitousItem(at: placeholder)
                     let values = try? placeholder.resourceValues(forKeys: [.contentModificationDateKey])
                     let updatedAt = values?.contentModificationDate.map { isoFormatter.string(from: $0) } ?? ""
                     items.append([

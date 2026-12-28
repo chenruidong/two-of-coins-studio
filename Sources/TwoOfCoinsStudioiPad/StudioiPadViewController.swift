@@ -35,7 +35,7 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
     private var activePickerMode: PickerMode?
     private let saveQueue = DispatchQueue(label: "com.twoofcoins.studio.ipad.save", qos: .utility)
     private var saveGeneration: UInt64 = 0
-    private var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.0.0" }
+    private var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.0.1" }
     private static let hideExportAckDefaultsKey = "studio.hideExportAckPrompt"
     private let bgColor = UIColor(red: 0.125, green: 0.133, blue: 0.141, alpha: 1)
 
