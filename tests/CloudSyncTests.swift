@@ -331,6 +331,36 @@ import CoreMedia
         let evictedEntry = recentWithPlaceholder.first { ($0["name"] as? String) == "evicted_episode" }
         try expect(evictedEntry != nil && (evictedEntry?["cloudStatus"] as? String) == "cloudOnly", "Evicted .icloud manifest placeholder must appear as cloudOnly in recent projects")
 
-        print("PASS: Mac ↔ iPad & multi-Mac iCloud sync, LocalMediaVault (excluded from backup + split-stereo dedup + per-Mac external path map), canonical path preservation, processed cache isolation, mute edit round-trip, shared folder root resolution, evicted placeholder detection, and local cache cleanup.")
+        // 11. Single-project folder linking must resolve to itself (never nest projects/) and list the project;
+        //     and evicted `.icloud` transcript placeholders that materialize asynchronously must hydrate on iPad load.
+        try expect(
+            CloudSyncManager.projectsDirectory(for: cloudProjDir).standardizedFileURL.path == cloudProjDir.standardizedFileURL.path,
+            "Directly linking a single project folder must not append projects/"
+        )
+        let recentFromSingleProjectRoot = ProjectStore.listRecentProjects(limit: 10, extraRoots: [(cloudProjDir, true)])
+        try expect(
+            recentFromSingleProjectRoot.contains { ($0["syncId"] as? String) == syncId },
+            "Directly linked single project directory must appear in recent projects"
+        )
+
+        let aliceTranscriptURL = cloudProjDir.appendingPathComponent("transcripts/s_alice.json")
+        let aliceTranscriptBackup = try Data(contentsOf: aliceTranscriptURL)
+        let alicePlaceholderURL = ProjectStore.cloudPlaceholderURL(for: aliceTranscriptURL)
+        try fm.removeItem(at: aliceTranscriptURL)
+        try Data("icloud-placeholder".utf8).write(to: alicePlaceholderURL)
+
+        // Simulate iCloud materializing the evicted transcript ~250ms after iPad starts loading
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.25) {
+            try? aliceTranscriptBackup.write(to: aliceTranscriptURL, options: .atomic)
+            try? FileManager.default.removeItem(at: alicePlaceholderURL)
+        }
+        let hydratedReload = try CloudSyncManager.loadProject(url: cloudProjDir, isIPad: true)
+        let hydratedMissingTranscripts = (hydratedReload["missingTranscripts"] as? [String]) ?? []
+        try expect(hydratedMissingTranscripts.isEmpty, "Async-materializing iCloud transcript placeholder must not be reported missing (got \(hydratedMissingTranscripts))")
+        let hydratedSources = (hydratedReload["project"] as! [String: Any])["sources"] as! [[String: Any]]
+        let hydratedAlice = hydratedSources.first { ($0["id"] as? String) == "s_alice" }!
+        try expect((hydratedAlice["words"] as? [[String: Any]])?.count == 2, "Async-materializing iCloud transcript must hydrate all words on iPad load")
+
+        print("PASS: Mac ↔ iPad & multi-Mac iCloud sync, LocalMediaVault (excluded from backup + split-stereo dedup + per-Mac external path map), canonical path preservation, processed cache isolation, mute edit round-trip, shared folder root resolution, evicted manifest/transcript placeholder hydration, and local cache cleanup.")
     }
 }

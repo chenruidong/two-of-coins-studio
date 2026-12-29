@@ -185,6 +185,10 @@ enum ProjectStore {
         return false
     }
 
+    static func cloudPlaceholderURL(for url: URL) -> URL {
+        url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).icloud")
+    }
+
     private static func writeData(_ data: Data, to url: URL, coordinated: Bool) throws {
         if !coordinated {
             try data.write(to: url, options: .atomic)
@@ -1181,8 +1185,8 @@ enum ProjectStore {
     }
 
     /// Fast scanner for `"peaks": [ ... ]` JSON files, avoiding millions of boxed NSNumbers.
-    private static func readPeaksArray(at url: URL) -> [Float]? {
-        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
+    private static func readPeaksArray(at url: URL, coordinated: Bool = false) -> [Float]? {
+        guard let data = try? readData(at: url, coordinated: coordinated), !data.isEmpty else { return nil }
         let fast: [Float]? = data.withUnsafeBytes { rawBuf -> [Float]? in
             guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return nil }
             let count = rawBuf.count
@@ -1239,7 +1243,7 @@ enum ProjectStore {
             return nil
         }
         if let fast { return fast }
-        if let doc = readJSON(at: url), let raw = doc["peaks"] as? [NSNumber], !raw.isEmpty {
+        if let doc = readJSON(at: url, coordinated: coordinated), let raw = doc["peaks"] as? [NSNumber], !raw.isEmpty {
             return raw.map { $0.floatValue }
         }
         return nil
@@ -1577,19 +1581,29 @@ enum ProjectStore {
                     item.missingSourceId = sid
                 }
 
-                // Transcript
+                // Transcript (handle evicted iCloud .icloud placeholders via NSFileCoordinator)
                 let tURL = dir.appendingPathComponent("transcripts/\(sid).json")
-                if localFM.fileExists(atPath: tURL.path) {
+                let tPlaceholderURL = cloudPlaceholderURL(for: tURL)
+                let hasTranscriptFile = localFM.fileExists(atPath: tURL.path)
+                let hasTranscriptPlaceholder = coordinated && localFM.fileExists(atPath: tPlaceholderURL.path)
+                let expectsTranscript = src["transcriptionModel"] != nil
+                if hasTranscriptFile || hasTranscriptPlaceholder || (coordinated && expectsTranscript) {
+                    if coordinated && !hasTranscriptFile {
+                        if hasTranscriptPlaceholder {
+                            try? localFM.startDownloadingUbiquitousItem(at: tPlaceholderURL)
+                        }
+                        try? localFM.startDownloadingUbiquitousItem(at: tURL)
+                    }
                     let tRead = readJSONDetailed(at: tURL, coordinated: coordinated)
                     if let tDoc = tRead.object, let words = tDoc["words"] as? [[String: Any]] {
                         src["words"] = words
                         if let model = tDoc["model"] as? String { src["transcriptionModel"] = model }
-                    } else {
+                    } else if hasTranscriptFile || hasTranscriptPlaceholder || (expectsTranscript && (src["words"] as? [[String: Any]])?.isEmpty != false) {
                         let name = (src["name"] as? String) ?? sid
                         item.missingTranscript = name
                         item.warning = "Could not read transcript for \(name): \(tRead.error?.localizedDescription ?? "invalid data")"
                     }
-                } else if src["transcriptionModel"] != nil && (src["words"] as? [[String: Any]])?.isEmpty != false {
+                } else if expectsTranscript && (src["words"] as? [[String: Any]])?.isEmpty != false {
                     item.missingTranscript = (src["name"] as? String) ?? sid
                 }
 
@@ -1599,7 +1613,7 @@ enum ProjectStore {
                 let channelIndex = (src["channelIndex"] as? NSNumber)?.intValue
                 if let peaks = readCompactPeaks(at: pU16URL, coordinated: coordinated), !peaks.isEmpty {
                     src["peaks"] = peaks
-                } else if let peaks = readPeaksArray(at: pURL), !peaks.isEmpty {
+                } else if let peaks = readPeaksArray(at: pURL, coordinated: coordinated), !peaks.isEmpty {
                     src["peaks"] = peaks
                 } else if exists, let path = resolvedPath, let inspected = try? AudioEngine.inspect(url: URL(fileURLWithPath: path), channelIndex: channelIndex),
                           let regenerated = inspected["peaks"] as? [Any] {
@@ -1618,7 +1632,7 @@ enum ProjectStore {
                     let ppURL = dir.appendingPathComponent("cache/peaks/\(sid).processed.json")
                     if let pPeaks = readCompactPeaks(at: ppU16URL, coordinated: coordinated), !pPeaks.isEmpty {
                         src["processedPeaks"] = pPeaks
-                    } else if let pPeaks = readPeaksArray(at: ppURL), !pPeaks.isEmpty {
+                    } else if let pPeaks = readPeaksArray(at: ppURL, coordinated: coordinated), !pPeaks.isEmpty {
                         src["processedPeaks"] = pPeaks
                     } else if let inspected = try? AudioEngine.inspect(url: URL(fileURLWithPath: pPath)),
                               let pPeaks = inspected["peaks"] as? [Any] {
@@ -1710,6 +1724,11 @@ enum ProjectStore {
             }
         }
         for extra in extraRoots {
+            if findManifest(in: extra.url) != nil
+                || (extra.isCloud && fm.fileExists(atPath: extra.url.appendingPathComponent(".project.podcaststudio.icloud").path)) {
+                addDir(extra.url, isCloud: extra.isCloud)
+                continue
+            }
             if let contents = try? fm.contentsOfDirectory(at: extra.url, includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey], options: [.skipsHiddenFiles]) {
                 for url in contents {
                     let values = try? url.resourceValues(forKeys: [.isDirectoryKey])
