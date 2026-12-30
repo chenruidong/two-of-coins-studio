@@ -57,6 +57,8 @@ enum ProjectStore {
         let stamp: FileStamp
         let count: Int
         let model: String?
+        let engine: String?
+        let quality: String?
         let locked: [Int]
     }
     private static let cacheLock = NSLock()
@@ -714,6 +716,10 @@ enum ProjectStore {
             if let chIdx = source["channelIndex"] { ptr["channelIndex"] = chIdx }
             if let srcCh = source["sourceChannels"] { ptr["sourceChannels"] = srcCh }
             if let model = source["transcriptionModel"] { ptr["transcriptionModel"] = model }
+            if let engine = source["transcriptionEngine"] { ptr["transcriptionEngine"] = engine }
+            if let quality = source["transcriptionQuality"] { ptr["transcriptionQuality"] = quality }
+            if let lang = source["transcriptionLanguage"] { ptr["transcriptionLanguage"] = lang }
+            if let hop = source["speechProbHop"] { ptr["speechProbHop"] = hop }
             if preservedCanonicalPath != nil {
                 // Saving from a companion device (e.g. iPad) using local source copies:
                 // keep the canonical (Mac) path/relativePath intact while preserving fileSize/modifiedAt.
@@ -778,14 +784,41 @@ enum ProjectStore {
                 }
             }
 
+            // Cache compact 32 ms Silero VAD speech probabilities (1 byte/chunk) alongside peaks
+            let vadU8URL = directory.appendingPathComponent("cache/peaks/\(sourceId).vad.u8")
+            if let vadB64 = source["speechProbsU8"] as? String, !vadB64.isEmpty,
+               let vadData = Data(base64Encoded: vadB64), !vadData.isEmpty {
+                if !fm.fileExists(atPath: vadU8URL.path) || actionName == "detect_speech" || forceWriteTranscripts {
+                    try writeData(vadData, to: vadU8URL, coordinated: coordinated)
+                }
+            } else if let vadRaw = source["speechProbs"] as? [NSNumber], !vadRaw.isEmpty {
+                if !fm.fileExists(atPath: vadU8URL.path) || actionName == "detect_speech" || forceWriteTranscripts {
+                    var vadData = Data(count: vadRaw.count)
+                    vadData.withUnsafeMutableBytes { outBuf in
+                        guard let dst = outBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+                        for i in 0..<vadRaw.count {
+                            let v = vadRaw[i].doubleValue
+                            let clamped = v.isFinite ? max(0.0, min(1.0, v)) : 0.0
+                            dst[i] = UInt8(clamped * 255.0 + 0.5)
+                        }
+                    }
+                    try writeData(vadData, to: vadU8URL, coordinated: coordinated)
+                }
+            }
+
             // Persist transcripts per speaker/source in transcripts/<sourceId>.json
             if let words = source["words"] as? [[String: Any]], !words.isEmpty {
                 let tURL = directory.appendingPathComponent("transcripts/\(sourceId).json")
                 let tKey = cacheKey(for: tURL)
                 let newModel = source["transcriptionModel"] as? String
+                let newEngine = source["transcriptionEngine"] as? String
+                let newQuality = source["transcriptionQuality"] as? String
+                let newLanguage = source["transcriptionLanguage"] as? String
                 let newLocked = words.enumerated().compactMap { ($0.element["locked"] as? Bool) == true ? $0.offset : nil }
                 var existingCount = -1
                 var existingModel: String? = nil
+                var existingEngine: String? = nil
+                var existingQuality: String? = nil
                 var existingLocked = [Int]()
                 let currentStamp = fileStamp(at: tURL)
                 let cachedMeta: TranscriptMeta? = {
@@ -796,20 +829,25 @@ enum ProjectStore {
                 if let currentStamp, let cachedMeta, cachedMeta.stamp == currentStamp {
                     existingCount = cachedMeta.count
                     existingModel = cachedMeta.model
+                    existingEngine = cachedMeta.engine
+                    existingQuality = cachedMeta.quality
                     existingLocked = cachedMeta.locked
                 } else if let existingTranscript = readJSON(at: tURL, coordinated: coordinated) {
                     let existingWords = existingTranscript["words"] as? [[String: Any]]
                     existingCount = existingWords?.count ?? -1
                     existingModel = existingTranscript["model"] as? String
+                    existingEngine = existingTranscript["engine"] as? String
+                    existingQuality = existingTranscript["quality"] as? String
                     existingLocked = existingWords?.enumerated().compactMap { ($0.element["locked"] as? Bool) == true ? $0.offset : nil } ?? []
                     if let currentStamp {
                         cacheLock.lock()
-                        transcriptMetaCache[tKey] = TranscriptMeta(stamp: currentStamp, count: existingCount, model: existingModel, locked: existingLocked)
+                        transcriptMetaCache[tKey] = TranscriptMeta(stamp: currentStamp, count: existingCount, model: existingModel, engine: existingEngine, quality: existingQuality, locked: existingLocked)
                         cacheLock.unlock()
                     }
                 }
                 let lockChanged = existingLocked != newLocked
-                if forceWriteTranscripts || lockChanged || existingCount != words.count || existingModel != newModel || ["transcribe", "magic_edit", "lock_words", "unlock_words"].contains(actionName ?? "") {
+                let metaChanged = existingModel != newModel || existingEngine != newEngine || existingQuality != newQuality
+                if forceWriteTranscripts || lockChanged || existingCount != words.count || metaChanged || ["transcribe", "replace_draft_transcript", "magic_edit", "lock_words", "unlock_words"].contains(actionName ?? "") {
                     var tDoc: [String: Any] = [
                         "schemaVersion": schemaVersion,
                         "sourceId": sourceId,
@@ -819,10 +857,13 @@ enum ProjectStore {
                         "words": words
                     ]
                     if let newModel { tDoc["model"] = newModel }
+                    if let newEngine { tDoc["engine"] = newEngine }
+                    if let newQuality { tDoc["quality"] = newQuality }
+                    if let newLanguage { tDoc["language"] = newLanguage }
                     try writeJSON(tDoc, to: tURL, coordinated: coordinated)
                     if let newStamp = fileStamp(at: tURL) {
                         cacheLock.lock()
-                        transcriptMetaCache[tKey] = TranscriptMeta(stamp: newStamp, count: words.count, model: newModel, locked: newLocked)
+                        transcriptMetaCache[tKey] = TranscriptMeta(stamp: newStamp, count: words.count, model: newModel, engine: newEngine, quality: newQuality, locked: newLocked)
                         cacheLock.unlock()
                     }
                 }
@@ -1598,6 +1639,16 @@ enum ProjectStore {
                     if let tDoc = tRead.object, let words = tDoc["words"] as? [[String: Any]] {
                         src["words"] = words
                         if let model = tDoc["model"] as? String { src["transcriptionModel"] = model }
+                        if let engine = tDoc["engine"] as? String { src["transcriptionEngine"] = engine }
+                        if let quality = tDoc["quality"] as? String { src["transcriptionQuality"] = quality }
+                        if let language = tDoc["language"] as? String { src["transcriptionLanguage"] = language }
+                        if src["transcriptionEngine"] == nil, let model = src["transcriptionModel"] as? String {
+                            let isTiny = model.hasPrefix("tinyasr-")
+                            src["transcriptionEngine"] = isTiny ? "tinyasr" : "whisper"
+                            if src["transcriptionQuality"] == nil {
+                                src["transcriptionQuality"] = isTiny ? "draft" : "full"
+                            }
+                        }
                     } else if hasTranscriptFile || hasTranscriptPlaceholder || (expectsTranscript && (src["words"] as? [[String: Any]])?.isEmpty != false) {
                         let name = (src["name"] as? String) ?? sid
                         item.missingTranscript = name
@@ -1622,6 +1673,15 @@ enum ProjectStore {
                         try? writeCompactPeaks(regenerated, to: pU16URL, coordinated: coordinated)
                     } else {
                         try? writeJSON(["sourceId": sid, "duration": src["duration"] ?? 0, "peaks": regenerated], to: pURL, coordinated: coordinated)
+                    }
+                }
+
+                // Silero VAD speech probability cache (.vad.u8, 1 byte per 32 ms chunk)
+                let vadU8URL = dir.appendingPathComponent("cache/peaks/\(sid).vad.u8")
+                if let vadData = try? readData(at: vadU8URL, coordinated: coordinated), !vadData.isEmpty {
+                    src["speechProbsU8"] = vadData.base64EncodedString()
+                    if src["speechProbHop"] == nil {
+                        src["speechProbHop"] = 0.032
                     }
                 }
 

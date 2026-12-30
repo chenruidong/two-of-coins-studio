@@ -1,0 +1,18 @@
+tinyasr is licensed under the Apache License, Version 2.0.
+Source: https://github.com/dkaraush/tinyasr
+Pinned commit: c2e03f26442ab2e4b9e14c3919a85eede2f86d84
+
+Models in tinyasr (zh.tzf.gz, en-ru-uk.tzf.gz, tinylid.bin.gz) are licensed under the Apache License, Version 2.0,
+trained primarily on YODAS v3 (ESPnet, CC BY 3.0).
+
+                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+   1. Definitions.
+      "License" shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
+      ...
+   Full license text: https://www.apache.org/licenses/LICENSE-2.0

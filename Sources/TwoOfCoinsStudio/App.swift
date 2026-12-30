@@ -316,6 +316,17 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                     do { self.resolve(id: id, result: try CutActivity.analyze(payload: payload)) }
                     catch { self.resolve(id: id, error: error) }
                 }
+            case "detectSpeech":
+                pendingOperations += 1
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { DispatchQueue.main.async { self.pendingOperations -= 1 } }
+                    do {
+                        let result = try SpeechDetector.handle(payload: payload) { message, progress in
+                            self.emit("speechDetectProgress", ["message": message, "progress": progress])
+                        }
+                        self.resolve(id: id, result: result)
+                    } catch { self.resolve(id: id, error: error) }
+                }
             case "syncAudio":
                 pendingOperations += 1
                 DispatchQueue.global(qos: .userInitiated).async {
@@ -394,6 +405,8 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                     "hideExportAckPrompt": UserDefaults.standard.bool(forKey: Self.hideExportAckDefaultsKey),
                     "capabilities": [
                         "transcription": true,
+                        "transcriptionMode": "full",
+                        "speechDetection": SpeechDetector.isAvailable(),
                         "cloudSync": true,
                         "localAudioVault": false,
                         "exportSourceCopies": true

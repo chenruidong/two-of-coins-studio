@@ -15,10 +15,14 @@
 		B10000060000000000000001 /* ProjectValidator.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000060000000000000001 /* ProjectValidator.swift */; };
 		B10000070000000000000001 /* CloudSyncManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000070000000000000001 /* CloudSyncManager.swift */; };
 		B10000080000000000000001 /* StudioLanguage.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000080000000000000001 /* StudioLanguage.swift */; };
+		B10000110000000000000001 /* SpeechDetector.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000110000000000000001 /* SpeechDetector.swift */; };
+		B10000120000000000000001 /* TinyASRModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000120000000000000001 /* TinyASRModels.swift */; };
+		B10000130000000000000001 /* TinyASRTranscriber.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000130000000000000001 /* TinyASRTranscriber.swift */; };
 		B10000090000000000000001 /* iPadApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000090000000000000001 /* iPadApp.swift */; };
 		B10000100000000000000001 /* StudioiPadViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000100000000000000001 /* StudioiPadViewController.swift */; };
 		B20000010000000000000001 /* web in Resources */ = {isa = PBXBuildFile; fileRef = F20000010000000000000001 /* web */; };
 		B20000020000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = F20000020000000000000001 /* Assets.xcassets */; };
+		B20000030000000000000001 /* silero_vad.onnx in Resources */ = {isa = PBXBuildFile; fileRef = F20000050000000000000001 /* silero_vad.onnx */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -30,12 +34,16 @@
 		F10000060000000000000001 /* ProjectValidator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectValidator.swift; sourceTree = "<group>"; };
 		F10000070000000000000001 /* CloudSyncManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudSyncManager.swift; sourceTree = "<group>"; };
 		F10000080000000000000001 /* StudioLanguage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioLanguage.swift; sourceTree = "<group>"; };
+		F10000110000000000000001 /* SpeechDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechDetector.swift; sourceTree = "<group>"; };
+		F10000120000000000000001 /* TinyASRModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TinyASRModels.swift; sourceTree = "<group>"; };
+		F10000130000000000000001 /* TinyASRTranscriber.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TinyASRTranscriber.swift; sourceTree = "<group>"; };
 		F10000090000000000000001 /* iPadApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = iPadApp.swift; sourceTree = "<group>"; };
 		F10000100000000000000001 /* StudioiPadViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioiPadViewController.swift; sourceTree = "<group>"; };
 		F20000010000000000000001 /* web */ = {isa = PBXFileReference; lastKnownFileType = folder; name = web; path = Resources/web; sourceTree = "<group>"; };
 		F20000020000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; name = Assets.xcassets; path = packaging/iPad/Assets.xcassets; sourceTree = "<group>"; };
 		F20000030000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = Info.plist; path = packaging/iPad/Info.plist; sourceTree = "<group>"; };
 		F20000040000000000000001 /* TwoOfCoinsStudioiPad.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = TwoOfCoinsStudioiPad.entitlements; path = packaging/iPad/TwoOfCoinsStudioiPad.entitlements; sourceTree = "<group>"; };
+		F20000050000000000000001 /* silero_vad.onnx */ = {isa = PBXFileReference; lastKnownFileType = file; name = silero_vad.onnx; path = .build/tinyasr/models/silero_vad.onnx; sourceTree = "<group>"; };
 		P10000010000000000000001 /* Two Of Coins Studio.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Two Of Coins Studio.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -71,6 +79,9 @@
 				F10000060000000000000001 /* ProjectValidator.swift */,
 				F10000070000000000000001 /* CloudSyncManager.swift */,
 				F10000080000000000000001 /* StudioLanguage.swift */,
+				F10000110000000000000001 /* SpeechDetector.swift */,
+				F10000120000000000000001 /* TinyASRModels.swift */,
+				F10000130000000000000001 /* TinyASRTranscriber.swift */,
 			);
 			name = SharedCore;
 			path = Sources/TwoOfCoinsStudio;
@@ -93,6 +104,7 @@
 				F20000020000000000000001 /* Assets.xcassets */,
 				F20000030000000000000001 /* Info.plist */,
 				F20000040000000000000001 /* TwoOfCoinsStudioiPad.entitlements */,
+				F20000050000000000000001 /* silero_vad.onnx */,
 			);
 			name = Resources;
 			sourceTree = "<group>";
@@ -166,6 +178,7 @@
 			files = (
 				B20000010000000000000001 /* web in Resources */,
 				B20000020000000000000001 /* Assets.xcassets in Resources */,
+				B20000030000000000000001 /* silero_vad.onnx in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -184,6 +197,9 @@
 				B10000060000000000000001 /* ProjectValidator.swift in Sources */,
 				B10000070000000000000001 /* CloudSyncManager.swift in Sources */,
 				B10000080000000000000001 /* StudioLanguage.swift in Sources */,
+				B10000110000000000000001 /* SpeechDetector.swift in Sources */,
+				B10000120000000000000001 /* TinyASRModels.swift in Sources */,
+				B10000130000000000000001 /* TinyASRTranscriber.swift in Sources */,
 				B10000090000000000000001 /* iPadApp.swift in Sources */,
 				B10000100000000000000001 /* StudioiPadViewController.swift in Sources */,
 			);
@@ -246,8 +262,18 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
+				"LIBRARY_SEARCH_PATHS[sdk=iphoneos*]" = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/.build/tinyasr/ios",
+				);
+				"LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]" = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/.build/tinyasr/ios-sim",
+				);
 				MARKETING_VERSION = 4.0.4;
 				OTHER_LDFLAGS = (
+					"-ltinyasr_bridge",
+					"-lz",
 					"-framework",
 					AVFoundation,
 					"-framework",
@@ -265,6 +291,7 @@
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
 				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SWIFT_OBJC_BRIDGING_HEADER = "native/tinyasr-bridge/include/tinyasr_bridge.h";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 2;
 			};
@@ -284,8 +311,18 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
+				"LIBRARY_SEARCH_PATHS[sdk=iphoneos*]" = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/.build/tinyasr/ios",
+				);
+				"LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]" = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/.build/tinyasr/ios-sim",
+				);
 				MARKETING_VERSION = 4.0.4;
 				OTHER_LDFLAGS = (
+					"-ltinyasr_bridge",
+					"-lz",
 					"-framework",
 					AVFoundation,
 					"-framework",
@@ -303,6 +340,7 @@
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
 				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SWIFT_OBJC_BRIDGING_HEADER = "native/tinyasr-bridge/include/tinyasr_bridge.h";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 2;
 			};

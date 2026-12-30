@@ -31,6 +31,9 @@ if [[ ! -f "$ICON_OUT" && -f "$ROOT/packaging/AppIconSource.jpg" ]]; then
 fi
 
 if [[ "$MODE" == "simulator" ]]; then
+    if [[ ! -f "$ROOT/.build/tinyasr/ios-sim/libtinyasr_bridge.a" || ! -f "$ROOT/.build/tinyasr/models/silero_vad.onnx" ]]; then
+        "$ROOT/scripts/build-tinyasr.sh" --ios-sim
+    fi
     echo "Building Two Of Coins Studio for iPad Simulator ($SIM_NAME, $CONFIG)…"
     xcodebuild \
         -project "$ROOT/TwoOfCoinsStudio.xcodeproj" \
@@ -45,6 +48,9 @@ if [[ "$MODE" == "simulator" ]]; then
     APP_PATH="$DERIVED/Build/Products/$CONFIG-iphonesimulator/Two Of Coins Studio.app"
     echo "Built iPad Simulator app: $APP_PATH"
 else
+    if [[ ! -f "$ROOT/.build/tinyasr/ios/libtinyasr_bridge.a" || ! -f "$ROOT/.build/tinyasr/models/silero_vad.onnx" ]]; then
+        "$ROOT/scripts/build-tinyasr.sh" --ios
+    fi
     echo "Building Two Of Coins Studio for physical iPad ($CONFIG, team=$TEAM_ID, bundle=$BUNDLE_ID)…"
     xcodebuild \
         -project "$ROOT/TwoOfCoinsStudio.xcodeproj" \

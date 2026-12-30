@@ -3322,17 +3322,81 @@
     if (isSingleTrackProject(project)) return false;
     return inPlaceSilenceTrackIds(project).length > 0;
   }
-  function validateSilenceOptions({ thresholdDb = -40, keepGap = 0.35 } = {}) {
+  function isDraftTranscript(source) {
+    if (!source || !Array.isArray(source.words) || !source.words.length) return false;
+    if (source.transcriptionQuality === 'draft') return true;
+    if (source.transcriptionEngine === 'tinyasr') return true;
+    return typeof source.transcriptionModel === 'string' && source.transcriptionModel.startsWith('tinyasr-');
+  }
+  function draftTranscriptSources(project) {
+    if (!project || !Array.isArray(project.sources)) return [];
+    const seen = new Set();
+    const candidates = isMultiSpeaker(project)
+      ? projectTracks(project)
+          .filter(t => t.role === 'speaker' && t.sourceId)
+          .map(t => project.sources.find(s => s.id === t.sourceId))
+          .filter(Boolean)
+      : project.sources;
+    return candidates.filter(s => {
+      if (!s || seen.has(s.id) || !isDraftTranscript(s)) return false;
+      seen.add(s.id);
+      return true;
+    });
+  }
+  function hasDraftTranscripts(project) {
+    return draftTranscriptSources(project).length > 0;
+  }
+  function transferWordLocks(oldWords, newWords) {
+    if (!Array.isArray(newWords) || !newWords.length) return Array.isArray(newWords) ? newWords : [];
+    if (!Array.isArray(oldWords) || !oldWords.length) return newWords;
+    const lockedIntervals = mergeRanges(
+      oldWords
+        .filter(w => w && w.locked && Number.isFinite(w.start) && Number.isFinite(w.end) && w.end > w.start + EPS)
+        .map(w => ({ start: w.start, end: w.end }))
+    );
+    if (!lockedIntervals.length) return newWords;
+    let j = 0;
+    return newWords.map(w => {
+      if (!w || !Number.isFinite(w.start) || !Number.isFinite(w.end) || w.end <= w.start + EPS) return w;
+      while (j < lockedIntervals.length && lockedIntervals[j].end <= w.start + EPS) j++;
+      let matched = false;
+      const wDur = w.end - w.start;
+      for (let k = j; k < lockedIntervals.length; k++) {
+        const lock = lockedIntervals[k];
+        if (lock.start >= w.end - EPS) break;
+        const overlap = Math.min(w.end, lock.end) - Math.max(w.start, lock.start);
+        const minDur = Math.min(wDur, lock.end - lock.start);
+        if (overlap >= Math.min(0.03, 0.35 * minDur)) {
+          matched = true;
+          break;
+        }
+      }
+      return matched ? { ...w, locked: true } : w;
+    });
+  }
+  function hasSpeechProbs(source) {
+    return isPeakArray(source?.speechProbs) && Number.isFinite(source?.duration) && source.duration > EPS;
+  }
+  function validateSilenceOptions({ thresholdDb = -40, keepGap = 0.35, mode = 'auto', vadOn = 0.25, vadOff = 0.12, speechPadSec = 0.08 } = {}) {
     if (!Number.isFinite(thresholdDb) || thresholdDb < -80 || thresholdDb > -5) {
       throw Error('Silence threshold must be between -80 dB and -5 dB.');
     }
     if (!Number.isFinite(keepGap) || keepGap < 0 || keepGap > 10) {
       throw Error('Remaining silence gap must be between 0 and 10 seconds.');
     }
-    return { thresholdDb, keepGap };
+    if (!['auto', 'speech', 'amplitude'].includes(mode)) {
+      throw Error('Invalid silence detector mode.');
+    }
+    if (!Number.isFinite(vadOn) || vadOn < 0.01 || vadOn > 0.99 || !Number.isFinite(vadOff) || vadOff < 0 || vadOff > vadOn) {
+      throw Error('Invalid speech detection thresholds.');
+    }
+    if (!Number.isFinite(speechPadSec) || speechPadSec < 0 || speechPadSec > 1) {
+      throw Error('Invalid speech padding duration.');
+    }
+    return { thresholdDb, keepGap, mode, vadOn, vadOff, speechPadSec };
   }
-  function findTrackSilences(project, trackId, { thresholdDb = -40, keepGap = 0.35, clipToExisting = false } = {}) {
-    validateSilenceOptions({ thresholdDb, keepGap });
+  function findTrackSilences(project, trackId, { thresholdDb = -40, keepGap = 0.35, clipToExisting = false, mode = 'auto', vadOn = 0.25, vadOff = 0.12, speechPadSec = 0.08 } = {}) {
+    validateSilenceOptions({ thresholdDb, keepGap, mode, vadOn, vadOff, speechPadSec });
     const trackMeta = projectTracks(project).find(t => t.id === trackId);
     const sources = new Map((project.sources || []).map(s => [s.id, s]));
     const useProcessed = Boolean(project.audioProcessing?.enabled);
@@ -3344,6 +3408,43 @@
     for (const c of trackClips) {
       if (c.kind === 'silence') continue;
       const source = sources.get(c.sourceId);
+      const effect = normalizeClip(c);
+      const constantGain = trackMeta?.volumeRegions?.length ? null : trackGainAt(trackMeta, 0);
+      if (mode !== 'amplitude' && hasSpeechProbs(source)) {
+        if (effect.gain <= EPS || (constantGain !== null && constantGain <= EPS)) continue;
+        const probs = source.speechProbs;
+        const hop = Number.isFinite(source.speechProbHop) && source.speechProbHop > EPS ? source.speechProbHop : 0.032;
+        const i0 = Math.max(0, Math.floor(c.sourceStart / hop));
+        const i1 = Math.min(probs.length, Math.ceil((c.sourceStart + c.duration) / hop));
+        // Warm up hysteresis state briefly before clip start so clips split mid-word stay active
+        const warmStart = Math.max(0, i0 - Math.ceil(1.0 / hop));
+        let inSpeech = false;
+        for (let i = warmStart; i < i0; i++) {
+          const p = probs[i] || 0;
+          if (!inSpeech && p > vadOn) inSpeech = true;
+          else if (inSpeech && p <= vadOff) inSpeech = false;
+        }
+        let runStartSrc = inSpeech ? c.sourceStart : null;
+        for (let i = i0; i < i1; i++) {
+          const p = probs[i] || 0;
+          if (!inSpeech && p > vadOn) {
+            inSpeech = true;
+            runStartSrc = i * hop;
+          } else if (inSpeech && p <= vadOff) {
+            const tlStart = Math.max(c.start, c.start + (runStartSrc - speechPadSec - c.sourceStart));
+            const tlEnd = Math.min(c.start + c.duration, c.start + (i * hop + speechPadSec - c.sourceStart));
+            if (tlEnd > tlStart + EPS) active.push({ start: tlStart, end: tlEnd });
+            inSpeech = false;
+            runStartSrc = null;
+          }
+        }
+        if (inSpeech && runStartSrc !== null) {
+          const tlStart = Math.max(c.start, c.start + (runStartSrc - speechPadSec - c.sourceStart));
+          const tlEnd = c.start + c.duration;
+          if (tlEnd > tlStart + EPS) active.push({ start: tlStart, end: tlEnd });
+        }
+        continue;
+      }
       const peaks = (useProcessed && isPeakArray(source?.processedPeaks))
         ? source.processedPeaks
         : source?.peaks;
@@ -3353,8 +3454,6 @@
       const pps = peaks.length / source.duration;
       const i0 = Math.max(0, Math.floor(c.sourceStart * pps));
       const i1 = Math.min(peaks.length, Math.ceil((c.sourceStart + c.duration) * pps));
-      const effect = normalizeClip(c);
-      const constantGain = trackMeta?.volumeRegions?.length ? null : trackGainAt(trackMeta, 0);
       let runStart = null;
       // Fully covered bins have a constant gain when there is no envelope.
       // Keep precise clipping and midpoint semantics at both ends.
@@ -3427,17 +3526,30 @@
     }
     return clippedCuts;
   }
-  function findSingleTrackSilences(project, { thresholdDb = -40, keepGap = 0.35 } = {}) {
-    validateSilenceOptions({ thresholdDb, keepGap });
+  function tracksUseSpeechDetection(project, trackIds, mode) {
+    if (mode === 'amplitude') return false;
+    const sources = new Map((project.sources || []).map(s => [s.id, s]));
+    const trackSet = new Set(trackIds);
+    for (const c of (project.clips || [])) {
+      if (c.kind === 'silence' || !trackSet.has(c.track)) continue;
+      if (hasSpeechProbs(sources.get(c.sourceId))) return true;
+    }
+    return false;
+  }
+  function findSingleTrackSilences(project, opts = {}) {
+    const validated = validateSilenceOptions(opts);
     if (!isSingleTrackProject(project)) return [];
     const trackId = project.clips[0].track;
-    return findTrackSilences(project, trackId, { thresholdDb, keepGap, clipToExisting: false });
+    return findTrackSilences(project, trackId, { ...validated, clipToExisting: false });
   }
-  function removeSingleTrackSilences(project, { thresholdDb = -40, keepGap = 0.35 } = {}) {
+  function removeSingleTrackSilences(project, opts = {}) {
     if (project?.review) throw Error('Finish review before removing silence.');
-    const cuts = findSingleTrackSilences(project, { thresholdDb, keepGap });
+    const validated = validateSilenceOptions(opts);
+    const trackIds = isSingleTrackProject(project) ? [project.clips[0].track] : [];
+    const usedSpeechDetection = tracksUseSpeechDetection(project, trackIds, validated.mode);
+    const cuts = findSingleTrackSilences(project, validated);
     if (!cuts.length) {
-      return { project: copyArrangement(project), count: 0, removedSeconds: 0, cuts: [] };
+      return { project: copyArrangement(project), count: 0, removedSeconds: 0, cuts: [], usedSpeechDetection };
     }
     const removedSeconds = cuts.reduce((sum, r) => sum + (r.end - r.start), 0);
     const trackId = cuts[0].track;
@@ -3448,29 +3560,32 @@
         ? { ...t, volumeRegions: remapVolumeRegionsForRemovals(t.volumeRegions, cuts) }
         : t);
     }
-    return { project: validate(next), count: cuts.length, removedSeconds, cuts };
+    return { project: validate(next), count: cuts.length, removedSeconds, cuts, usedSpeechDetection };
   }
-  function findInPlaceSilences(project, { thresholdDb = -40, keepGap = 0.35 } = {}) {
-    validateSilenceOptions({ thresholdDb, keepGap });
+  function findInPlaceSilences(project, opts = {}) {
+    const validated = validateSilenceOptions(opts);
     const trackIds = inPlaceSilenceTrackIds(project);
     if (!trackIds.length) return [];
     const cuts = [];
     for (const trackId of trackIds) {
-      cuts.push(...findTrackSilences(project, trackId, { thresholdDb, keepGap, clipToExisting: true }));
+      cuts.push(...findTrackSilences(project, trackId, { ...validated, clipToExisting: true }));
     }
     return cuts;
   }
-  function removeSilencesInPlace(project, { thresholdDb = -40, keepGap = 0.35 } = {}) {
+  function removeSilencesInPlace(project, opts = {}) {
     if (project?.review) throw Error('Finish review before removing silence.');
-    const cuts = findInPlaceSilences(project, { thresholdDb, keepGap });
+    const validated = validateSilenceOptions(opts);
+    const trackIds = inPlaceSilenceTrackIds(project);
+    const usedSpeechDetection = tracksUseSpeechDetection(project, trackIds, validated.mode);
+    const cuts = findInPlaceSilences(project, validated);
     if (!cuts.length) {
-      return { project: copyArrangement(project), count: 0, trackCount: 0, removedSeconds: 0, cuts: [] };
+      return { project: copyArrangement(project), count: 0, trackCount: 0, removedSeconds: 0, cuts: [], usedSpeechDetection };
     }
     const removedSeconds = cuts.reduce((sum, r) => sum + (r.end - r.start), 0);
     const affectedTracks = new Set(cuts.map(r => r.track));
     const next = copyArrangement(project);
     next.clips = deleteRanges(next.clips, cuts, false);
-    return { project: validate(next), count: cuts.length, trackCount: affectedTracks.size, removedSeconds, cuts };
+    return { project: validate(next), count: cuts.length, trackCount: affectedTracks.size, removedSeconds, cuts, usedSpeechDetection };
   }
   function bleedSpeakerTrackIds(project) {
     if (!project || !Array.isArray(project.clips) || !project.clips.length) return [];
@@ -4334,6 +4449,6 @@
     }
     return p;
   }
-  const api={uid,MIN_CLIP_DURATION,DEFAULT_COLORS,DEFAULT_VOLUME_RAMP,magicFillerLabels,collapsedBefore,insertedBefore,masterToTimeline,syncedOpeningRanges,timelineToMasterPoint,regionMultiplierAt,trackGainAt,projectTracks,projectCollapsedGroups,collapsedGroupById,collapsedGroupOfTrack,collapsedGroupGainAt,ensureProjectTracks,remapVolumeRegionsForRemovals,remapVolumeRegionsForGap,isFreeTrack,nextTrackId,ensureMusicTrack,buildSyncedTrackClips,deleteTrack,collapseTrackGroup,expandTrackGroup,setCollapsedGroupMuted,setCollapsedGroupGain,upsertCollapsedGroupVolumeRegion,removeCollapsedGroupVolumeRegion,collapsedGroupSegments,splitCollapsedGroupClipsAt,splitCollapsedGroupAt,setCollapsedGroupSegmentsMuted,setCollapsedGroupSegmentsStarred,deleteCollapsedGroupSegments,prepareCollapsedGroupSlideDrag,slideCollapsedGroupSegments,prepareCollapsedGroupEdgeDrag,resizeCollapsedGroupEdge,inspectCollapsedGroupMerge,mergeCollapsedGroupSegments,isSourceInUse,deleteSource,addMusicTrack,addSyncedVoiceTrack,setTrackGain,upsertTrackVolumeRegion,removeTrackVolumeRegion,isMultiSpeaker,isSyncLocked,isSyncedTrack,validTrackIds,assertSyncEditAllowed,trimSyncedPreRoll,collapseSyncedRanges,splitSpeakersAndOpenGap,findFillerOnlySilences,findCollapsibleEditGaps,areSourcesSameDuration,detectZoomReference,classifyInitialImport,createMultiSpeakerProject,renderableClips,renderableTracks,muteProjectRanges,deleteProjectRanges,normalizeClip,clipGain,normalizedClipGain,trimClip,placeOnFreeTrack,insertionPoint,moveClip,collectSegmentBoundaries,prepareScrub,prepareSlideDrag,prepareGroupSlideDrag,snapTimeToBoundaries,snapSegmentStart,setClipMuted,setClipStarred,setClipsMuted,setClipsStarred,pruneSingletonGroups,groupMembers,inspectGroupSelection,groupClips,ungroupClips,toggleGroupClips,inspectMergeSelection,mergeClips,deleteClips,prepareEditorProject,editLockedSegment,slideClip,slideClips,clipEdgeContext,prepareEdgeDrag,snapSegmentEdge,resizeClipEdge,isSingleTrackProject,inPlaceSilenceTrackIds,canRemoveSilenceInPlace,findSingleTrackSilences,removeSingleTrackSilences,findInPlaceSilences,removeSilencesInPlace,bleedSpeakerTrackIds,canSuppressMicBleed,findMicBleedRanges,suppressMicBleed,sourceActiveRanges,pasteClip,insertSilence,duration,mergeRanges,deleteRanges,split,prepareTranscript,projectTranscriptClip,projectWords,wordIndex,wordsIn,sentences,labels,searchIndex,findIndexedMatches,findMatches,isMatchLocked,filterUnlockedMatches,setWordsLocked,mergeMatchProposals,exportSubtitles,searchable,validate};
+  const api={uid,MIN_CLIP_DURATION,DEFAULT_COLORS,DEFAULT_VOLUME_RAMP,magicFillerLabels,collapsedBefore,insertedBefore,masterToTimeline,syncedOpeningRanges,timelineToMasterPoint,regionMultiplierAt,trackGainAt,projectTracks,projectCollapsedGroups,collapsedGroupById,collapsedGroupOfTrack,collapsedGroupGainAt,ensureProjectTracks,remapVolumeRegionsForRemovals,remapVolumeRegionsForGap,isFreeTrack,nextTrackId,ensureMusicTrack,buildSyncedTrackClips,deleteTrack,collapseTrackGroup,expandTrackGroup,setCollapsedGroupMuted,setCollapsedGroupGain,upsertCollapsedGroupVolumeRegion,removeCollapsedGroupVolumeRegion,collapsedGroupSegments,splitCollapsedGroupClipsAt,splitCollapsedGroupAt,setCollapsedGroupSegmentsMuted,setCollapsedGroupSegmentsStarred,deleteCollapsedGroupSegments,prepareCollapsedGroupSlideDrag,slideCollapsedGroupSegments,prepareCollapsedGroupEdgeDrag,resizeCollapsedGroupEdge,inspectCollapsedGroupMerge,mergeCollapsedGroupSegments,isSourceInUse,deleteSource,addMusicTrack,addSyncedVoiceTrack,setTrackGain,upsertTrackVolumeRegion,removeTrackVolumeRegion,isMultiSpeaker,isSyncLocked,isSyncedTrack,validTrackIds,assertSyncEditAllowed,trimSyncedPreRoll,collapseSyncedRanges,splitSpeakersAndOpenGap,findFillerOnlySilences,findCollapsibleEditGaps,areSourcesSameDuration,detectZoomReference,classifyInitialImport,createMultiSpeakerProject,renderableClips,renderableTracks,muteProjectRanges,deleteProjectRanges,normalizeClip,clipGain,normalizedClipGain,trimClip,placeOnFreeTrack,insertionPoint,moveClip,collectSegmentBoundaries,prepareScrub,prepareSlideDrag,prepareGroupSlideDrag,snapTimeToBoundaries,snapSegmentStart,setClipMuted,setClipStarred,setClipsMuted,setClipsStarred,pruneSingletonGroups,groupMembers,inspectGroupSelection,groupClips,ungroupClips,toggleGroupClips,inspectMergeSelection,mergeClips,deleteClips,prepareEditorProject,editLockedSegment,slideClip,slideClips,clipEdgeContext,prepareEdgeDrag,snapSegmentEdge,resizeClipEdge,isSingleTrackProject,inPlaceSilenceTrackIds,canRemoveSilenceInPlace,isDraftTranscript,draftTranscriptSources,hasDraftTranscripts,transferWordLocks,findSingleTrackSilences,removeSingleTrackSilences,findInPlaceSilences,removeSilencesInPlace,bleedSpeakerTrackIds,canSuppressMicBleed,findMicBleedRanges,suppressMicBleed,sourceActiveRanges,pasteClip,insertSilence,duration,mergeRanges,deleteRanges,split,prepareTranscript,projectTranscriptClip,projectWords,wordIndex,wordsIn,sentences,labels,searchIndex,findIndexedMatches,findMatches,isMatchLocked,filterUnlockedMatches,setWordsLocked,mergeMatchProposals,exportSubtitles,searchable,validate};
   if(typeof module!=='undefined')module.exports=api;else root.StudioCore=api;
 })(typeof window!=='undefined'?window:this);

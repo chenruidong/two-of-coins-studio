@@ -1,0 +1,19 @@
+[package]
+name = "tinyasr-bridge"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[lib]
+name = "tinyasr_bridge"
+crate-type = ["staticlib"]
+
+[dependencies]
+tinyasr = { path = "../../.build/vendor/tinyasr", default-features = false, features = ["std"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"

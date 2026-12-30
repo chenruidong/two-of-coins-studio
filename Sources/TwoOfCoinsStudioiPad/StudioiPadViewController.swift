@@ -23,6 +23,7 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
 
     private var webView: WKWebView!
     private let audio = AudioEngine()
+    private let transcriber = TinyASRTranscriber()
     private let cloudWatcher = CloudProjectWatcher()
     private var resourceDirectory: URL!
     private var projectURL: URL?
@@ -93,6 +94,7 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
         view.addSubview(webView)
 
         audio.eventHandler = { [weak self] name, value in self?.emit(name, value) }
+        transcriber.eventHandler = { [weak self] name, value in self?.emit(name, value) }
         cloudWatcher.onRemoteChange = { [weak self] info in self?.emit("cloudSyncUpdate", info) }
         cloudWatcher.onConflict = { [weak self] conflicts in self?.emit("cloudSyncConflict", ["conflicts": conflicts]) }
 
@@ -318,23 +320,15 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
         guard message.frameInfo.isMainFrame, let body = message.body as? [String: Any],
               let action = body["action"] as? String, let id = body["id"] else { return }
         let payload = body["payload"] as? [String: Any] ?? [:]
+        let longTranscriberOperation = action == "transcribe" || action == "installModel"
+        if longTranscriberOperation { pendingOperations += 1 }
+        if transcriber.handle(action: action, payload: payload, completion: { [weak self] result, error in
+            if longTranscriberOperation { DispatchQueue.main.async { self?.pendingOperations -= 1 } }
+            self?.resolve(id: id, result: result, error: error)
+        }) { return }
 
         do {
             switch action {
-            case "modelStatus":
-                resolve(id: id, result: [
-                    "supported": false,
-                    "installed": false,
-                    "downloading": false,
-                    "downloadingModel": "",
-                    "model": "",
-                    "bytes": 0,
-                    "models": []
-                ])
-            case "transcribe", "installModel", "selectModel":
-                throw StudioError.message("Transcription runs on Mac. Transcribe on your Mac and transcripts sync automatically over iCloud.")
-            case "cancelTranscription":
-                resolve(id: id, result: ["cancelled": false])
             case "importAudio":
                 presentAudioImportPicker(id: id, splitStereo: false)
             case "importSplitStereo":
@@ -347,6 +341,17 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
                     defer { DispatchQueue.main.async { self.pendingOperations -= 1 } }
                     do { self.resolve(id: id, result: try CutActivity.analyze(payload: payload)) }
                     catch { self.resolve(id: id, error: error) }
+                }
+            case "detectSpeech":
+                pendingOperations += 1
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { DispatchQueue.main.async { self.pendingOperations -= 1 } }
+                    do {
+                        let result = try SpeechDetector.handle(payload: payload) { message, progress in
+                            self.emit("speechDetectProgress", ["message": message, "progress": progress])
+                        }
+                        self.resolve(id: id, result: result)
+                    } catch { self.resolve(id: id, error: error) }
                 }
             case "syncAudio":
                 pendingOperations += 1
@@ -434,7 +439,9 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
                         "language": StudioLanguage.current,
                         "hideExportAckPrompt": UserDefaults.standard.bool(forKey: Self.hideExportAckDefaultsKey),
                         "capabilities": [
-                            "transcription": false,
+                            "transcription": true,
+                            "transcriptionMode": "draft",
+                            "speechDetection": SpeechDetector.isAvailable(),
                             "cloudSync": true,
                             "localAudioVault": true,
                             "exportSourceCopies": false

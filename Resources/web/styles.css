@@ -760,7 +760,6 @@ body.platform-ipad{display:flex;flex-direction:column;height:100dvh}
 .platform-ipad .timeline,.platform-ipad .timeline-scroll{touch-action:none}
 .platform-ipad .editor.spacious-layout{touch-action:none}
 .platform-ipad .timeline,.platform-ipad .lane,.platform-ipad .clip,.platform-ipad .ruler{-webkit-touch-callout:none}
-.platform-ipad .transcribe-row{display:none!important}
 .platform-ipad .workspace:not(.library-hidden):not(.transcript-hidden){grid-template-columns:210px minmax(320px,1fr) 310px}
 .platform-ipad .workspace.library-hidden:not(.transcript-hidden){grid-template-columns:28px minmax(340px,1fr) 310px}
 .platform-ipad .workspace.library-hidden.transcript-hidden{grid-template-columns:28px minmax(340px,1fr) 28px}
@@ -810,3 +809,12 @@ body.platform-ipad{display:flex;flex-direction:column;height:100dvh}
 .sop-steps-list li.skipped strong{color:#8fa6b1;font-weight:500}
 .sop-steps-list li small{display:block;font-size:10.5px;color:#93aeb9;margin-top:1px}
 .sop-steps-list li.skipped small{color:#708691}
+
+/* Silero VAD silence detector mode & iPad draft transcript banner */
+.silence-mode-row label{display:flex;flex-direction:column;gap:3px;font-size:10px;color:#93aeb8}
+.silence-mode-row select{width:100%;padding:4px 6px;font-size:11px;border-radius:5px;border:1px solid #3f5861;background:#1b2327;color:#dbeaf0}
+.silence-removal-fields.single-field{grid-template-columns:1fr}
+.draft-transcript-banner{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 16px 10px;padding:9px 11px;border-radius:8px;background:#3a311e;border:1px solid #8c6f38;color:#f5dda9;font-size:11px;line-height:1.45}
+.draft-transcript-banner span{flex:1;min-width:0}
+.draft-transcript-banner button{flex-shrink:0;white-space:nowrap}
+.source-draft-badge{color:#f0cc7f!important}
