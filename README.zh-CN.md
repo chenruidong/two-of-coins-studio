@@ -78,3 +78,9 @@ brew install --cask chenruidong/tap/two-of-coins-studio
 | 复制 / 粘贴片段 | `⌘C` / `⌘V` |
 | 新建 / 导入 / 打开 / 保存 / 另存为 / 导出 | `⌘N` / `⌘I` / `⌘O` / `⌘S` / `⇧⌘S` / `⌘E` |
 | 剪切复核：上一处 / 下一处 · 原音频 / 剪切后 · 确认 / 恢复 | `[` / `]` · `O` / `E` · `A` / `R` |
+
+## 开源协议与品牌声明
+
+本仓库源代码采用 [Apache License, Version 2.0](LICENSE) 协议开源（详见 [NOTICE](NOTICE)）。
+
+**名称与 Logo 权利不随源代码开放。** 根据 Apache License 2.0 第 6 条，**"Two Of Coins Studio"**、**"Two of Coins Podcast"**、**「两块钱编辑室」**、**「两块钱播客」**等名称，以及所有 Logo、应用图标和品牌视觉素材（包括 `packaging/AppIconSource.jpg`、`Resources/web/app-icon.jpg`、`packaging/iPad/Assets.xcassets/AppIcon.appiconset/` 等）的全部权利均予保留，不在开源许可范围内。如需基于本项目进行衍生发行或二次分发，请更换项目名称并替换全部 Logo 与应用图标。

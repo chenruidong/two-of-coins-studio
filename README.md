@@ -78,3 +78,9 @@ Open the app, click **Model** in the right sidebar, and download a speech model.
 | Copy / paste segment | `⌘C` / `⌘V` |
 | New / import / open / save / save as / export | `⌘N` / `⌘I` / `⌘O` / `⌘S` / `⇧⌘S` / `⌘E` |
 | Cut review: prev / next · original / edited · approve / restore | `[` / `]` · `O` / `E` · `A` / `R` |
+
+## License & Brand Notice
+
+The source code in this repository is licensed under the [Apache License, Version 2.0](LICENSE) (see also [NOTICE](NOTICE)).
+
+**Name and logo rights are not released.** Pursuant to Section 6 of the Apache License 2.0, all rights to the names **"Two Of Coins Studio"**, **"Two of Coins Podcast"**, **"两块钱编辑室"**, and **"两块钱播客"**, as well as all logos, app icons, and brand artwork (`packaging/AppIconSource.jpg`, `Resources/web/app-icon.jpg`, `packaging/iPad/Assets.xcassets/AppIcon.appiconset/`), are strictly reserved and excluded from the open-source license. Forks and redistributions must use a different name and replace all logos and app icons.

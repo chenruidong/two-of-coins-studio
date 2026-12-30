@@ -3,6 +3,22 @@ Copyright 2026 Ruidong Chen (Two of Coins Podcast)
 
 This product includes software developed by Ruidong Chen for Two of Coins Podcast.
 
+TRADEMARK, NAME, AND LOGO RIGHTS RESERVED (NOT LICENSED UNDER APACHE 2.0)
+
+Pursuant to Section 6 of the Apache License, Version 2.0, the Apache License 2.0
+applies only to the source code of this repository and does NOT grant any rights,
+license, or permission to use the names "Two Of Coins Studio", "Two of Coins Podcast",
+"两块钱编辑室", or "两块钱播客", or any associated logos, app icons, artwork, or
+brand assets (including packaging/AppIconSource.jpg, Resources/web/app-icon.jpg,
+packaging/iPad/Assets.xcassets/AppIcon.appiconset/, and derived icons).
+
+All rights to the project names, trademarks, logos, and brand artwork are
+strictly reserved by Ruidong Chen / Two of Coins Podcast. If you fork, modify,
+or redistribute this software, you must remove and replace the project name,
+logos, and app icons with your own branding (except as required for reasonable
+and customary use in describing the origin of the Work and reproducing the
+content of this NOTICE file).
+
 Third-party components and licenses:
 - tinyasr (https://github.com/dkaraush/tinyasr) — Apache License 2.0 (see docs/TINYASR-LICENSE.txt)
 - Silero VAD (https://github.com/snakers4/silero-vad) — MIT License (see docs/SILERO-VAD-LICENSE.txt)
