@@ -105,8 +105,8 @@ function createStudioHarness({ platform = 'macOS', capabilities = null, nativeHa
   const libraryAside = makeNode('__lib');
 
   const resolvedCaps = capabilities || (platform === 'iPadOS'
-    ? { transcription: true, transcriptionMode: 'draft', speechDetection: true, cloudSync: true, localAudioVault: true, exportSourceCopies: false }
-    : { transcription: true, transcriptionMode: 'full', speechDetection: true, cloudSync: true, localAudioVault: false, exportSourceCopies: true });
+    ? { transcription: true, transcriptionMode: 'draft', speechDetection: true, recording: true, cloudSync: true, localAudioVault: true, exportSourceCopies: false }
+    : { transcription: true, transcriptionMode: 'full', speechDetection: true, recording: false, cloudSync: true, localAudioVault: false, exportSourceCopies: true });
 
   const windowObj = {
     innerWidth: 1440,
@@ -471,4 +471,183 @@ test('Mac detects synced iPad draft transcripts and one-click Replace with Whisp
   assert.equal(saveCall.payload.historyEntry?.action, 'replace_draft_transcript');
   assert.equal(saveCall.payload.project.sources[0].transcriptionQuality, 'full');
   assert.equal(saveCall.payload.project.sources[0].words?.length, 3, 'Upgraded Whisper words must be included in save payload');
+});
+
+test('iPad direct recording streams live meter, saves to timeline, and immediately runs TinyASR transcription on stop (plus handles model install & cancel)', async () => {
+  // Verify iPad Info.plist declares microphone permission so iPadOS never crashes on mic access
+  const ipadPlist = fs.readFileSync(path.join(root, 'packaging/iPad/Info.plist'), 'utf8');
+  assert.match(ipadPlist, /<key>NSMicrophoneUsageDescription<\/key>/);
+
+  // Mac must keep recording UI hidden
+  const macUi = createStudioHarness({ platform: 'macOS' });
+  await macUi.flush();
+  assert.equal(macUi.el('recordAudioBtn').hidden, true);
+  assert.equal(macUi.el('emptyRecord').hidden, true);
+  assert.equal(macUi.el('ipadRecordBtn').hidden, true);
+
+  // Case A: iPad with TinyASR model already installed -> Stop immediately runs transcription
+  let takeNum = 0;
+  const ui = createStudioHarness({
+    platform: 'iPadOS',
+    nativeHandler(msg) {
+      if (msg.action === 'startRecording') {
+        return { state: 'recording', elapsed: 0, level: 0.1, peak: 0.15, inputName: 'iPad Microphone', fileName: `Recording_${takeNum + 1}.wav` };
+      }
+      if (msg.action === 'pauseRecording') {
+        return { state: 'paused', elapsed: 4.5, level: 0, peak: 0, inputName: 'iPad Microphone' };
+      }
+      if (msg.action === 'resumeRecording') {
+        return { state: 'recording', elapsed: 4.5, level: 0.2, peak: 0.3, inputName: 'iPad Microphone' };
+      }
+      if (msg.action === 'stopRecording') {
+        takeNum++;
+        const id = `rec_${takeNum}`;
+        const dur = takeNum === 1 ? 6.0 : 4.0;
+        return {
+          projectKey: 'proj-rec-1',
+          duration: dur,
+          fileName: `Recording_${takeNum}.wav`,
+          source: {
+            id, name: `Recording_${takeNum}.wav`, path: `/ipad/LocalMedia/proj-rec-1/Recording_${takeNum}.wav`,
+            duration: dur, channels: 1, peaks: Array.from(makePeaks(dur, () => 0.35)), localCopyCached: true
+          }
+        };
+      }
+      if (msg.action === 'cancelRecording') {
+        return { cancelled: true };
+      }
+      if (msg.action === 'modelStatus') {
+        return {
+          supported: true, engine: 'tinyasr', quality: 'draft', installed: true, downloading: false,
+          model: 'tinyasr-bilingual',
+          models: [{ id: 'tinyasr-bilingual', label: 'Auto (ZH + EN)', detail: 'Offline iPad draft', bytes: 74_527_388, installed: true }]
+        };
+      }
+      if (msg.action === 'transcribe') {
+        return {
+          model: 'tinyasr-zh', engine: 'tinyasr', quality: 'draft', language: 'zh-Hans',
+          words: msg.payload.source.id === 'rec_1'
+            ? [{ id: 'w0', text: '测试录音', start: 0.4, end: 1.5 }, { id: 'w1', text: '立刻转录', start: 1.6, end: 2.8 }]
+            : [{ id: 'w2', text: '第二段', start: 0.5, end: 1.4 }]
+        };
+      }
+      return {};
+    }
+  });
+  await ui.flush();
+
+  assert.equal(ui.el('ipadRecordBtn').hidden, false, 'iPad toolbar Record button must be visible');
+  assert.equal(ui.el('emptyRecord').hidden, false, 'iPad empty onboarding Record button must be visible');
+  assert.equal(ui.el('recordAudioBtn').hidden, false, 'iPad library Record button must be visible');
+
+  // Hide transcript panel first to verify stopping recording automatically reveals it
+  ui.eval('setTranscriptHidden(true)');
+  assert.equal(ui.read('transcriptHidden'), true);
+
+  // Start recording from empty onboarding button
+  await ui.el('emptyRecord').onclick();
+  await ui.flush();
+  assert.equal(ui.el('recordingBar').hidden, false, 'Live recording bar must appear');
+  assert.equal(ui.el('ipadRecordBtn').classList.contains('recording'), true);
+  assert.equal(ui.el('play').disabled, true, 'Playback disabled while recording');
+
+  // Live 15 Hz meter event updates timer, meter fill, and input name
+  ui.window.nativeEvent('recordingStatus', { state: 'recording', elapsed: 4.5, level: 0.62, peak: 0.78, inputName: 'USB-C Mic' });
+  assert.equal(ui.el('recordingTimer').textContent, '00:04.5');
+  assert.equal(ui.el('recordingMeterFill').style.width, '62%');
+  assert.equal(ui.el('recordingInputName').textContent, 'USB-C Mic');
+
+  // Pause & Resume recording
+  await ui.el('recordingPauseBtn').onclick();
+  await ui.flush();
+  assert.equal(ui.el('recordingStateLabel').textContent, 'Paused');
+  assert.equal(ui.el('recordingPauseBtn').textContent, 'Resume');
+  await ui.el('recordingPauseBtn').onclick();
+  await ui.flush();
+  assert.equal(ui.el('recordingStateLabel').textContent, 'Recording');
+
+  // Stop & Transcribe -> saves WAV clip onto timeline AND immediately runs TinyASR transcription
+  await ui.el('recordingStopBtn').onclick();
+  await ui.flush();
+
+  assert.equal(ui.el('recordingBar').hidden, true);
+  assert.equal(ui.read('transcriptHidden'), false, 'Transcript panel should reveal automatically when recording finishes');
+  const p1 = ui.project();
+  assert.equal(p1.sources.length, 1);
+  assert.equal(p1.clips.length, 1);
+  assert.equal(p1.clips[0].sourceId, 'rec_1');
+  assert.equal(p1.sources[0].transcriptionEngine, 'tinyasr');
+  assert.equal(p1.sources[0].transcriptionQuality, 'draft');
+  assert.equal(p1.sources[0].words.length, 2);
+  assert.equal(p1.sources[0].words[0].text, '测试录音');
+  assert.equal(ui.el('sopSetupDialog').open, false, 'Direct recording must skip multi-file SOP dialog and transcribe immediately');
+
+  // Record a second take via the iPad toolbar Record button -> appends after clip 1 and auto-transcribes
+  await ui.el('ipadRecordBtn').onclick();
+  await ui.flush();
+  assert.equal(ui.el('recordingBar').hidden, false);
+  // Tapping the toolbar button again while active stops & transcribes
+  await ui.el('ipadRecordBtn').onclick();
+  await ui.flush();
+  const p2 = ui.project();
+  assert.equal(p2.sources.length, 2);
+  assert.equal(p2.clips.length, 2);
+  assert.equal(p2.clips[1].start, 6.0, 'Second take must append directly after first take');
+  assert.equal(p2.sources[1].words?.[0]?.text, '第二段', 'Second take must also auto-transcribe immediately on stop');
+
+  // Cancel recording leaves project untouched and does NOT invoke transcribe
+  const transCountBeforeCancel = ui.nativeCalls.filter(c => c.action === 'transcribe').length;
+  await ui.el('ipadRecordBtn').onclick();
+  await ui.flush();
+  await ui.el('recordingCancelBtn').onclick();
+  await ui.flush();
+  assert.equal(ui.el('recordingBar').hidden, true);
+  assert.equal(ui.project().sources.length, 2, 'Cancelled recording must not add a source');
+  assert.equal(ui.nativeCalls.filter(c => c.action === 'transcribe').length, transCountBeforeCancel);
+  assert.equal(ui.el('toast').textContent, 'Recording discarded.');
+
+  // Case B: iPad with TinyASR model not yet downloaded -> stopping opens model dialog and resumes auto-transcription after download
+  let installed = false;
+  const uiFresh = createStudioHarness({
+    platform: 'iPadOS',
+    nativeHandler(msg) {
+      if (msg.action === 'startRecording') return { state: 'recording', elapsed: 0, level: 0.1, peak: 0.1, inputName: 'iPad Microphone' };
+      if (msg.action === 'stopRecording') {
+        return {
+          projectKey: 'proj-fresh', duration: 3.0, fileName: 'Recording_1.wav',
+          source: { id: 'fresh_1', name: 'Recording_1.wav', path: '/ipad/LocalMedia/proj-fresh/Recording_1.wav', duration: 3.0, channels: 1, peaks: Array.from(makePeaks(3, () => 0.3)) }
+        };
+      }
+      if (msg.action === 'modelStatus') {
+        return {
+          supported: true, engine: 'tinyasr', quality: 'draft', installed, downloading: false,
+          model: 'tinyasr-bilingual',
+          models: [{ id: 'tinyasr-bilingual', label: 'Auto (ZH + EN)', detail: 'Offline iPad draft', bytes: 74_527_388, installed }]
+        };
+      }
+      if (msg.action === 'installModel') { installed = true; return { installed: true }; }
+      if (msg.action === 'selectModel') {
+        return {
+          supported: true, engine: 'tinyasr', quality: 'draft', installed: true, downloading: false,
+          model: 'tinyasr-bilingual',
+          models: [{ id: 'tinyasr-bilingual', label: 'Auto (ZH + EN)', detail: 'Offline iPad draft', bytes: 74_527_388, installed: true }]
+        };
+      }
+      if (msg.action === 'transcribe') {
+        return { model: 'tinyasr-en', engine: 'tinyasr', quality: 'draft', language: 'en', words: [{ id: 'e0', text: 'Hello', start: 0.3, end: 0.9 }] };
+      }
+      return {};
+    }
+  });
+  await uiFresh.flush();
+  await uiFresh.el('ipadRecordBtn').onclick();
+  await uiFresh.flush();
+  await uiFresh.el('recordingStopBtn').onclick();
+  await uiFresh.flush();
+  assert.equal(uiFresh.project().clips.length, 1, 'Recording saved to timeline before model download');
+  assert.equal(uiFresh.el('modelDialog').open, true, 'Model dialog opens when draft model is not yet installed');
+
+  await uiFresh.el('modelInstall').onclick();
+  await uiFresh.flush();
+  assert.equal(uiFresh.project().sources[0].words?.[0]?.text, 'Hello', 'Installing model automatically transcribes the just-recorded take');
 });

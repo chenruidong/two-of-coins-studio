@@ -14,8 +14,9 @@ let collapsedTracks=new Set();
 let selectedTracks=new Set(),trackMenuTarget=null;
 let transcriptHidden=false,libraryHidden=false,cursorSnap=true,segmentMagnet=true,zoomPresetSeconds=DEFAULT_ZOOM_PRESET_SEC,zoomPresetFlashTimer=null,sourceMenuId=null,segmentMenuClipId=null,segmentMenuClipIds=[],pendingLaneClick=null;
 let projectDir=null,localVol=null,autoSaveTimer=null,pendingHistoryEntry=null,lastSyncDetails=null,recentProjects=[],lastSavedAt='',syncingHScroll=false,clipGainSnapshot=null,missingSourceIds=new Set(),autoSaveErrorNotified=false;
-let appPlatform='macOS',appDeviceName='',appCapabilities={transcription:true,transcriptionMode:'full',speechDetection:false,cloudSync:true,localAudioVault:false,exportSourceCopies:false};
+let appPlatform='macOS',appDeviceName='',appCapabilities={transcription:true,transcriptionMode:'full',speechDetection:false,recording:false,cloudSync:true,localAudioVault:false,exportSourceCopies:false};
 let cloudRootInfo=null,isCloudProject=false,currentCloudSync=null,currentProjectKey='',currentLocalMedia=null,cloudConflicts=[],pendingCloudUpdate=null;
+let recordingState={active:false,paused:false,elapsed:0,level:0,peak:0,inputName:''};
 let ipadTouchMode='pan',touchHoldSelectTimer=null,touchLongPressTimer=null,touchLongPressFired=false,pinchState=null,touchPanMomentumRaf=null;
 const TOUCH_HOLD_SELECT_MS=240,TOUCH_CONTEXT_MENU_MS=780,TOUCH_PAN_SLOP_PX=10;
 let spaciousLayoutState={active:false,bonusByKey:new Map()};
@@ -23,6 +24,7 @@ function isIPad(){return appPlatform==='iPadOS';}
 function canTranscribe(){return appCapabilities.transcription!==false;}
 function isDraftTranscriptionPlatform(){return appCapabilities.transcriptionMode==='draft'||(isIPad()&&canTranscribe());}
 function canDetectSpeech(){return isNative&&appCapabilities.speechDetection===true;}
+function canRecord(){return isNative&&appCapabilities.recording===true;}
 function triggerHaptic(style='light'){if(isNative&&isIPad())native('haptic',{style}).catch(()=>{});}
 let requestId=0,pending=new Map(),toastTimer,renderQueued=false,playbackEpoch=0,playPending=false,wantsPlayback=false,transcriptRevision=0;
 function native(action,payload={}) {if(!isNative)return Promise.reject(Error(L('Open the macOS app to use audio, transcription, and project files.')));return new Promise((resolve,reject)=>{const id=String(++requestId);pending.set(id,{resolve,reject});window.webkit.messageHandlers.studio.postMessage({id,action,payload});});}
@@ -62,6 +64,7 @@ window.nativeEvent=(name,data)=>{
     if(data.command==='toggleLanguage'){toggleLanguage();return;}
   }
   if(name==='projectOpened')loadProject(data);
+  if(name==='recordingStatus')handleRecordingStatusEvent(data);
   if(name==='cloudSyncUpdate')handleRemoteCloudSyncUpdate(data);
   if(name==='cloudSyncConflict'){
     cloudConflicts=Array.isArray(data?.conflicts)?data.conflicts:[];
@@ -880,7 +883,7 @@ async function runInitialImportSop(sources,plan){
   await runInitialSopTranscribeAndMute({summaryParts});
 }
 async function importAudio(){
-  if(busy||arrangementBlocked())return;
+  if(busy||recordingState.active||arrangementBlocked())return;
   const isFirstImport=!project.sources.length&&!project.clips.length;
   work('Importing audio');
   let importedSources=null;
@@ -895,6 +898,135 @@ async function importAudio(){
   }catch(e){fail(e);}finally{finished();}
   if(importedSources&&isFirstImport){
     openSopSetupDialog(importedSources);
+  }
+}
+function fmtRecTime(seconds){
+  const s=Math.max(0,Number(seconds)||0);
+  const mins=Math.floor(s/60);
+  const secs=Math.floor(s%60);
+  const tenths=Math.floor((s*10)%10);
+  return `${String(mins).padStart(2,'0')}:${String(secs).padStart(2,'0')}.${tenths}`;
+}
+function handleRecordingStatusEvent(data){
+  if(!data)return;
+  const st=data.state||'idle';
+  const wasActive=recordingState.active;
+  const active=st==='recording'||st==='paused';
+  recordingState={
+    active,
+    paused:st==='paused',
+    elapsed:Number.isFinite(Number(data.elapsed))?Number(data.elapsed):0,
+    level:Number.isFinite(Number(data.level))?Math.max(0,Math.min(1,Number(data.level))):0,
+    peak:Number.isFinite(Number(data.peak))?Math.max(0,Math.min(1,Number(data.peak))):0,
+    inputName:typeof data.inputName==='string'?data.inputName:recordingState.inputName
+  };
+  renderRecordingBar();
+  renderIPadToolbar();
+  if(wasActive!==active)renderControls();
+}
+function renderRecordingBar(){
+  const bar=$('recordingBar');
+  if(!bar)return;
+  bar.hidden=!recordingState.active;
+  if(!recordingState.active)return;
+  if($('recordingDot'))$('recordingDot').classList?.toggle?.('paused',recordingState.paused);
+  if($('recordingStateLabel'))ui($('recordingStateLabel'),recordingState.paused?'Paused':'Recording');
+  if($('recordingTimer'))$('recordingTimer').textContent=fmtRecTime(recordingState.elapsed);
+  if($('recordingInputName'))$('recordingInputName').textContent=recordingState.inputName||'';
+  if($('recordingMeterFill'))$('recordingMeterFill').style.width=`${Math.round(recordingState.level*100)}%`;
+  if($('recordingPauseBtn')){
+    ui($('recordingPauseBtn'),recordingState.paused?'Resume':'Pause');
+    $('recordingPauseBtn').disabled=busy;
+  }
+  if($('recordingCancelBtn'))$('recordingCancelBtn').disabled=busy;
+  if($('recordingStopBtn'))$('recordingStopBtn').disabled=busy;
+}
+async function addRecordedSourceToProject(source){
+  await ensureProjectDirForSources();
+  checkpoint('record_audio','Recorded '+source.name,{sourceId:source.id,name:source.name,duration:source.duration});
+  activeSource=source.id;
+  const library=project.sources.concat([source]);
+  if(C.isSyncLocked(project)){
+    project={...project,sources:library};
+    changed(true);
+    return;
+  }
+  const tracks=tracksList();
+  let voice=tracks.find(t=>t.role==='speaker');
+  if(!voice){
+    voice={id:C.nextTrackId(tracks),name:'Voice',role:'speaker',color:C.DEFAULT_COLORS[0],muted:false,solo:false,gain:1,includeInExport:true};
+    project={...project,tracks:[voice,...tracks]};
+    renderedTracksSignature='';renderedLabelsSignature='';
+  }
+  const clips=project.clips.slice();
+  const start=clips.reduce((end,c)=>c.track===voice.id?Math.max(end,c.start+c.duration):end,0);
+  clips.push({id:C.uid(),sourceId:source.id,sourceStart:0,duration:source.duration,start,track:voice.id});
+  project={...project,sources:library,clips};
+  activeTrack=voice.id;
+  activeLaneKey=laneKeyForTrack(voice.id);
+  setFitScale();
+  changed(true);
+}
+async function startIPadRecording(){
+  if(busy||recordingState.active||!canRecord()||arrangementBlocked())return;
+  stop();
+  triggerHaptic('medium');
+  try{
+    const res=await native('startRecording',{projectName:project.name});
+    handleRecordingStatusEvent(res||{state:'recording',elapsed:0,level:0,peak:0});
+  }catch(e){
+    fail(e,true);
+  }
+}
+async function togglePauseIPadRecording(){
+  if(busy||!recordingState.active)return;
+  triggerHaptic('light');
+  try{
+    const res=await native(recordingState.paused?'resumeRecording':'pauseRecording');
+    handleRecordingStatusEvent(res||{state:recordingState.paused?'recording':'paused',elapsed:recordingState.elapsed,level:0,peak:0,inputName:recordingState.inputName});
+  }catch(e){
+    fail(e,true);
+  }
+}
+async function cancelIPadRecording(){
+  if(busy||!recordingState.active)return;
+  triggerHaptic('light');
+  try{
+    await native('cancelRecording');
+  }catch(e){
+    fail(e);
+  }
+  recordingState={active:false,paused:false,elapsed:0,level:0,peak:0,inputName:''};
+  renderRecordingBar();
+  renderControls();
+  renderIPadToolbar();
+  toast('Recording discarded.');
+}
+async function stopIPadRecording(){
+  if(busy||!recordingState.active)return;
+  triggerHaptic('medium');
+  recordingState={active:false,paused:false,elapsed:0,level:0,peak:0,inputName:''};
+  renderRecordingBar();
+  work('Saving recording…');
+  let recordedSource=null;
+  try{
+    const r=await native('stopRecording');
+    if(r?.projectKey&&!currentProjectKey)currentProjectKey=r.projectKey;
+    recordedSource=r?.source||null;
+    if(recordedSource){
+      await addRecordedSourceToProject(recordedSource);
+    }
+  }catch(e){
+    fail(e,true);
+  }finally{
+    finished();
+  }
+  if(!recordedSource)return;
+  if(canTranscribe()){
+    if(transcriptHidden)setTranscriptHidden(false);
+    await transcribe(recordedSource.id);
+  }else{
+    toast('Recording saved to timeline.');
   }
 }
 function musicStartFor(trackId,duration,preferred=time){
@@ -1363,13 +1495,19 @@ function renderControls(selectionUpdate=false){
   $('removeSilenceBtn').disabled=busy||reviewing||!singleTrack;
   $('reviewSelection').disabled=busy||!hasSelection;
   $('applyPosition').disabled=busy||reviewing||selectedClipSynced;
-  for(const id of ['applyEffects','import','importMusic','emptyImport','multiSpeakerSetup','emptyMultiSpeaker','addTrack'])$(id).disabled=busy||reviewing;
-  for(const el of document.querySelectorAll('[data-delete-track]'))el.disabled=busy||reviewing;
-  $('play').disabled=busy||(!project.clips.length&&!previewPlayback);
+  const recActive=recordingState.active;
+  const showRecord=canRecord();
+  if($('recordAudioBtn')){$('recordAudioBtn').hidden=!showRecord;$('recordAudioBtn').disabled=busy||reviewing||recActive;}
+  if($('emptyRecord')){$('emptyRecord').hidden=!showRecord;$('emptyRecord').disabled=busy||reviewing||recActive;}
+  if($('ipadRecordBtn'))$('ipadRecordBtn').hidden=!showRecord;
+  for(const id of ['applyEffects','import','importMusic','emptyImport','multiSpeakerSetup','emptyMultiSpeaker','addTrack'])$(id).disabled=busy||reviewing||recActive;
+  for(const el of document.querySelectorAll('[data-delete-track]'))el.disabled=busy||reviewing||recActive;
+  $('play').disabled=busy||recActive||(!project.clips.length&&!previewPlayback);
   if($('transcribeRow'))$('transcribeRow').hidden=!canTranscribe();
-  $('modelManage').disabled=busy||!canTranscribe();
-  if($('transcribe'))$('transcribe').disabled=busy||!project.sources.length||!canTranscribe();
+  $('modelManage').disabled=busy||recActive||!canTranscribe();
+  if($('transcribe'))$('transcribe').disabled=busy||recActive||!project.sources.length||!canTranscribe();
   syncSilenceModeUI();
+  renderRecordingBar();
   renderDraftTranscriptBanner();
   renderIPadToolbar();
   renderCloudSyncStatus();
@@ -4660,6 +4798,7 @@ function loadProject(r){
     clearTimingNotice();
     clearTimeout(autoSaveTimer);saveEpoch++;savedMedia=null;
     pendingHistoryEntry=null;lastSyncDetails=null;pendingSopImport=null;pendingSopAfterModelInstall=null;pendingReplaceDrafts=false;
+    recordingState={active:false,paused:false,elapsed:0,level:0,peak:0,inputName:''};
     project=loaded;projectDir=r.directory||null;
     isCloudProject=Boolean(r.isCloud);
     currentCloudSync=r.cloudSync||loaded.cloudSync||null;
@@ -4916,6 +5055,7 @@ async function saveCurrentProject(saveAs=false){
       autoSaveErrorNotified=false;
       lastSavedAt=formatClock(r.savedAt)||lastSavedAt;
       pendingHistoryEntry=null;lastSyncDetails=null;pendingSopImport=null;pendingSopAfterModelInstall=null;pendingReplaceDrafts=false;
+    recordingState={active:false,paused:false,elapsed:0,level:0,peak:0,inputName:''};
       setDirty(false);
       toast('Project saved. Keep the original recordings in their current locations.');
     }
@@ -8080,9 +8220,10 @@ function openIPadMoreMenu(){
     {action:'paste',label:L('Paste segment'),disabled:!copiedClip||reviewing},
     ...(mergeInfo&&mergeInfo.canMerge?[{action:'merge',label:L('Merge'),disabled:reviewing}]:[]),
     ...(hasMulti&&groupInfo&&groupInfo.action!=='none'?[{action:'group',label:groupInfo.action==='ungroup'?L('Ungroup'):L('Group segments'),disabled:reviewing}]:[]),
-    {action:'silence',label:L('Insert silence'),disabled:reviewing||C.isSyncedTrack(project,activeTrack)},
+    {action:'silence',label:L('Insert silence'),disabled:reviewing||recordingState.active||C.isSyncedTrack(project,activeTrack)},
     {sep:true},
-    {action:'import',label:L('Import audio'),disabled:reviewing},
+    ...(canRecord()?[{action:'record',label:L('Record audio'),disabled:reviewing||recordingState.active}]:[]),
+    {action:'import',label:L('Import audio'),disabled:reviewing||recordingState.active},
     {action:'multispeaker',label:L('Multi-speaker sync'),disabled:reviewing},
     {action:'music',label:L('Import music'),disabled:reviewing},
     {action:'addTrack',label:L('Add track'),disabled:reviewing},
@@ -8114,18 +8255,28 @@ function renderIPadToolbar(){
   if($('ipadUndoBtn'))$('ipadUndoBtn').disabled=busy||!undoStack.length;
   if($('ipadRedoBtn'))$('ipadRedoBtn').disabled=busy||!redoStack.length;
   const reviewing=!!project.review;
+  const recActive=recordingState.active;
+  if($('ipadRecordBtn')){
+    $('ipadRecordBtn').hidden=!canRecord();
+    $('ipadRecordBtn').disabled=busy||reviewing;
+    $('ipadRecordBtn').classList?.toggle?.('recording',recActive);
+    if($('ipadRecordLabel')){
+      if(recActive)$('ipadRecordLabel').textContent=`${L('Stop')} · ${fmt(recordingState.elapsed)}`;
+      else ui($('ipadRecordLabel'),'Record');
+    }
+  }
   const targets=clipAtPlayheadForMute();
   const hasTargets=targets.length>0;
   const allMuted=hasTargets&&targets.every(c=>c.muted);
-  if($('ipadSplitBtn'))$('ipadSplitBtn').disabled=busy||reviewing||!project.clips.length;
+  if($('ipadSplitBtn'))$('ipadSplitBtn').disabled=busy||reviewing||recActive||!project.clips.length;
   if($('ipadMuteBtn')){
-    $('ipadMuteBtn').disabled=busy||reviewing||!hasTargets;
+    $('ipadMuteBtn').disabled=busy||reviewing||recActive||!hasTargets;
     $('ipadMuteBtn').classList?.toggle?.('muted-active',allMuted);
     $('ipadMuteBtn').innerHTML=(allMuted?'🔊 ':'🔇 ')+`<span>${escape(L(allMuted?'Unmute':'Mute'))}</span>`;
   }
-  if($('ipadStarBtn'))$('ipadStarBtn').disabled=busy||reviewing||!hasTargets;
+  if($('ipadStarBtn'))$('ipadStarBtn').disabled=busy||reviewing||recActive||!hasTargets;
   const hasDeletable=selected.size>0||selectedClipIds().length>0||!!range;
-  if($('ipadDeleteBtn'))$('ipadDeleteBtn').disabled=busy||!hasDeletable;
+  if($('ipadDeleteBtn'))$('ipadDeleteBtn').disabled=busy||recActive||!hasDeletable;
   if($('ipadTouchModeBtn')){
     $('ipadTouchModeBtn').classList?.toggle?.('select-mode',ipadTouchMode==='select');
     if($('ipadTouchModeLabel'))ui($('ipadTouchModeLabel'),ipadTouchMode==='select'?'⬚ Select':'✋ Pan');
@@ -8383,7 +8534,7 @@ function applyPlatformMode(info){
   if(info.platform)appPlatform=info.platform;
   if(info.deviceName)appDeviceName=info.deviceName;
   if(info.capabilities&&typeof info.capabilities==='object')appCapabilities={...appCapabilities,...info.capabilities};
-  else if(appPlatform==='iPadOS')appCapabilities={...appCapabilities,transcription:true,transcriptionMode:'draft',speechDetection:true,localAudioVault:true,exportSourceCopies:false};
+  else if(appPlatform==='iPadOS')appCapabilities={...appCapabilities,transcription:true,transcriptionMode:'draft',speechDetection:true,recording:true,localAudioVault:true,exportSourceCopies:false};
   if(info.cloudRoot)cloudRootInfo=info.cloudRoot;
   const ipad=isIPad();
   document.documentElement?.classList?.toggle?.('platform-ipad',ipad);
@@ -8392,6 +8543,7 @@ function applyPlatformMode(info){
   if($('transcribeRow'))$('transcribeRow').hidden=!canTranscribe();
   if(isDraftTranscriptionPlatform()&&!modelStatus&&$('modelManage'))ui($('modelManage'),'Model: Auto (ZH + EN) ▾');
   syncSilenceModeUI();
+  renderRecordingBar();
   updateModelDialogCopy();
   if(ipad&&!project.sources.length&&!project.clips.length){
     if(!libraryHidden){
@@ -8434,6 +8586,12 @@ if($('ipadSyncPill'))$('ipadSyncPill').onclick=openCloudSyncDialog;
 if($('cloudSyncOpenBtn'))$('cloudSyncOpenBtn').onclick=openCloudSyncDialog;
 if($('ipadUndoBtn'))$('ipadUndoBtn').onclick=()=>{triggerHaptic('light');history(true);};
 if($('ipadRedoBtn'))$('ipadRedoBtn').onclick=()=>{triggerHaptic('light');history(false);};
+if($('ipadRecordBtn'))$('ipadRecordBtn').onclick=()=>{if(recordingState.active)stopIPadRecording();else startIPadRecording();};
+if($('recordAudioBtn'))$('recordAudioBtn').onclick=startIPadRecording;
+if($('emptyRecord'))$('emptyRecord').onclick=startIPadRecording;
+if($('recordingPauseBtn'))$('recordingPauseBtn').onclick=togglePauseIPadRecording;
+if($('recordingCancelBtn'))$('recordingCancelBtn').onclick=cancelIPadRecording;
+if($('recordingStopBtn'))$('recordingStopBtn').onclick=stopIPadRecording;
 if($('ipadSplitBtn'))$('ipadSplitBtn').onclick=()=>{triggerHaptic('light');split();};
 if($('ipadMuteBtn'))$('ipadMuteBtn').onclick=toggleSmartMute;
 if($('ipadStarBtn'))$('ipadStarBtn').onclick=toggleSmartStar;
@@ -8453,6 +8611,7 @@ if($('ipadMoreMenu')){
     else if(act==='merge')applyMergeSelection(selectedClipIds());
     else if(act==='group')applyGroupSelectionAction(selectedClipIds(),'toggle');
     else if(act==='silence')openSilenceDialog();
+    else if(act==='record')startIPadRecording();
     else if(act==='import')importAudio();
     else if(act==='multispeaker')openMultiSpeakerDialog();
     else if(act==='music')importMusic();
@@ -8561,6 +8720,7 @@ function applyLanguage(language,initial=false){
  renderCloudSyncStatus();
  renderCloudSyncBanner();
  renderIPadLocalAudioBanner();
+ renderRecordingBar();
  renderDraftTranscriptBanner();
  syncSilenceModeUI();
  updateModelDialogCopy();

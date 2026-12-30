@@ -384,6 +384,31 @@ enum LocalMediaVault {
         return candidate
     }
 
+    /// Allocates a unique backup-excluded WAV path inside the project's local media vault
+    /// for a new direct recording on iPad.
+    static func allocateRecordingURL(projectKey: String, preferredStem: String? = nil, date: Date = Date()) throws -> URL {
+        let dir = projectMediaDirectory(for: projectKey)
+        try ensureDirectoryExcluded(dir)
+        let stem: String
+        if let raw = preferredStem?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            let cleaned = safeFileName(raw).replacingOccurrences(of: ".wav", with: "", options: .caseInsensitive)
+            stem = cleaned.isEmpty ? "Recording" : cleaned
+        } else {
+            let fmt = DateFormatter()
+            fmt.locale = Locale(identifier: "en_US_POSIX")
+            fmt.dateFormat = "yyyy-MM-dd HH-mm-ss"
+            stem = "Recording \(fmt.string(from: date))"
+        }
+        let fm = FileManager.default
+        var candidate = dir.appendingPathComponent("\(stem).wav")
+        var idx = 2
+        while fm.fileExists(atPath: candidate.path) {
+            candidate = dir.appendingPathComponent("\(stem) (\(idx)).wav")
+            idx += 1
+        }
+        return candidate
+    }
+
     /// Matches user-selected audio files/folders to project sources and copies them into
     /// the device-local media vault (deduplicating split-stereo L/R sources to one file copy).
     static func copySourcesToLocalVault(

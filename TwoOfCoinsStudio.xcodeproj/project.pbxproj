@@ -20,6 +20,7 @@
 		B10000130000000000000001 /* TinyASRTranscriber.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000130000000000000001 /* TinyASRTranscriber.swift */; };
 		B10000090000000000000001 /* iPadApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000090000000000000001 /* iPadApp.swift */; };
 		B10000100000000000000001 /* StudioiPadViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000100000000000000001 /* StudioiPadViewController.swift */; };
+		B10000140000000000000001 /* iPadAudioRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000140000000000000001 /* iPadAudioRecorder.swift */; };
 		B20000010000000000000001 /* web in Resources */ = {isa = PBXBuildFile; fileRef = F20000010000000000000001 /* web */; };
 		B20000020000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = F20000020000000000000001 /* Assets.xcassets */; };
 		B20000030000000000000001 /* silero_vad.onnx in Resources */ = {isa = PBXBuildFile; fileRef = F20000050000000000000001 /* silero_vad.onnx */; };
@@ -39,6 +40,7 @@
 		F10000130000000000000001 /* TinyASRTranscriber.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TinyASRTranscriber.swift; sourceTree = "<group>"; };
 		F10000090000000000000001 /* iPadApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = iPadApp.swift; sourceTree = "<group>"; };
 		F10000100000000000000001 /* StudioiPadViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioiPadViewController.swift; sourceTree = "<group>"; };
+		F10000140000000000000001 /* iPadAudioRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = iPadAudioRecorder.swift; sourceTree = "<group>"; };
 		F20000010000000000000001 /* web */ = {isa = PBXFileReference; lastKnownFileType = folder; name = web; path = Resources/web; sourceTree = "<group>"; };
 		F20000020000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; name = Assets.xcassets; path = packaging/iPad/Assets.xcassets; sourceTree = "<group>"; };
 		F20000030000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = Info.plist; path = packaging/iPad/Info.plist; sourceTree = "<group>"; };
@@ -92,6 +94,7 @@
 			children = (
 				F10000090000000000000001 /* iPadApp.swift */,
 				F10000100000000000000001 /* StudioiPadViewController.swift */,
+				F10000140000000000000001 /* iPadAudioRecorder.swift */,
 			);
 			name = iPadApp;
 			path = Sources/TwoOfCoinsStudioiPad;
@@ -202,6 +205,7 @@
 				B10000130000000000000001 /* TinyASRTranscriber.swift in Sources */,
 				B10000090000000000000001 /* iPadApp.swift in Sources */,
 				B10000100000000000000001 /* StudioiPadViewController.swift in Sources */,
+				B10000140000000000000001 /* iPadAudioRecorder.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

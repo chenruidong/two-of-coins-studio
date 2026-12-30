@@ -361,6 +361,17 @@ import CoreMedia
         let hydratedAlice = hydratedSources.first { ($0["id"] as? String) == "s_alice" }!
         try expect((hydratedAlice["words"] as? [[String: Any]])?.count == 2, "Async-materializing iCloud transcript must hydrate all words on iPad load")
 
-        print("PASS: Mac ↔ iPad & multi-Mac iCloud sync, LocalMediaVault (excluded from backup + split-stereo dedup + per-Mac external path map), canonical path preservation, processed cache isolation, mute edit round-trip, shared folder root resolution, evicted manifest/transcript placeholder hydration, and local cache cleanup.")
+        // 12. Direct iPad recording allocator creates backup-excluded unique WAV paths in LocalMediaVault
+        let fixedDate = Date(timeIntervalSince1970: 1_798_600_000)
+        let recURL1 = try LocalMediaVault.allocateRecordingURL(projectKey: syncId, date: fixedDate)
+        try expect(LocalMediaVault.isInsideVault(recURL1.path), "Allocated recording URL must reside inside LocalMediaVault")
+        try expect(recURL1.pathExtension == "wav", "Direct recording must allocate .wav file")
+        try Data("RIFF".utf8).write(to: recURL1)
+        let recURL2 = try LocalMediaVault.allocateRecordingURL(projectKey: syncId, date: fixedDate)
+        try expect(recURL2.path != recURL1.path && recURL2.lastPathComponent.contains("(2).wav"), "Colliding recording timestamp must deduplicate cleanly (got \(recURL2.lastPathComponent))")
+        let recDirVals = try recURL1.deletingLastPathComponent().resourceValues(forKeys: [.isExcludedFromBackupKey])
+        try expect(recDirVals.isExcludedFromBackup == true, "Recording vault directory must be excluded from iCloud Backup")
+
+        print("PASS: Mac ↔ iPad & multi-Mac iCloud sync, LocalMediaVault (excluded from backup + split-stereo dedup + per-Mac external path map + direct recording allocator), canonical path preservation, processed cache isolation, mute edit round-trip, shared folder root resolution, evicted manifest/transcript placeholder hydration, and local cache cleanup.")
     }
 }

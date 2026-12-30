@@ -41,6 +41,8 @@
     <array>
         <string>audio</string>
     </array>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Two Of Coins Studio uses the microphone to record podcast audio directly into your episode.</string>
     <key>UIApplicationSceneManifest</key>
     <dict>
         <key>UIApplicationSupportsMultipleScenes</key>
