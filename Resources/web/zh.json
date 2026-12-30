@@ -1292,5 +1292,17 @@
   "Could not start microphone recording. Check that no other app is exclusively using the microphone.": "无法开始麦克风录音，请确认没有其他应用独占麦克风。",
   "Could not resume microphone recording.": "无法继续麦克风录音。",
   "Recording was too short. Try speaking for at least a moment before stopping.": "录音时间过短，请多录片刻后再停止。",
-  "Recording stopped due to an audio error.": "由于音频错误，录音已停止。"
+  "Recording stopped due to an audio error.": "由于音频错误，录音已停止。",
+  "Ripple delete": "波纹删除",
+  "Close empty space by shifting later segments forward when deleting": "删除时自动将后续片段前移以填补空档",
+  "Delete in place": "原地删除",
+  "Delete all in place": "全部原地删除",
+  "Remove segment and close gap (Z)": "删除片段并自动前移后续片段（Z）",
+  "Remove segment in place (Z)": "原地删除片段并保留空档（Z）",
+  "Remove segment and leave empty space": "删除片段并保留空白位置",
+  "Remove across all underlying channels and leave empty space": "跨全部底层声道删除并保留空白位置",
+  "Remove all selected segments and leave empty space": "删除全部选中片段并保留空白位置",
+  "Selection deleted in place. ⌘Z to undo.": "已原地删除选中内容。按 ⌘Z 撤销。",
+  "Segment deleted in place. ⌘Z to undo.": "已原地删除选中片段。按 ⌘Z 撤销。",
+  "{count} segments deleted in place. ⌘Z to undo.": "已原地删除 {count} 个片段。按 ⌘Z 撤销。"
 }

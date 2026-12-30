@@ -715,20 +715,21 @@
     if (!targetIds.length) return { project, changed: false };
     return { project: setClipsStarred(sliced, targetIds, starred), changed: true };
   }
-  function deleteCollapsedGroupSegments(project, groupId, segments) {
+  function deleteCollapsedGroupSegments(project, groupId, segments, options = {}) {
     if (project?.review) throw Error('Finish review to edit segments.');
     const group = collapsedGroupById(project, groupId);
     if (!group) throw Error('Collapsed track not found.');
     const spans = mergeRanges(normalizedGroupSpans(segments));
     if (!spans.length) return { project };
+    const ripple = options?.ripple !== false;
     const ranges = [];
     for (const tid of group.trackIds) {
       for (const s of spans) ranges.push({ track: tid, start: s.start, end: s.end });
     }
     const next = copyArrangement(project);
-    next.clips = pruneSingletonGroups(deleteProjectRanges(next, ranges));
+    next.clips = pruneSingletonGroups(deleteProjectRanges(next, ranges, { ripple }));
     const anySynced = group.trackIds.some(tid => isSyncedTrack(next, tid));
-    if (!anySynced) {
+    if (ripple && !anySynced) {
       if (Array.isArray(next.tracks)) {
         const memberSet = new Set(group.trackIds);
         next.tracks = next.tracks.map(t =>
@@ -2182,7 +2183,13 @@
     });
     return { project: validate(next), mutedClipIds };
   }
-  function deleteProjectRanges(project, ranges) {
+  function deleteProjectRanges(project, ranges, options = {}) {
+    const ripple = options?.ripple !== false;
+    if (!ripple) {
+      const clips = deleteRanges(project.clips, ranges, false);
+      validate({ ...project, clips });
+      return clips;
+    }
     if (!isSyncLocked(project)) {
       return deleteRanges(project.clips, ranges, true);
     }
@@ -2712,17 +2719,18 @@
       count: sorted.length
     };
   }
-  function deleteClips(project, clipIds) {
+  function deleteClips(project, clipIds, options = {}) {
     if (project?.review) throw Error('Finish review to edit segments.');
     const idSet = new Set(Array.isArray(clipIds) ? clipIds : (clipIds || []));
     if (!idSet.size) return project;
     const clips = project?.clips || [];
     const targets = clips.filter(c => idSet.has(c.id));
     if (!targets.length) return project;
+    const ripple = options?.ripple !== false;
     const inPlaceIds = new Set();
     const rippleRanges = [];
     for (const c of targets) {
-      if (isSyncedTrack(project, c.track) || isFreeTrack(project, c.track)) inPlaceIds.add(c.id);
+      if (!ripple || isSyncedTrack(project, c.track) || isFreeTrack(project, c.track)) inPlaceIds.add(c.id);
       else rippleRanges.push({ start: c.start, end: c.start + c.duration, track: c.track, clipId: c.id });
     }
     if (!rippleRanges.length && isSyncLocked(project)) {

@@ -122,7 +122,7 @@ function createStudioHarness({ platform = 'macOS', capabilities = null, nativeHa
               try {
                 if (msg.action === 'appInfo') {
                   windowObj.nativeResult(msg.id, {
-                    name: 'Two Of Coins Studio', version: '4.1.0', platform,
+                    name: 'Two Of Coins Studio', version: '4.1.1', platform,
                     deviceName: platform === 'iPadOS' ? 'iPad Pro' : 'Mac mini',
                     language: 'en', capabilities: resolvedCaps
                   }, null);

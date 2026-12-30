@@ -12,7 +12,7 @@ const COLLAPSED_LANE_HEIGHT=40,COMBINED_CAPTION_ROW_HEIGHT=36,COMBINED_WAVE_HEIG
 let monitorState=new Map();
 let collapsedTracks=new Set();
 let selectedTracks=new Set(),trackMenuTarget=null;
-let transcriptHidden=false,libraryHidden=false,cursorSnap=true,segmentMagnet=true,zoomPresetSeconds=DEFAULT_ZOOM_PRESET_SEC,zoomPresetFlashTimer=null,sourceMenuId=null,segmentMenuClipId=null,segmentMenuClipIds=[],pendingLaneClick=null;
+let transcriptHidden=false,libraryHidden=false,cursorSnap=true,segmentMagnet=true,rippleDelete=true,zoomPresetSeconds=DEFAULT_ZOOM_PRESET_SEC,zoomPresetFlashTimer=null,sourceMenuId=null,segmentMenuClipId=null,segmentMenuClipIds=[],pendingLaneClick=null;
 let projectDir=null,localVol=null,autoSaveTimer=null,pendingHistoryEntry=null,lastSyncDetails=null,recentProjects=[],lastSavedAt='',syncingHScroll=false,clipGainSnapshot=null,missingSourceIds=new Set(),autoSaveErrorNotified=false;
 let appPlatform='macOS',appDeviceName='',appCapabilities={transcription:true,transcriptionMode:'full',speechDetection:false,recording:false,cloudSync:true,localAudioVault:false,exportSourceCopies:false};
 let cloudRootInfo=null,isCloudProject=false,currentCloudSync=null,currentProjectKey='',currentLocalMedia=null,cloudConflicts=[],pendingCloudUpdate=null;
@@ -118,7 +118,7 @@ function checkpoint(action='edit',summary='',details=null){
   stop();
 }
 function currentUiState(){
-  return {time,scale,activeTrack,activeLaneKey,speakerFilter,filterLabels:[...filterLabels],transcriptHidden,libraryHidden,cursorSnap,segmentMagnet,zoomPresetSeconds};
+  return {time,scale,activeTrack,activeLaneKey,speakerFilter,filterLabels:[...filterLabels],transcriptHidden,libraryHidden,cursorSnap,segmentMagnet,rippleDelete,zoomPresetSeconds};
 }
 function scheduleAutoSave(immediate=false){
   if(!isNative||(!project.sources.length&&!project.clips.length))return;
@@ -4280,11 +4280,11 @@ async function checkTextProposalsFor(targetProject,proposals){
   return proposals.filter((_,i)=>!rejected.has(i));
 }
 async function checkTextProposals(proposals){return checkTextProposalsFor(project,proposals);}
-function applyRangeDeletionToProject(proj,ranges){
-  const nextClips=C.deleteProjectRanges(proj,ranges);
+function applyRangeDeletionToProject(proj,ranges,{ripple=rippleDelete}={}){
+  const nextClips=C.deleteProjectRanges(proj,ranges,{ripple});
   let nextTracks=proj.tracks;
   let nextGroups=proj.collapsedTrackGroups;
-  if(!C.isSyncLocked(proj)){
+  if(ripple&&!C.isSyncLocked(proj)){
     const byTrack=new Map();
     for(const r of ranges){if(!byTrack.has(r.track))byTrack.set(r.track,[]);byTrack.get(r.track).push(r);}
     if(Array.isArray(proj.tracks)){
@@ -4344,8 +4344,8 @@ async function deleteSelection(){if(busy)return;
       expandedRanges.push(r);
     }
   }
-  try{const next=applyRangeDeletionToProject(project,expandedRanges);checkpoint('delete','Deleted audio selection',{count:expandedRanges.length});project=next;time=Math.min(...expandedRanges.map(r=>r.start));changed(false,{clipsOnly:true});toast('Selection deleted. ⌘Z to undo.');}catch(e){fail(e);}}
-function deleteSelectedSegments(clipIds=selectedClipIds()){
+  try{const next=applyRangeDeletionToProject(project,expandedRanges,{ripple:rippleDelete});checkpoint('delete',rippleDelete?'Deleted audio selection':'Deleted audio selection in place',{count:expandedRanges.length});project=next;time=Math.min(...expandedRanges.map(r=>r.start));changed(false,{clipsOnly:true});toast(rippleDelete?'Selection deleted. ⌘Z to undo.':'Selection deleted in place. ⌘Z to undo.');}catch(e){fail(e);}}
+function deleteSelectedSegments(clipIds=selectedClipIds(),{ripple=rippleDelete}={}){
   if(busy)return;
   const units=selectedUnits(clipIds);
   if(!units.length)return;
@@ -4363,13 +4363,13 @@ function deleteSelectedSegments(clipIds=selectedClipIds()){
     if(byGroup.size===0&&normalClips.length===1&&C.isSyncedTrack(project,normalClips[0].track)){
       next=C.editLockedSegment(project,normalClips[0].id,'delete');
     }else{
-      for(const [gid,segs] of byGroup)next=C.deleteCollapsedGroupSegments(next,gid,segs).project;
-      if(normalClips.length)next=C.deleteClips(next,normalClips.map(c=>c.id));
+      for(const [gid,segs] of byGroup)next=C.deleteCollapsedGroupSegments(next,gid,segs,{ripple}).project;
+      if(normalClips.length)next=C.deleteClips(next,normalClips.map(c=>c.id),{ripple});
     }
     const count=units.length;
-    checkpoint('delete',count===1?'Deleted selected segment':`Deleted ${count} selected segments`,{count});
+    checkpoint('delete',ripple?(count===1?'Deleted selected segment':`Deleted ${count} selected segments`):(count===1?'Deleted selected segment in place':`Deleted ${count} selected segments in place`),{count,ripple});
     project=next;changed(false,{clipsOnly:true});
-    toast(count===1?'Segment deleted. ⌘Z to undo.':`${count} segments deleted. ⌘Z to undo.`);
+    toast(ripple?(count===1?'Segment deleted. ⌘Z to undo.':`${count} segments deleted. ⌘Z to undo.`):(count===1?'Segment deleted in place. ⌘Z to undo.':`${count} segments deleted in place. ⌘Z to undo.`));
   }catch(e){fail(e);}
 }
 function deleteSelectedSegment(){deleteSelectedSegments(selectedClipIds());}
@@ -4514,6 +4514,7 @@ if($('hideLibrary'))$('hideLibrary').onclick=()=>setLibraryHidden(true);
 if($('showLibrary'))$('showLibrary').onclick=()=>setLibraryHidden(false);
 if($('cursorSnap')){$('cursorSnap').checked=cursorSnap;$('cursorSnap').onchange=e=>{cursorSnap=Boolean(e.target.checked);scheduleAutoSave(false);};}
 if($('segmentMagnet')){$('segmentMagnet').checked=segmentMagnet;$('segmentMagnet').onchange=e=>{segmentMagnet=Boolean(e.target.checked);scheduleAutoSave(false);};}
+if($('rippleDelete')){$('rippleDelete').checked=rippleDelete;$('rippleDelete').onchange=e=>{rippleDelete=Boolean(e.target.checked);scheduleAutoSave(false);};}
 function openCheatsheetDialog(){
   const dlg=$('cheatsheetDialog');
   if(!dlg)return;
@@ -4877,9 +4878,11 @@ function loadProject(r){
     if($('showLibrary'))$('showLibrary').hidden=!libraryHidden;
     cursorSnap=state.cursorSnap!==false;
     segmentMagnet=state.segmentMagnet!==false;
+    rippleDelete=state.rippleDelete!==false;
     zoomPresetSeconds=Number.isFinite(state.zoomPresetSeconds)&&state.zoomPresetSeconds>0?normalizeZoomSeconds(state.zoomPresetSeconds):DEFAULT_ZOOM_PRESET_SEC;
     if($('cursorSnap'))$('cursorSnap').checked=cursorSnap;
     if($('segmentMagnet'))$('segmentMagnet').checked=segmentMagnet;
+    if($('rippleDelete'))$('rippleDelete').checked=rippleDelete;
     renderZoomPresetButton();
     hideZoomReadout();
     renderedTracksSignature='';renderedLabelsSignature='';
@@ -7652,6 +7655,7 @@ function renderMultiSegmentContextMenu(clipIds){
   }
   items.push('<hr>');
   items.push(`<button type="button" role="menuitem" class="danger-action" data-segment-action="delete"${reviewing?' disabled':''}><span>${escape(L('Delete all'))}</span><small>${escape(reviewing?L('Finish review to edit segments'):L('Remove all selected segments from timeline (Z)'))}</small></button>`);
+  items.push(`<button type="button" role="menuitem" class="danger-action" data-segment-action="delete-in-place"${reviewing?' disabled':''}><span>${escape(L('Delete all in place'))}</span><small>${escape(reviewing?L('Finish review to edit segments'):L('Remove all selected segments and leave empty space'))}</small></button>`);
   if(collapsedGroupIds.length===1){
     items.push('<hr>');
     items.push(`<button type="button" role="menuitem" class="expand-action" data-segment-action="expand-track" data-expand-group-id="${escape(collapsedGroupIds[0])}"${reviewing?' disabled':''}><span>⤢ ${escape(L('Expand to separate tracks'))}</span><small>${escape(reviewing?L('Finish review before expanding a collapsed track.'):L('Restore original separate tracks while preserving edits'))}</small></button>`);
@@ -7689,6 +7693,7 @@ function renderSegmentContextMenu(clipId){
     }
     items.push('<hr>');
     items.push(`<button type="button" role="menuitem" class="danger-action" data-segment-action="delete"${reviewing?' disabled':''}><span>${escape(L('Delete'))}</span><small>${escape(reviewing?L('Finish review to edit segments'):L('Remove across all underlying channels (Z)'))}</small></button>`);
+    items.push(`<button type="button" role="menuitem" class="danger-action" data-segment-action="delete-in-place"${reviewing?' disabled':''}><span>${escape(L('Delete in place'))}</span><small>${escape(reviewing?L('Finish review to edit segments'):L('Remove across all underlying channels and leave empty space'))}</small></button>`);
     items.push('<hr>');
     items.push(`<button type="button" role="menuitem" class="expand-action" data-segment-action="expand-track" data-expand-group-id="${escape(group.id)}"${reviewing?' disabled':''}><span>⤢ ${escape(L('Expand to separate tracks'))}</span><small>${escape(reviewing?L('Finish review before expanding a collapsed track.'):L('Restore original separate tracks while preserving edits'))}</small></button>`);
     segmentMenuClipId=seg.id;
@@ -7731,6 +7736,10 @@ function renderSegmentContextMenu(clipId){
   }else{
     items.push(`<button type="button" role="menuitem" class="star-action" data-segment-action="star"${reviewing?' disabled':''}><span>★ ${escape(L('Star'))}</span><small>${escape(reviewing?L('Finish review to edit segments'):L('Highlight segment in red'))}</small></button>`);
   }
+  const willRipple=rippleDelete&&!synced&&!C.isFreeTrack(project,c.track);
+  items.push('<hr>');
+  items.push(`<button type="button" role="menuitem" class="danger-action" data-segment-action="delete"${reviewing?' disabled':''}><span>${escape(L('Delete'))}</span><small>${escape(reviewing?L('Finish review to edit segments'):L(willRipple?'Remove segment and close gap (Z)':'Remove segment in place (Z)'))}</small></button>`);
+  items.push(`<button type="button" role="menuitem" class="danger-action" data-segment-action="delete-in-place"${reviewing?' disabled':''}><span>${escape(L('Delete in place'))}</span><small>${escape(reviewing?L('Finish review to edit segments'):L('Remove segment and leave empty space'))}</small></button>`);
   segmentMenuClipId=clipId;
   segmentMenuClipIds=[clipId];
   menu.innerHTML=items.join('');
@@ -7808,6 +7817,7 @@ if($('segmentContextMenu')){
     else if(action==='star')setSegmentsStarred(targets,true);
     else if(action==='unstar')setSegmentsStarred(targets,false);
     else if(action==='delete')deleteSelectedSegments(targets);
+    else if(action==='delete-in-place')deleteSelectedSegments(targets,{ripple:false});
   };
   $('segmentContextMenu').oncontextmenu=e=>e.preventDefault?.();
 }
