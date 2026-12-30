@@ -256,9 +256,68 @@ import AVFoundation
             ]]
         ])
         let actLufs = (activeResp["results"] as! [[String: Any]])[0]["measuredLufs"] as! Double
-        // Active region is amp=0.32 sine => RMS=0.226 => ~ -13.6 LUFS (not dragged down by amp=0.08 first half!)
-        assert(actLufs > -15.5 && actLufs < -11.5, "activeRanges LUFS should reflect loud active span only (got \(actLufs) LUFS)")
+        // Active region is amp=0.32 sine -> RMS=0.226 -> BS.1770 dual-mono stereo loudness ≈ -10.6 LUFS (not dragged down by amp=0.08 first half!)
+        assert(actLufs > -12.5 && actLufs < -8.5, "activeRanges LUFS should reflect loud active span only (got \(actLufs) LUFS)")
 
-        print("PASS: STFT Wiener denoising (\(String(format: "%.1f", noiseReductionDb)) dB reduction), cross-speaker equalization (\(String(format: "%.2f", diffDb)) dB delta), stereo L/R balance (\(String(format: "%.2f", imbDiffDb)) dB), temporal leveling (12 dB -> \(String(format: "%.2f", macroGapAfterDb)) dB, emphasis +\(String(format: "%.2f", emphasisContrastDb)) dB), activeRanges, zero-latency alignment, limiter, and split-stereo mono preprocessing.")
+        // 4. BS.1770-4 exported loudness calibration check (mono & split-stereo exported via AudioEngine.exportWAV)
+        let calURL = dir.appendingPathComponent("calibration_mono.wav")
+        let calFrames = sr * 6
+        var calSamples = [Float](repeating: 0, count: calFrames)
+        for i in 0..<calFrames {
+            let t = Double(i) / Double(sr)
+            calSamples[i] = 0.05 * Float(sin(2.0 * .pi * 1000.0 * t)) // ~ -29.0 LUFS mono / -26.0 LUFS dual-mono stereo
+        }
+        try writeTestWav(url: calURL, sampleRate: sr, samples: calSamples)
+        let calResp = try AudioPreprocess.handle(payload: [
+            "outputDir": dir.appendingPathComponent("processed_cal", isDirectory: true).path,
+            "denoise": false,
+            "equalizeLoudness": true,
+            "levelOverTime": false,
+            "targetLufs": -18.0,
+            "sources": [["id": "cal", "name": "Cal", "path": calURL.path, "role": "speaker"]]
+        ])
+        let calRes = (calResp["results"] as! [[String: Any]])[0]
+        let calProcessedPath = calRes["processedPath"] as! String
+        let calProcessed = try readMonoFloat(url: URL(fileURLWithPath: calProcessedPath))
+        // Exact frame count & zero latency with denoise: false fast path
+        assert(calProcessed.samples.count == calFrames, "denoise:false fast path must preserve exact frame count")
+        let calRms = rms(calProcessed.samples, startSec: 0.5, endSec: 5.5, sr: Double(sr))
+        // For a 1 kHz sine exported dual-mono stereo to -18.0 LUFS, single-channel RMS ≈ 10^((-18.0 - 3.01) / 20) ≈ 0.0890 (-21.01 dBFS)
+        let calMonoDb = 20.0 * log10(max(calRms, 1e-9))
+        let calStereoApproxLufs = calMonoDb + 3.01
+        assert(abs(calStereoApproxLufs - (-18.0)) < 0.8, "Calibrated dual-mono stereo export should land at -18.0 ± 0.8 LUFS (got \(calStereoApproxLufs) LUFS)")
+
+        // 5. Rapid quiet-to-shout transition (12 dB jump across a 1.5 s pause) + zero-latency 5 ms lookahead limiter
+        let jumpFrames = sr * 20
+        var jumpSamples = [Float](repeating: 0, count: jumpFrames)
+        for i in 0..<jumpFrames {
+            let t = Double(i) / Double(sr)
+            let amp: Float
+            if t < 9.0 { amp = 0.08 }          // quiet passage (~ -22.7 LUFS dual-mono)
+            else if t < 10.5 { amp = 0.0 }     // brief natural pause (noise floor)
+            else { amp = 0.32 }                // loud shout (~ -10.7 LUFS dual-mono, +12 dB jump)
+            jumpSamples[i] = amp * Float(sin(2.0 * .pi * 400.0 * t))
+        }
+        let jumpURL = dir.appendingPathComponent("jump.wav")
+        try writeTestWav(url: jumpURL, sampleRate: sr, samples: jumpSamples)
+        let jumpResp = try AudioPreprocess.handle(payload: [
+            "outputDir": dir.appendingPathComponent("processed_jump", isDirectory: true).path,
+            "denoise": false,
+            "equalizeLoudness": true,
+            "levelOverTime": true,
+            "targetLufs": -18.0,
+            "sources": [["id": "jmp", "name": "Jump", "path": jumpURL.path, "role": "speaker"]]
+        ])
+        let jumpRes = (jumpResp["results"] as! [[String: Any]])[0]
+        let jumpOut = try readMonoFloat(url: URL(fileURLWithPath: jumpRes["processedPath"] as! String)).samples
+        assert(jumpOut.count == jumpFrames, "Jump test frame count must match exactly")
+        let quietAfter = rms(jumpOut, startSec: 1.0, endSec: 7.0, sr: Double(sr))
+        let loudAfter = rms(jumpOut, startSec: 13.0, endSec: 19.0, sr: Double(sr))
+        let jumpRemainingDb = abs(20.0 * log10(max(loudAfter, 1e-6) / max(quietAfter, 1e-6)))
+        let jumpPeak = jumpOut.map { abs($0) }.max() ?? 0
+        assert(jumpRemainingDb < 3.0, "Rapid 12 dB quiet-to-shout jump should collapse to < 3 dB (got \(jumpRemainingDb) dB, lufs=\(jumpRes["measuredLufs"]!), gain=\(jumpRes["appliedGainDb"]!), range=\(jumpRes["levelerRangeDb"]!))")
+        assert(jumpPeak <= 0.90, "Lookahead limiter must enforce <= -1.2 dBFS ceiling (got \(jumpPeak))")
+
+        print("PASS: STFT Wiener denoising (\(String(format: "%.1f", noiseReductionDb)) dB reduction), cross-speaker equalization (\(String(format: "%.2f", diffDb)) dB delta), stereo L/R balance (\(String(format: "%.2f", imbDiffDb)) dB), temporal leveling (12 dB -> \(String(format: "%.2f", macroGapAfterDb)) dB, emphasis +\(String(format: "%.2f", emphasisContrastDb)) dB), BS.1770 dual-mono calibration (\(String(format: "%.2f", calStereoApproxLufs)) LUFS), rapid jump leveling (12 dB -> \(String(format: "%.2f", jumpRemainingDb)) dB), activeRanges, zero-latency lookahead limiter (peak=\(String(format: "%.3f", jumpPeak))), and split-stereo mono preprocessing.")
     }
 }

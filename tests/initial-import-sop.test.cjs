@@ -267,6 +267,24 @@ test('Stereo first-import SOP runs all 6 steps by default: split L/R -> suppress
           ]
         };
       }
+      if (msg.action === 'preprocessAudio') {
+        return {
+          enabled: true,
+          denoise: false,
+          equalizeLoudness: true,
+          levelOverTime: true,
+          targetLufs: -18,
+          results: msg.payload.sources.map(s => ({
+            sourceId: s.id,
+            processedPath: `/tmp/sop_proj/cache/processed/${s.id}.wav`,
+            measuredLufs: -24.5,
+            appliedGainDb: 6.5,
+            noiseFloorDb: -55,
+            peakReductionDb: 1.2,
+            processedPeaks: makePeaks(18, t => t < 17 ? 0.45 : 0.01)
+          }))
+        };
+      }
       if (msg.action === 'cutActivity') {
         // Verify 'um' (1.5..2.1) and '呃' (9.6..10.2) as clean active fillers; reject 'uh' (15.0..15.5) as silent/uncertain
         return {
@@ -300,6 +318,7 @@ test('Stereo first-import SOP runs all 6 steps by default: split L/R -> suppress
   assert.match(ui.el('sopStepsList').innerHTML, /Suppress mic bleed/);
   assert.match(ui.el('sopStepsList').innerHTML, /Remove silence in place/);
   assert.match(ui.el('sopStepsList').innerHTML, /Collapse dead air/);
+  assert.match(ui.el('sopStepsList').innerHTML, /Stabilize spoken volume/);
   assert.match(ui.el('sopStepsList').innerHTML, /Start transcription/);
   assert.match(ui.el('sopStepsList').innerHTML, /Mute high-confidence filler words/);
 
@@ -311,12 +330,24 @@ test('Stereo first-import SOP runs all 6 steps by default: split L/R -> suppress
   const actions = ui.nativeCalls.map(c => c.action);
   assert.ok(actions.includes('splitStereoSource'), 'Step 1: splitStereoSource called');
   assert.equal(actions.includes('syncAudio'), false, 'Stereo input does not need syncAudio');
+  const ppIdx = actions.indexOf('preprocessAudio');
+  const trIdx = actions.indexOf('transcribe');
+  assert.ok(ppIdx >= 0, 'Step 5: preprocessAudio called');
+  assert.ok(ppIdx < trIdx, 'Step 5: preprocessAudio runs before transcription');
+  const ppCall = ui.nativeCalls[ppIdx];
+  assert.equal(ppCall.payload.denoise, false);
+  assert.equal(ppCall.payload.equalizeLoudness, true);
+  assert.equal(ppCall.payload.levelOverTime, true);
+  assert.equal(ppCall.payload.targetLufs, -18);
+  assert.ok(ppCall.payload.sources.every(s => Array.isArray(s.activeRanges) && s.activeRanges.length > 0), 'Volume stabilization used activeRanges after bleed/silence cleanup');
   const transcribeCalls = ui.nativeCalls.filter(c => c.action === 'transcribe');
-  assert.equal(transcribeCalls.length, 2, 'Step 5: transcribed both Left and Right tracks');
+  assert.equal(transcribeCalls.length, 2, 'Step 6: transcribed both Left and Right tracks');
   assert.ok(transcribeCalls.every(c => Array.isArray(c.payload.activeRanges) && c.payload.activeRanges.length > 0), 'Transcription used activeRanges after bleed/silence cleanup');
-  assert.ok(actions.includes('cutActivity'), 'Step 6: verified high-confidence filler timing via cutActivity');
+  assert.ok(actions.includes('cutActivity'), 'Step 7: verified high-confidence filler timing via cutActivity');
 
   const p = ui.project();
+  assert.equal(p.audioProcessing?.enabled, true, 'Step 5: audioProcessing enabled');
+  assert.ok(p.sources.every(s => typeof s.processedPath === 'string' && s.processedPath.length > 0), 'Step 5: processedPath saved on sources');
   assert.equal(p.mode, 'multispeaker');
   assert.equal(p.sync.locked, true);
   assert.equal(p.sync.method, 'aligned');
@@ -492,6 +523,7 @@ test('Opt-out ("No, I want to manually process this project") skips all SOP step
   const actions = ui.nativeCalls.map(c => c.action);
   assert.equal(actions.includes('splitStereoSource'), false, 'Manual opt-out must not split stereo');
   assert.equal(actions.includes('syncAudio'), false, 'Manual opt-out must not run syncAudio');
+  assert.equal(actions.includes('preprocessAudio'), false, 'Manual opt-out must not run volume stabilization');
   assert.equal(actions.includes('transcribe'), false, 'Manual opt-out must not start transcription');
   assert.equal(actions.includes('cutActivity'), false, 'Manual opt-out must not run filler verification');
 
@@ -523,6 +555,24 @@ test('SOP handles missing Whisper model (resumes Steps 5-6 after install), trans
       if (msg.action === 'selectModel') return { installed: true, model: 'large-v3-turbo', models: [{ id: 'large-v3-turbo', label: 'Large v3 Turbo', detail: 'Default', bytes: 100, installed: true }] };
       if (msg.action === 'transcribe') {
         return { model: 'large-v3-turbo', words: [{ id: 'w0', text: 'um', start: 1.0, end: 1.5 }, { id: 'w1', text: 'hello', start: 2.0, end: 2.8 }] };
+      }
+      if (msg.action === 'preprocessAudio') {
+        return {
+          enabled: true,
+          denoise: false,
+          equalizeLoudness: true,
+          levelOverTime: true,
+          targetLufs: -18,
+          results: msg.payload.sources.map(s => ({
+            sourceId: s.id,
+            processedPath: `/tmp/sop_proj/cache/processed/${s.id}.wav`,
+            measuredLufs: -24.5,
+            appliedGainDb: 6.5,
+            noiseFloorDb: -55,
+            peakReductionDb: 1.2,
+            processedPeaks: makePeaks(18, t => t < 17 ? 0.45 : 0.01)
+          }))
+        };
       }
       if (msg.action === 'cutActivity') {
         return {

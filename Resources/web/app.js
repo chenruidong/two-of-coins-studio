@@ -570,10 +570,11 @@ function sopStepDescriptions(plan){
   const step3Detail=plan.removeSilenceMode==='in-place'
     ?(vadMode?L('Cut non-speech silences in place across speaker tracks (Speech AI)'):L('Cut quiet silences in place across speaker tracks'))
     :(vadMode?L('Shorten non-speech silences on the voice track (Speech AI)'):L('Shorten quiet silences on the voice track'));
-  const step5Detail=!canTrans
+  const step5Detail=L('Equalize speakers and level volume drift over time (-18 LUFS)');
+  const step6Detail=!canTrans
     ?L('Unavailable on iPad (transcribe on Mac)')
     :(draftMode?L('Generate offline draft transcript on iPad (replaceable on Mac)'):L('Transcribe speaker audio locally'));
-  const step6Detail=!canTrans
+  const step7Detail=!canTrans
     ?L('Runs after transcription on Mac')
     :(draftMode?L('Skipped for draft transcripts (run on Mac with Whisper)'):L('Verify timing and reversibly mute high-confidence fillers (um, uh, 呃, 嗯…)'));
   return [
@@ -581,8 +582,9 @@ function sopStepDescriptions(plan){
     {title:L('Suppress mic bleed'),detail:plan.suppressBleed?L('Clean Left & Right channels by suppressing secondary mic bleed'):L('Stereo input only (skipped)'),skipped:!plan.suppressBleed},
     {title:L('Remove silence in place'),detail:step3Detail,skipped:false},
     {title:L('Collapse dead air'),detail:plan.collapseDeadAir?L('Close edit-created gaps where all speakers are silent'):L('Multi-track only (skipped)'),skipped:!plan.collapseDeadAir},
-    {title:L('Start transcription'),detail:step5Detail,skipped:!canTrans},
-    {title:L('Mute high-confidence filler words'),detail:step6Detail,skipped:!canTrans||draftMode}
+    {title:L('Stabilize spoken volume'),detail:step5Detail,skipped:false},
+    {title:L('Start transcription'),detail:step6Detail,skipped:!canTrans},
+    {title:L('Mute high-confidence filler words'),detail:step7Detail,skipped:!canTrans||draftMode}
   ];
 }
 function updateSopSetupModeUI(){
@@ -652,7 +654,7 @@ async function runInitialSopTranscribeAndMute({modelOverride=null,summaryParts=[
     if(!s)continue;
     activeSource=s.id;
     const suffix=queue.length>1?` (${i+1}/${queue.length})`:'';
-    work(L(`Initial setup (5/6): Transcribing ${s.name}`)+suffix,true);
+    work(L(`Initial setup (6/7): Transcribing ${s.name}`)+suffix,true);
     try{
       const activeRanges=C.sourceActiveRanges(project,s.id);
       const r=await native('transcribe',{
@@ -704,7 +706,7 @@ async function runInitialSopTranscribeAndMute({modelOverride=null,summaryParts=[
   }
   const activeMatches=C.filterUnlockedMatches(rawMatches);
   if(activeMatches.length){
-    work('Initial setup (6/6): Muting high-confidence filler words…');
+    work('Initial setup (7/7): Muting high-confidence filler words…');
     ui($('progressDetail'),L('Checking cut timing for high-confidence filler words…'));
     try{
       const proposals=C.mergeMatchProposals(activeMatches,{joinAdjacent:false});
@@ -732,7 +734,7 @@ async function runInitialSopTranscribeAndMute({modelOverride=null,summaryParts=[
 async function runInitialImportSop(sources,plan){
   if(!sources?.length)return;
   const summaryParts=[];
-  work('Initial setup (1/6): Auto-syncing tracks…');
+  work('Initial setup (1/7): Auto-syncing tracks…');
   try{
     await ensureProjectDirForSources();
     if(plan.kind==='stereo'){
@@ -809,7 +811,7 @@ async function runInitialImportSop(sources,plan){
 
     // Step 2: Stereo input only — suppress mic bleed to get clean L/R tracks
     if(plan.suppressBleed&&C.canSuppressMicBleed(project)){
-      ui($('progressTitle'),L('Initial setup (2/6): Suppressing mic bleed…'));
+      ui($('progressTitle'),L('Initial setup (2/7): Suppressing mic bleed…'));
       ui($('progressDetail'),L('Cleaning secondary mic pickups between Left & Right tracks…'));
       const rawMargin=Number($('bleedMarginDb')?.value),rawGuard=Number($('bleedGuardSec')?.value);
       const minMarginDb=Number.isFinite(rawMargin)&&rawMargin>=6&&rawMargin<=30?rawMargin:12;
@@ -824,7 +826,7 @@ async function runInitialImportSop(sources,plan){
 
     // Step 3: Remove silence in place (or single-track silence removal for mono)
     if(plan.removeSilenceMode==='in-place'&&C.canRemoveSilenceInPlace(project)){
-      ui($('progressTitle'),L('Initial setup (3/6): Removing silence in place…'));
+      ui($('progressTitle'),L('Initial setup (3/7): Removing silence in place…'));
       const rawDb=Number($('silenceInPlaceThresholdDb')?.value),rawGap=Number($('silenceInPlaceKeepGap')?.value);
       const thresholdDb=Number.isFinite(rawDb)&&rawDb>=-80&&rawDb<=-5?rawDb:-40;
       const keepGap=Number.isFinite(rawGap)&&rawGap>=0&&rawGap<=10?rawGap:0.35;
@@ -841,7 +843,7 @@ async function runInitialImportSop(sources,plan){
         summaryParts.push(L(`${silRes.count} silences cut`));
       }
     }else if(plan.removeSilenceMode==='single'&&C.isSingleTrackProject(project)){
-      ui($('progressTitle'),L('Initial setup (3/6): Removing silence…'));
+      ui($('progressTitle'),L('Initial setup (3/7): Removing silence…'));
       const rawDb=Number($('silenceThresholdDb')?.value),rawGap=Number($('silenceKeepGap')?.value);
       const thresholdDb=Number.isFinite(rawDb)&&rawDb>=-80&&rawDb<=-5?rawDb:-40;
       const keepGap=Number.isFinite(rawGap)&&rawGap>=0&&rawGap<=10?rawGap:0.35;
@@ -861,7 +863,7 @@ async function runInitialImportSop(sources,plan){
 
     // Step 4: Collapse dead air (for sync-locked multi-track / stereo projects)
     if(plan.collapseDeadAir&&C.isSyncLocked(project)){
-      ui($('progressTitle'),L('Initial setup (4/6): Collapsing dead air…'));
+      ui($('progressTitle'),L('Initial setup (4/7): Collapsing dead air…'));
       ui($('progressDetail'),L('Closing gaps where all speakers are silent…'));
       const spans=C.findCollapsibleEditGaps(project);
       if(spans.length>0){
@@ -872,6 +874,36 @@ async function runInitialImportSop(sources,plan){
         summaryParts.push(L(`${spans.length} dead-air collapsed`));
       }
     }
+
+    // Step 5: Stabilize spoken volume across speakers and over time (BS.1770-4, -18 LUFS)
+    if(project.sources.length){
+      ui($('progressTitle'),L('Initial setup (5/7): Stabilizing spoken volume…'));
+      ui($('progressDetail'),L('Equalizing speakers and leveling volume drift over time…'));
+      const tracks=tracksList();
+      const speakerSources=C.isMultiSpeaker(project)?tracks.filter(t=>t.role==='speaker').map(t=>project.sources.find(s=>s.id===t.sourceId)).filter(Boolean):project.sources;
+      const targetSources=speakerSources.length?speakerSources:project.sources;
+      const ppRes=await native('preprocessAudio',{
+        projectName:project.name,
+        sources:targetSources.map(s=>{
+          const activeRanges=C.sourceActiveRanges(project,s.id);
+          return {id:s.id,name:s.name,path:s.path,role:'speaker',...(Number.isInteger(s.channelIndex)?{channelIndex:s.channelIndex}:{}),...(activeRanges?{activeRanges}:{})};
+        }),
+        denoise:false,denoiseStrength:0.65,highPassHz:80,equalizeLoudness:true,levelOverTime:true,targetLufs:-18
+      });
+      if(ppRes&&Array.isArray(ppRes.results)&&ppRes.results.length){
+        const perSource={...(project.audioProcessing?.perSource||{})};
+        const nextSources=project.sources.map(s=>{
+          const hit=ppRes.results.find(r=>r.sourceId===s.id);
+          if(!hit)return s;
+          perSource[s.id]={processedPath:hit.processedPath,measuredLufs:hit.measuredLufs,appliedGainDb:hit.appliedGainDb,noiseFloorDb:hit.noiseFloorDb,peakReductionDb:hit.peakReductionDb,...(Array.isArray(hit.channelGainsDb)?{channelGainsDb:hit.channelGainsDb}:{}),...(Array.isArray(hit.levelerRangeDb)?{levelerRangeDb:hit.levelerRangeDb}:{})};
+          return {...s,processedPath:hit.processedPath,processedPeaks:hit.processedPeaks};
+        });
+        checkpoint('preprocess','Initial setup: Stabilized spoken volume (-18 LUFS)',{denoise:false,denoiseStrength:0.65,equalizeLoudness:true,levelOverTime:true,targetLufs:-18});
+        project={...project,sources:nextSources,audioProcessing:{enabled:true,denoise:false,denoiseStrength:0.65,highPassHz:80,equalizeLoudness:true,levelOverTime:true,targetLufs:-18,perSource}};
+        changed(true);
+        summaryParts.push(L('Volume stabilized'));
+      }
+    }
   }catch(e){
     fail(e,true);
     finished();
@@ -879,7 +911,7 @@ async function runInitialImportSop(sources,plan){
   }
   finished();
 
-  // Steps 5 & 6: Transcription + Mute high-confidence filler words
+  // Steps 6 & 7: Transcription + Mute high-confidence filler words
   await runInitialSopTranscribeAndMute({summaryParts});
 }
 async function importAudio(){

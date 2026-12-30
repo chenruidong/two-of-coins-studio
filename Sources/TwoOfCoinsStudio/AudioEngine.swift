@@ -1973,6 +1973,132 @@ final class AudioEngine {
         }
     }
 
+    /// Zero-latency (after discarding initial `lookaheadFrames` and flushing `lookaheadFrames` zeros)
+    /// stereo-linked 5 ms lookahead soft-knee master-bus peak limiter for export paths.
+    /// Completely transparent (unity gain) below -2.5 dBFS; soft-knee ceiling at -1.2 dBFS.
+    private struct MasterBusLimiter {
+        let lookaheadFrames: Int
+        let channels: Int = 2
+        private let threshold: Float = 0.7498942 // -2.5 dBFS
+        private let ceiling: Float = 0.8709636   // -1.2 dBFS
+        private let attackCoeff: Float
+        private let releaseCoeff: Float
+        private var envelope: Float = 0
+        private var delayBuffer: [Float]
+        private var writeIndex: Int = 0
+        private var frameCounter: Int64 = 0
+        private var dequeIndices: [Int64] = []
+        private var dequePeaks: [Float] = []
+        private var dequeHead: Int = 0
+
+        init(sampleRate: Double) {
+            self.lookaheadFrames = max(1, Int((0.005 * max(1.0, sampleRate)).rounded()))
+            self.attackCoeff = exp(-1.0 / Float(max(1.0, 0.0015 * sampleRate)))
+            self.releaseCoeff = exp(-1.0 / Float(max(1.0, 0.060 * sampleRate)))
+            self.delayBuffer = [Float](repeating: 0, count: self.lookaheadFrames * 2)
+            self.dequeIndices.reserveCapacity(64)
+            self.dequePeaks.reserveCapacity(64)
+        }
+
+        mutating func pushStereo(left: Float, right: Float) -> (l: Float, r: Float)? {
+            let cleanL = left.isFinite ? left : 0
+            let cleanR = right.isFinite ? right : 0
+            let incomingPeak = max(abs(cleanL), abs(cleanR))
+
+            let idx = frameCounter
+            let windowStart = idx - Int64(lookaheadFrames)
+            while dequeHead < dequeIndices.count && dequeIndices[dequeHead] < windowStart {
+                dequeHead += 1
+            }
+            while dequeIndices.count > dequeHead && dequePeaks.last! <= incomingPeak {
+                dequeIndices.removeLast()
+                dequePeaks.removeLast()
+            }
+            dequeIndices.append(idx)
+            dequePeaks.append(incomingPeak)
+            if dequeHead > 128 && dequeHead * 2 >= dequeIndices.count {
+                dequeIndices.removeFirst(dequeHead)
+                dequePeaks.removeFirst(dequeHead)
+                dequeHead = 0
+            }
+
+            let laPeak = dequePeaks[dequeHead]
+            if laPeak > envelope {
+                envelope = attackCoeff * envelope + (1.0 - attackCoeff) * laPeak
+            } else {
+                envelope = releaseCoeff * envelope + (1.0 - releaseCoeff) * laPeak
+            }
+
+            let base = writeIndex * 2
+            var out: (l: Float, r: Float)? = nil
+            if frameCounter >= Int64(lookaheadFrames) {
+                let dL = delayBuffer[base]
+                let dR = delayBuffer[base + 1]
+                let effEnv = max(envelope, max(abs(dL), abs(dR)))
+                var gain: Float = 1.0
+                if effEnv > threshold {
+                    let excess = effEnv - threshold
+                    let maxExcess = max(ceiling - threshold, 1e-4)
+                    let compressed = threshold + maxExcess * tanh(excess / maxExcess)
+                    gain = compressed / max(effEnv, 1e-6)
+                }
+                out = (max(-0.99, min(0.99, dL * gain)), max(-0.99, min(0.99, dR * gain)))
+            }
+
+            delayBuffer[base] = cleanL
+            delayBuffer[base + 1] = cleanR
+            writeIndex = (writeIndex + 1) % lookaheadFrames
+            frameCounter += 1
+            return out
+        }
+    }
+
+    private static func makePCM16SampleBuffer(bytes: Data, frameCount: Int, sampleRate: Int, channelCount: Int, ptsFrame: Int64) throws -> CMSampleBuffer {
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: Float64(sampleRate),
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: UInt32(channelCount * 2),
+            mFramesPerPacket: 1,
+            mBytesPerFrame: UInt32(channelCount * 2),
+            mChannelsPerFrame: UInt32(channelCount),
+            mBitsPerChannel: 16,
+            mReserved: 0
+        )
+        var formatDesc: CMAudioFormatDescription?
+        let fdStatus = CMAudioFormatDescriptionCreate(allocator: kCFAllocatorDefault, asbd: &asbd, layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &formatDesc)
+        guard fdStatus == noErr, let formatDesc else {
+            throw StudioError.message("Cannot create PCM format description for export.")
+        }
+        var blockBuffer: CMBlockBuffer?
+        let byteCount = bytes.count
+        let bbStatus = CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: byteCount, blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0, dataLength: byteCount, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &blockBuffer)
+        guard bbStatus == kCMBlockBufferNoErr, let blockBuffer else {
+            throw StudioError.message("Cannot allocate audio export buffer.")
+        }
+        let copyStatus = bytes.withUnsafeBytes { raw in
+            CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: blockBuffer, offsetIntoDestination: 0, dataLength: byteCount)
+        }
+        guard copyStatus == kCMBlockBufferNoErr else {
+            throw StudioError.message("Cannot copy audio samples for export.")
+        }
+        var sampleBuffer: CMSampleBuffer?
+        let pts = CMTime(value: ptsFrame, timescale: Int32(sampleRate))
+        let sbStatus = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: blockBuffer,
+            formatDescription: formatDesc,
+            sampleCount: frameCount,
+            presentationTimeStamp: pts,
+            packetDescriptions: nil,
+            sampleBufferOut: &sampleBuffer
+        )
+        guard sbStatus == noErr, let sampleBuffer else {
+            throw StudioError.message("Cannot wrap exported audio samples.")
+        }
+        return sampleBuffer
+    }
+
     static func exportWAV(plan: StudioMixPlan, to url: URL, progress: (Double) -> Void) throws {
         let sampleRate = StudioMixPlan.sampleRateInt
         let channelCount = 2
@@ -1993,28 +2119,53 @@ final class AudioEngine {
         try file.seekToEnd()
 
         let renderer = StudioTimelineRenderer(plan: plan)
+        var limiter = MasterBusLimiter(sampleRate: Double(sampleRate))
         let blockFrames = 4096
         var left = [Float](repeating: 0, count: blockFrames)
         var right = [Float](repeating: 0, count: blockFrames)
         var pcm = [Int16](repeating: 0, count: blockFrames * 2)
         var cursor: Int64 = 0
+        var writtenFrames: Int64 = 0
 
         while cursor < totalFrames {
             let n = Int(min(Int64(blockFrames), totalFrames - cursor))
             renderer.renderBlock(startFrame: cursor, frameCount: n, intoLeft: &left, intoRight: &right)
+            var outFrames = 0
             for i in 0..<n {
-                let lv = max(-32768.0, min(32767.0, (Double(left[i]) * 32768.0).rounded()))
-                let rv = max(-32768.0, min(32767.0, (Double(right[i]) * 32768.0).rounded()))
-                pcm[i * 2] = Int16(lv).littleEndian
-                pcm[i * 2 + 1] = Int16(rv).littleEndian
+                if let limited = limiter.pushStereo(left: left[i], right: right[i]), writtenFrames + Int64(outFrames) < totalFrames {
+                    pcm[outFrames * 2] = Int16(max(-32767, min(32767, Int((limited.l * 32767.0).rounded())))).littleEndian
+                    pcm[outFrames * 2 + 1] = Int16(max(-32767, min(32767, Int((limited.r * 32767.0).rounded())))).littleEndian
+                    outFrames += 1
+                }
             }
-            let byteCount = n * frameSize
+            if outFrames > 0 {
+                let byteCount = outFrames * frameSize
+                let chunk = pcm.withUnsafeBytes { raw in
+                    Data(bytes: raw.baseAddress!, count: byteCount)
+                }
+                try file.write(contentsOf: chunk)
+                writtenFrames += Int64(outFrames)
+            }
+            cursor += Int64(n)
+            progress(min(1, Double(writtenFrames) / Double(totalFrames)))
+        }
+        // Flush lookahead limiter delay so output duration matches totalFrames with 0-sample latency
+        while writtenFrames < totalFrames {
+            let need = Int(min(Int64(blockFrames), totalFrames - writtenFrames))
+            var outFrames = 0
+            while outFrames < need {
+                if let limited = limiter.pushStereo(left: 0, right: 0) {
+                    pcm[outFrames * 2] = Int16(max(-32767, min(32767, Int((limited.l * 32767.0).rounded())))).littleEndian
+                    pcm[outFrames * 2 + 1] = Int16(max(-32767, min(32767, Int((limited.r * 32767.0).rounded())))).littleEndian
+                    outFrames += 1
+                }
+            }
+            let byteCount = outFrames * frameSize
             let chunk = pcm.withUnsafeBytes { raw in
                 Data(bytes: raw.baseAddress!, count: byteCount)
             }
             try file.write(contentsOf: chunk)
-            cursor += Int64(n)
-            progress(min(1, Double(cursor) / Double(totalFrames)))
+            writtenFrames += Int64(outFrames)
         }
         try file.synchronize()
         progress(1)
@@ -2068,23 +2219,18 @@ final class AudioEngine {
         writer.startSession(atSourceTime: .zero)
 
         let renderer = StudioTimelineRenderer(plan: plan)
+        var limiter = MasterBusLimiter(sampleRate: Double(sampleRate))
         let blockFrames = 4096
         var left = [Float](repeating: 0, count: blockFrames)
         var right = [Float](repeating: 0, count: blockFrames)
         var pcm = [Int16](repeating: 0, count: blockFrames * 2)
         var cursor: Int64 = 0
+        var writtenFrames: Int64 = 0
         let totalFrames = plan.totalFrames
 
-        while cursor < totalFrames {
-            let n = Int(min(Int64(blockFrames), totalFrames - cursor))
-            renderer.renderBlock(startFrame: cursor, frameCount: n, intoLeft: &left, intoRight: &right)
-            for i in 0..<n {
-                let lv = max(-32768.0, min(32767.0, (Double(left[i]) * 32768.0).rounded()))
-                let rv = max(-32768.0, min(32767.0, (Double(right[i]) * 32768.0).rounded()))
-                pcm[i * 2] = Int16(lv)
-                pcm[i * 2 + 1] = Int16(rv)
-            }
-            let byteCount = n * frameSize
+        func appendPCMChunk(frameCount: Int) throws {
+            guard frameCount > 0 else { return }
+            let byteCount = frameCount * frameSize
             var block: CMBlockBuffer?
             let bbStatus = CMBlockBufferCreateWithMemoryBlock(
                 allocator: kCFAllocatorDefault,
@@ -2109,12 +2255,12 @@ final class AudioEngine {
                 throw StudioError.message("Cannot copy audio samples for M4A export.")
             }
             var sampleBuffer: CMSampleBuffer?
-            let pts = CMTime(value: cursor, timescale: Int32(sampleRate))
+            let pts = CMTime(value: writtenFrames, timescale: Int32(sampleRate))
             let sbStatus = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
                 allocator: kCFAllocatorDefault,
                 dataBuffer: block,
                 formatDescription: formatDesc,
-                sampleCount: n,
+                sampleCount: frameCount,
                 presentationTimeStamp: pts,
                 packetDescriptions: nil,
                 sampleBufferOut: &sampleBuffer
@@ -2130,8 +2276,38 @@ final class AudioEngine {
                 writer.cancelWriting()
                 throw writer.error ?? StudioError.message("Audio export did not finish.")
             }
+            writtenFrames += Int64(frameCount)
+        }
+
+        while cursor < totalFrames {
+            let n = Int(min(Int64(blockFrames), totalFrames - cursor))
+            renderer.renderBlock(startFrame: cursor, frameCount: n, intoLeft: &left, intoRight: &right)
+            var outFrames = 0
+            for i in 0..<n {
+                if let limited = limiter.pushStereo(left: left[i], right: right[i]), writtenFrames + Int64(outFrames) < totalFrames {
+                    pcm[outFrames * 2] = Int16(max(-32767, min(32767, Int((limited.l * 32767.0).rounded())))).littleEndian
+                    pcm[outFrames * 2 + 1] = Int16(max(-32767, min(32767, Int((limited.r * 32767.0).rounded())))).littleEndian
+                    outFrames += 1
+                }
+            }
+            if outFrames > 0 {
+                try appendPCMChunk(frameCount: outFrames)
+            }
             cursor += Int64(n)
-            progress(min(0.99, Double(cursor) / Double(totalFrames)))
+            progress(min(0.99, Double(writtenFrames) / Double(totalFrames)))
+        }
+        // Flush lookahead limiter delay so output duration matches totalFrames with 0-sample latency
+        while writtenFrames < totalFrames {
+            let need = Int(min(Int64(blockFrames), totalFrames - writtenFrames))
+            var outFrames = 0
+            while outFrames < need {
+                if let limited = limiter.pushStereo(left: 0, right: 0) {
+                    pcm[outFrames * 2] = Int16(max(-32767, min(32767, Int((limited.l * 32767.0).rounded())))).littleEndian
+                    pcm[outFrames * 2 + 1] = Int16(max(-32767, min(32767, Int((limited.r * 32767.0).rounded())))).littleEndian
+                    outFrames += 1
+                }
+            }
+            try appendPCMChunk(frameCount: outFrames)
         }
         writerInput.markAsFinished()
         let sem = DispatchSemaphore(value: 0)
@@ -2146,16 +2322,19 @@ final class AudioEngine {
     static func exportM4A(composition: AVComposition, audioMix: AVAudioMix? = nil, to url: URL, progress: (Double) -> Void) throws {
         let sampleRate = 48_000
         let channelCount = 2
+        let floatFrameSize = channelCount * 4
+        let pcm16FrameSize = channelCount * 2
         let duration = CMTimeGetSeconds(composition.duration)
         guard duration.isFinite, duration > 0 else { throw StudioError.message("The timeline is empty.") }
+        let totalFrames = Int64((duration * Double(sampleRate)).rounded())
 
         let reader = try AVAssetReader(asset: composition)
         let output = AVAssetReaderAudioMixOutput(audioTracks: composition.tracks(withMediaType: .audio), audioSettings: [
             AVFormatIDKey: kAudioFormatLinearPCM,
             AVSampleRateKey: sampleRate,
             AVNumberOfChannelsKey: channelCount,
-            AVLinearPCMBitDepthKey: 16,
-            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
             AVLinearPCMIsBigEndianKey: false,
             AVLinearPCMIsNonInterleaved: false
         ])
@@ -2177,23 +2356,107 @@ final class AudioEngine {
         guard writer.startWriting() else { throw writer.error ?? StudioError.message("Cannot create an M4A export.") }
         writer.startSession(atSourceTime: .zero)
 
-        let totalSeconds = max(0.001, duration)
-        while let sample = output.copyNextSampleBuffer() {
-            let pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample))
+        var limiter = MasterBusLimiter(sampleRate: Double(sampleRate))
+        var inputCursor: Int64 = 0
+        var writtenFrames: Int64 = 0
+
+        func appendPCM(_ data: Data, frameCount: Int) throws {
+            guard frameCount > 0 else { return }
+            let sb = try makePCM16SampleBuffer(bytes: data, frameCount: frameCount, sampleRate: sampleRate, channelCount: channelCount, ptsFrame: writtenFrames)
             while !writerInput.isReadyForMoreMediaData {
                 Thread.sleep(forTimeInterval: 0.002)
             }
-            if !writerInput.append(sample) {
+            if !writerInput.append(sb) {
                 reader.cancelReading()
                 throw writer.error ?? StudioError.message("Audio export did not finish.")
             }
-            if pts.isFinite {
-                progress(min(0.99, max(0, pts / totalSeconds)))
+            writtenFrames += Int64(frameCount)
+        }
+
+        func feedSilence(frames count: Int64) throws {
+            var remaining = count
+            let chunkMax = 4096
+            while remaining > 0 {
+                let n = Int(min(Int64(chunkMax), remaining))
+                var pcmData = Data()
+                pcmData.reserveCapacity(n * pcm16FrameSize)
+                var outFrames = 0
+                for _ in 0..<n {
+                    if let limited = limiter.pushStereo(left: 0, right: 0), writtenFrames + Int64(outFrames) < totalFrames {
+                        var l = Int16(max(-32767, min(32767, Int((limited.l * 32767.0).rounded())))).littleEndian
+                        var r = Int16(max(-32767, min(32767, Int((limited.r * 32767.0).rounded())))).littleEndian
+                        withUnsafeBytes(of: &l) { pcmData.append(contentsOf: $0) }
+                        withUnsafeBytes(of: &r) { pcmData.append(contentsOf: $0) }
+                        outFrames += 1
+                    }
+                }
+                if outFrames > 0 { try appendPCM(pcmData, frameCount: outFrames) }
+                inputCursor += Int64(n)
+                remaining -= Int64(n)
             }
+        }
+
+        while let sample = output.copyNextSampleBuffer() {
+            guard let block = CMSampleBufferGetDataBuffer(sample) else { continue }
+            let start = max(0, Int64((CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample)) * Double(sampleRate)).rounded()))
+            if start > inputCursor {
+                try feedSilence(frames: min(start, totalFrames) - inputCursor)
+            }
+            let length = CMBlockBufferGetDataLength(block)
+            var floatData = Data(count: length)
+            let status = floatData.withUnsafeMutableBytes { bytes in
+                CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: bytes.baseAddress!)
+            }
+            guard status == kCMBlockBufferNoErr else { throw StudioError.message("Cannot read rendered audio samples.") }
+            let skipFrames = max(0, inputCursor - start)
+            let availableFrames = Int64(length / floatFrameSize) - skipFrames
+            let frames = max(0, min(totalFrames - inputCursor, availableFrames))
+            if frames > 0 {
+                var pcmData = Data()
+                pcmData.reserveCapacity(Int(frames) * pcm16FrameSize)
+                var outFrames = 0
+                floatData.withUnsafeBytes { raw in
+                    let ptr = raw.bindMemory(to: Float.self).baseAddress!
+                    let baseFrame = Int(skipFrames)
+                    for f in 0..<Int(frames) {
+                        let idx = (baseFrame + f) * channelCount
+                        if let limited = limiter.pushStereo(left: ptr[idx], right: ptr[idx + 1]), writtenFrames + Int64(outFrames) < totalFrames {
+                            var l = Int16(max(-32767, min(32767, Int((limited.l * 32767.0).rounded())))).littleEndian
+                            var r = Int16(max(-32767, min(32767, Int((limited.r * 32767.0).rounded())))).littleEndian
+                            withUnsafeBytes(of: &l) { pcmData.append(contentsOf: $0) }
+                            withUnsafeBytes(of: &r) { pcmData.append(contentsOf: $0) }
+                            outFrames += 1
+                        }
+                    }
+                }
+                if outFrames > 0 { try appendPCM(pcmData, frameCount: outFrames) }
+                inputCursor += frames
+            }
+            progress(min(0.99, Double(writtenFrames) / Double(max(1, totalFrames))))
         }
         if reader.status == .failed {
             writer.cancelWriting()
             throw reader.error ?? StudioError.message("Audio rendering failed.")
+        }
+        if inputCursor < totalFrames {
+            try feedSilence(frames: totalFrames - inputCursor)
+        }
+        // Flush lookahead limiter delay so output duration matches totalFrames with 0-sample latency
+        if writtenFrames < totalFrames {
+            var pcmData = Data()
+            let need = Int(totalFrames - writtenFrames)
+            pcmData.reserveCapacity(need * pcm16FrameSize)
+            var outFrames = 0
+            while outFrames < need {
+                if let limited = limiter.pushStereo(left: 0, right: 0) {
+                    var l = Int16(max(-32767, min(32767, Int((limited.l * 32767.0).rounded())))).littleEndian
+                    var r = Int16(max(-32767, min(32767, Int((limited.r * 32767.0).rounded())))).littleEndian
+                    withUnsafeBytes(of: &l) { pcmData.append(contentsOf: $0) }
+                    withUnsafeBytes(of: &r) { pcmData.append(contentsOf: $0) }
+                    outFrames += 1
+                }
+            }
+            try appendPCM(pcmData, frameCount: outFrames)
         }
         writerInput.markAsFinished()
         let sem = DispatchSemaphore(value: 0)
@@ -2233,6 +2496,7 @@ final class AudioEngine {
     static func exportWAV(composition: AVComposition, audioMix: AVAudioMix? = nil, to url: URL, progress: (Double) -> Void) throws {
         let sampleRate = 48_000
         let channelCount = 2
+        let floatFrameSize = channelCount * 4
         let frameSize = channelCount * 2
         let duration = CMTimeGetSeconds(composition.duration)
         guard duration.isFinite, duration > 0 else { throw StudioError.message("The timeline is empty.") }
@@ -2242,7 +2506,7 @@ final class AudioEngine {
         let reader = try AVAssetReader(asset: composition)
         let output = AVAssetReaderAudioMixOutput(audioTracks: composition.tracks(withMediaType: .audio), audioSettings: [
             AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: sampleRate, AVNumberOfChannelsKey: channelCount,
-            AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true, AVLinearPCMIsBigEndianKey: false,
             AVLinearPCMIsNonInterleaved: false
         ])
         output.audioMix = audioMix
@@ -2254,36 +2518,85 @@ final class AudioEngine {
         let file = try FileHandle(forWritingTo: url)
         defer { try? file.close() }
         try file.seekToEnd()
-        var cursor: Int64 = 0
-        let silence = Data(repeating: 0, count: sampleRate * frameSize)
-        func pad(to target: Int64) throws {
-            while cursor < target {
-                let frames = min(Int64(sampleRate), target - cursor)
-                try file.write(contentsOf: silence.prefix(Int(frames) * frameSize)); cursor += frames
+        var limiter = MasterBusLimiter(sampleRate: Double(sampleRate))
+        var inputCursor: Int64 = 0
+        var writtenFrames: Int64 = 0
+        func feedSilence(frames count: Int64) throws {
+            var remaining = count
+            let chunkMax = 4096
+            while remaining > 0 {
+                let n = Int(min(Int64(chunkMax), remaining))
+                var pcmData = Data()
+                pcmData.reserveCapacity(n * frameSize)
+                for _ in 0..<n {
+                    if let limited = limiter.pushStereo(left: 0, right: 0), writtenFrames < totalFrames {
+                        var l = Int16(max(-32767, min(32767, Int((limited.l * 32767.0).rounded())))).littleEndian
+                        var r = Int16(max(-32767, min(32767, Int((limited.r * 32767.0).rounded())))).littleEndian
+                        withUnsafeBytes(of: &l) { pcmData.append(contentsOf: $0) }
+                        withUnsafeBytes(of: &r) { pcmData.append(contentsOf: $0) }
+                        writtenFrames += 1
+                    }
+                }
+                if !pcmData.isEmpty { try file.write(contentsOf: pcmData) }
+                inputCursor += Int64(n)
+                remaining -= Int64(n)
             }
         }
         while let sample = output.copyNextSampleBuffer() {
             guard let block = CMSampleBufferGetDataBuffer(sample) else { continue }
             let start = max(0, Int64((CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample)) * Double(sampleRate)).rounded()))
-            try pad(to: min(start, totalFrames))
+            if start > inputCursor {
+                try feedSilence(frames: min(start, totalFrames) - inputCursor)
+            }
             let length = CMBlockBufferGetDataLength(block)
-            var data = Data(count: length)
-            let status = data.withUnsafeMutableBytes { bytes in
+            var floatData = Data(count: length)
+            let status = floatData.withUnsafeMutableBytes { bytes in
                 CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: bytes.baseAddress!)
             }
             guard status == kCMBlockBufferNoErr else { throw StudioError.message("Cannot read rendered audio samples.") }
-            let skipFrames = max(0, cursor - start)
-            let availableFrames = Int64(length / frameSize) - skipFrames
-            let frames = max(0, min(totalFrames - cursor, availableFrames))
+            let skipFrames = max(0, inputCursor - start)
+            let availableFrames = Int64(length / floatFrameSize) - skipFrames
+            let frames = max(0, min(totalFrames - inputCursor, availableFrames))
             if frames > 0 {
-                let offset = Int(skipFrames) * frameSize
-                try file.write(contentsOf: data.subdata(in: offset..<(offset + Int(frames) * frameSize)))
-                cursor += frames
+                var pcmData = Data()
+                pcmData.reserveCapacity(Int(frames) * frameSize)
+                floatData.withUnsafeBytes { raw in
+                    let ptr = raw.bindMemory(to: Float.self).baseAddress!
+                    let baseFrame = Int(skipFrames)
+                    for f in 0..<Int(frames) {
+                        let idx = (baseFrame + f) * channelCount
+                        if let limited = limiter.pushStereo(left: ptr[idx], right: ptr[idx + 1]), writtenFrames < totalFrames {
+                            var l = Int16(max(-32767, min(32767, Int((limited.l * 32767.0).rounded())))).littleEndian
+                            var r = Int16(max(-32767, min(32767, Int((limited.r * 32767.0).rounded())))).littleEndian
+                            withUnsafeBytes(of: &l) { pcmData.append(contentsOf: $0) }
+                            withUnsafeBytes(of: &r) { pcmData.append(contentsOf: $0) }
+                            writtenFrames += 1
+                        }
+                    }
+                }
+                if !pcmData.isEmpty { try file.write(contentsOf: pcmData) }
+                inputCursor += frames
             }
-            progress(min(1, Double(cursor) / Double(totalFrames)))
+            progress(min(1, Double(writtenFrames) / Double(max(1, totalFrames))))
         }
         if reader.status == .failed { throw reader.error ?? StudioError.message("Audio rendering failed.") }
-        try pad(to: totalFrames)
+        if inputCursor < totalFrames {
+            try feedSilence(frames: totalFrames - inputCursor)
+        }
+        if writtenFrames < totalFrames {
+            var pcmData = Data()
+            pcmData.reserveCapacity(Int(totalFrames - writtenFrames) * frameSize)
+            while writtenFrames < totalFrames {
+                if let limited = limiter.pushStereo(left: 0, right: 0) {
+                    var l = Int16(max(-32767, min(32767, Int((limited.l * 32767.0).rounded())))).littleEndian
+                    var r = Int16(max(-32767, min(32767, Int((limited.r * 32767.0).rounded())))).littleEndian
+                    withUnsafeBytes(of: &l) { pcmData.append(contentsOf: $0) }
+                    withUnsafeBytes(of: &r) { pcmData.append(contentsOf: $0) }
+                    writtenFrames += 1
+                }
+            }
+            if !pcmData.isEmpty { try file.write(contentsOf: pcmData) }
+        }
         try file.synchronize()
         progress(1)
     }
@@ -2806,7 +3119,6 @@ final class AudioEngine {
         guard abs(lOutL0 - monoRefNormalized) < 0.005, abs(rOutL1 - monoRefNormalized) < 0.005 else {
             throw StudioError.message("Self-test: split-stereo loudness mismatch vs native mono (mono=\(monoRefNormalized), splitL=\(lOutL0), splitR=\(rOutL1)).")
         }
-
         print("Testing unified mixer multi-segment continuity across mono, split-stereo, 44.1kHz WAV, and M4A…")
         let longMonoURL = directory.appendingPathComponent("long-mono-48k.wav")
         let longMonoFrames = sampleRate * 24
@@ -3141,6 +3453,59 @@ final class AudioEngine {
             throw StudioError.message("Self-test: live seek while playing dropped audio or failed to advance clock (peak=\(seekPeak), lastTime=\(String(describing: postSeekTimes.last))).")
         }
 
-        print("PASS: audio import, waveform peaks, reordered clip frequencies, timeline gap, overlapping tracks, audible fade/volume envelopes, seeking within fades, trailing and pure silence, WAV/M4A parity, review playback identity, invalid input rejection, original source protection (direct, symlink, hardlink), 3-speaker non-ripple merged render, track global/local volume mixing & soft limiter, playback speed clock sync, split-stereo L/R channel isolation, unified mixer multi-segment continuity & restart parity, limiter ordering & boost isolation, and live AVAudioEngine playback/seek.")
+        print("Testing overlapping master-bus headroom (zero hard clipping + exact duration + 0-sample onset)…")
+        let hotURL = directory.appendingPathComponent("hot_tone.wav")
+        var hotData = wavHeader(dataSize: UInt32(sampleRate * 1 * 2), sampleRate: UInt32(sampleRate), channels: 1)
+        for frame in 0..<sampleRate {
+            var value = Int16(sin(Double(frame) / Double(sampleRate) * 440.0 * 2 * .pi) * 21_300).littleEndian // ~0.65 peak
+            withUnsafeBytes(of: &value) { hotData.append(contentsOf: $0) }
+        }
+        try hotData.write(to: hotURL)
+        let hotSource = try inspect(url: hotURL)
+        let hotID = hotSource["id"] as! String
+        let sumPayload: [String: Any] = [
+            "sources": [hotSource],
+            "clips": [
+                ["id": "hotA", "sourceId": hotID, "sourceStart": 0.0, "duration": 1.0, "start": 0.0, "track": 0, "gain": 1.0],
+                ["id": "hotB", "sourceId": hotID, "sourceStart": 0.0, "duration": 1.0, "start": 0.0, "track": 1, "gain": 1.0]
+            ]
+        ]
+        // Verify legacy composition WAV export limiter
+        let sumRendered = try render(payload: sumPayload)
+        let sumLegacyWav = directory.appendingPathComponent("sum_limited_legacy.wav")
+        try exportWAV(composition: sumRendered.composition, audioMix: sumRendered.audioMix, to: sumLegacyWav, progress: { _ in })
+        let sumLegacyWavInfo = try inspect(url: sumLegacyWav)
+        let sumLegacyWavPeak = (sumLegacyWavInfo["peaks"] as? [Double])?.max() ?? 0
+        guard abs((sumLegacyWavInfo["duration"] as! Double) - 1.0) < 0.002,
+              sumLegacyWavPeak > 0.75 && sumLegacyWavPeak <= 0.90 else {
+            throw StudioError.message("Self-test: legacy overlapping master-bus WAV limiter failed (dur=\(sumLegacyWavInfo["duration"]!), peak=\(sumLegacyWavPeak)).")
+        }
+        // Verify unified StudioTimelineRenderer production WAV export limiter
+        let sumWav = directory.appendingPathComponent("sum_limited.wav")
+        let sumWavSem = DispatchSemaphore(value: 0)
+        var sumWavErr: Error?
+        export(payload: sumPayload, to: sumWav, format: "wav", progress: { _ in }) { error in sumWavErr = error; sumWavSem.signal() }
+        guard sumWavSem.wait(timeout: .now() + 60) == .success else { throw StudioError.message("Self-test: overlapping master-bus WAV timed out.") }
+        if let sumWavErr { throw sumWavErr }
+        let sumWavInfo = try inspect(url: sumWav)
+        let sumWavPeak = (sumWavInfo["peaks"] as? [Double])?.max() ?? 0
+        guard abs((sumWavInfo["duration"] as! Double) - 1.0) < 0.002,
+              sumWavPeak > 0.75 && sumWavPeak <= 0.90 else {
+            throw StudioError.message("Self-test: overlapping master-bus WAV limiter failed (dur=\(sumWavInfo["duration"]!), peak=\(sumWavPeak)).")
+        }
+        // Verify unified StudioTimelineRenderer production M4A export limiter
+        let sumM4a = directory.appendingPathComponent("sum_limited.m4a")
+        let sumSem = DispatchSemaphore(value: 0)
+        var sumErr: Error?
+        export(payload: sumPayload, to: sumM4a, format: "m4a", progress: { _ in }) { error in sumErr = error; sumSem.signal() }
+        guard sumSem.wait(timeout: .now() + 60) == .success else { throw StudioError.message("Self-test: overlapping master-bus M4A timed out.") }
+        if let sumErr { throw sumErr }
+        let sumM4aInfo = try inspect(url: sumM4a)
+        let sumM4aPeak = (sumM4aInfo["peaks"] as? [Double])?.max() ?? 0
+        guard abs((sumM4aInfo["duration"] as! Double) - 1.0) < 0.05,
+              sumM4aPeak > 0.75 && sumM4aPeak <= 0.94 else {
+            throw StudioError.message("Self-test: overlapping master-bus M4A limiter failed (dur=\(sumM4aInfo["duration"]!), peak=\(sumM4aPeak)).")
+        }
+        print("PASS: audio import, waveform peaks, reordered clip frequencies, timeline gap, overlapping tracks, audible fade/volume envelopes, seeking within fades, trailing and pure silence, WAV/M4A parity, review playback identity, invalid input rejection, original source protection (direct, symlink, hardlink), 3-speaker non-ripple merged render, track global/local volume mixing & soft limiter, overlapping master-bus lookahead limiter, playback speed clock sync, split-stereo L/R channel isolation, unified mixer multi-segment continuity & restart parity, limiter ordering & boost isolation, and live AVAudioEngine playback/seek.")
     }
 }
