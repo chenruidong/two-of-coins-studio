@@ -838,7 +838,7 @@ test('v4.0.0: major version bumped to 4.0.0 across all release files and Chinese
     'Sources/TwoOfCoinsStudioiPad/StudioiPadViewController.swift'
   ]) {
     const content = fs.readFileSync(path.join(root, rel), 'utf8');
-    assert.match(content, /4\.0\.\d+/, `${rel} should be 4.0.x`);
+    assert.match(content, /4\.\d+\.\d+/, `${rel} should be 4.x.x`);
   }
 
   assert.match(css, /\.lane\.combined-lane/);

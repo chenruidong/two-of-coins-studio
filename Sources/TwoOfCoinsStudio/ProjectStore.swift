@@ -4,7 +4,7 @@ import Foundation
 /// ~/two-of-coins-studio/projects/<project_slug>/ without copying raw audio files.
 enum ProjectStore {
     static let schemaVersion = "3.1.0"
-    static let studioVersion = "4.0.4"
+    static let studioVersion = "4.1.0"
 
     struct SaveOptions {
         var canonicalSourcesById: [String: [String: Any]] = [:]

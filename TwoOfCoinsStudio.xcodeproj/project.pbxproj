@@ -274,7 +274,7 @@
 					"$(inherited)",
 					"$(PROJECT_DIR)/.build/tinyasr/ios-sim",
 				);
-				MARKETING_VERSION = 4.0.4;
+				MARKETING_VERSION = 4.1.0;
 				OTHER_LDFLAGS = (
 					"-ltinyasr_bridge",
 					"-lz",
@@ -323,7 +323,7 @@
 					"$(inherited)",
 					"$(PROJECT_DIR)/.build/tinyasr/ios-sim",
 				);
-				MARKETING_VERSION = 4.0.4;
+				MARKETING_VERSION = 4.1.0;
 				OTHER_LDFLAGS = (
 					"-ltinyasr_bridge",
 					"-lz",
