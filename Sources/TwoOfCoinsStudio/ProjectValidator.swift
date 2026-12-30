@@ -315,6 +315,24 @@ enum ProjectValidator {
                     src.removeValue(forKey: "processedPeaks")
                     src["processedPeaksU16"] = b64
                 }
+                if src["speechProbsU8"] == nil {
+                    if let vadData = src["speechProbs"] as? Data, !vadData.isEmpty {
+                        src.removeValue(forKey: "speechProbs")
+                        src["speechProbsU8"] = vadData.base64EncodedString()
+                    } else if let vadNums = src["speechProbs"] as? [NSNumber], !vadNums.isEmpty {
+                        var bytes = Data(count: vadNums.count)
+                        bytes.withUnsafeMutableBytes { outBuf in
+                            guard let dst = outBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+                            for k in 0..<vadNums.count {
+                                let v = vadNums[k].doubleValue
+                                let c = v.isFinite ? max(0.0, min(1.0, v)) : 0.0
+                                dst[k] = UInt8(c * 255.0 + 0.5)
+                            }
+                        }
+                        src.removeValue(forKey: "speechProbs")
+                        src["speechProbsU8"] = bytes.base64EncodedString()
+                    }
+                }
                 sources[i] = src
             }
             project["sources"] = sources

@@ -7,20 +7,24 @@ let displayLanguage='en',languageChanging=false;
 let copiedClip=null,activeTrack=0,activeLaneKey='0',selectedReviewId=null,sidebarMode='transcript',previewPlayback=null,activePlaybackId=null;
 let renderedTracksSignature='single',renderedLabelsSignature='',speakerFilter='all',msDraft={speakers:[],reference:null,music:[],method:'clap',clapWindow:600,results:null,trimPreRoll:false};
 let pendingDeleteTrackId=null,addTrackDraft={type:'voice',name:'',nameEdited:false,source:null,reference:null};
-let pendingSopImport=null,pendingSopAfterModelInstall=null;
+let pendingSopImport=null,pendingSopAfterModelInstall=null,pendingReplaceDrafts=false;
 const COLLAPSED_LANE_HEIGHT=40,COMBINED_CAPTION_ROW_HEIGHT=36,COMBINED_WAVE_HEIGHT=64,SNAP_THRESHOLD_PX=10,DEFAULT_ZOOM_PRESET_SEC=10;
 let monitorState=new Map();
 let collapsedTracks=new Set();
 let selectedTracks=new Set(),trackMenuTarget=null;
 let transcriptHidden=false,libraryHidden=false,cursorSnap=true,segmentMagnet=true,zoomPresetSeconds=DEFAULT_ZOOM_PRESET_SEC,zoomPresetFlashTimer=null,sourceMenuId=null,segmentMenuClipId=null,segmentMenuClipIds=[],pendingLaneClick=null;
 let projectDir=null,localVol=null,autoSaveTimer=null,pendingHistoryEntry=null,lastSyncDetails=null,recentProjects=[],lastSavedAt='',syncingHScroll=false,clipGainSnapshot=null,missingSourceIds=new Set(),autoSaveErrorNotified=false;
-let appPlatform='macOS',appDeviceName='',appCapabilities={transcription:true,cloudSync:true,localAudioVault:false,exportSourceCopies:false};
+let appPlatform='macOS',appDeviceName='',appCapabilities={transcription:true,transcriptionMode:'full',speechDetection:false,recording:false,cloudSync:true,localAudioVault:false,exportSourceCopies:false};
 let cloudRootInfo=null,isCloudProject=false,currentCloudSync=null,currentProjectKey='',currentLocalMedia=null,cloudConflicts=[],pendingCloudUpdate=null;
+let recordingState={active:false,paused:false,elapsed:0,level:0,peak:0,inputName:''};
 let ipadTouchMode='pan',touchHoldSelectTimer=null,touchLongPressTimer=null,touchLongPressFired=false,pinchState=null,touchPanMomentumRaf=null;
 const TOUCH_HOLD_SELECT_MS=240,TOUCH_CONTEXT_MENU_MS=780,TOUCH_PAN_SLOP_PX=10;
 let spaciousLayoutState={active:false,bonusByKey:new Map()};
 function isIPad(){return appPlatform==='iPadOS';}
 function canTranscribe(){return appCapabilities.transcription!==false;}
+function isDraftTranscriptionPlatform(){return appCapabilities.transcriptionMode==='draft'||(isIPad()&&canTranscribe());}
+function canDetectSpeech(){return isNative&&appCapabilities.speechDetection===true;}
+function canRecord(){return isNative&&appCapabilities.recording===true;}
 function triggerHaptic(style='light'){if(isNative&&isIPad())native('haptic',{style}).catch(()=>{});}
 let requestId=0,pending=new Map(),toastTimer,renderQueued=false,playbackEpoch=0,playPending=false,wantsPlayback=false,transcriptRevision=0;
 function native(action,payload={}) {if(!isNative)return Promise.reject(Error(L('Open the macOS app to use audio, transcription, and project files.')));return new Promise((resolve,reject)=>{const id=String(++requestId);pending.set(id,{resolve,reject});window.webkit.messageHandlers.studio.postMessage({id,action,payload});});}
@@ -60,6 +64,7 @@ window.nativeEvent=(name,data)=>{
     if(data.command==='toggleLanguage'){toggleLanguage();return;}
   }
   if(name==='projectOpened')loadProject(data);
+  if(name==='recordingStatus')handleRecordingStatusEvent(data);
   if(name==='cloudSyncUpdate')handleRemoteCloudSyncUpdate(data);
   if(name==='cloudSyncConflict'){
     cloudConflicts=Array.isArray(data?.conflicts)?data.conflicts:[];
@@ -71,7 +76,7 @@ window.nativeEvent=(name,data)=>{
     if(isCloudProject&&projectDir)native('checkCloudUpdates',{sources:project.sources}).catch(()=>{});
   }
   if(name==='error')fail(Error(data.message||L('Could not open project.')));
-  if(['transcriptionProgress','modelProgress','importProgress','exportProgress','syncProgress','preprocessProgress'].includes(name)){
+  if(['transcriptionProgress','modelProgress','importProgress','exportProgress','syncProgress','preprocessProgress','speechDetectProgress'].includes(name)){
     $('progressValue').value=data.progress??data.fraction??0;
     const defaultWorking=isIPad()?'Working locally on your iPad…':'Working locally on your Mac…';
     const detail=data.message||data.detail||data.name||((data.progress!=null)?Math.round(data.progress*100)+'%':defaultWorking);
@@ -139,6 +144,58 @@ function rememberSavedMedia(current,directory,{excludePeaksIds=null,excludeWords
 function normalizePeaksForSave(peaks){
   return ArrayBuffer.isView(peaks)?Array.from(peaks):peaks;
 }
+const B64_CHARS='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+function decodeBase64Bytes(b64){
+  if(typeof b64!=='string'||!b64)return null;
+  if(typeof atob==='function'){
+    const bin=atob(b64),out=new Uint8Array(bin.length);
+    for(let i=0;i<bin.length;i++)out[i]=bin.charCodeAt(i);
+    return out;
+  }
+  const clean=b64.replace(/[^A-Za-z0-9+/=]/g,'');
+  const bytes=[];
+  for(let i=0;i<clean.length;i+=4){
+    const a=B64_CHARS.indexOf(clean[i]),b=B64_CHARS.indexOf(clean[i+1]);
+    const c=clean[i+2]==='='?-1:B64_CHARS.indexOf(clean[i+2]);
+    const d=clean[i+3]==='='?-1:B64_CHARS.indexOf(clean[i+3]);
+    if(a<0||b<0)break;
+    bytes.push((a<<2)|(b>>4));
+    if(c>=0){bytes.push(((b&15)<<4)|(c>>2));if(d>=0)bytes.push(((c&3)<<6)|d);}
+  }
+  return new Uint8Array(bytes);
+}
+function encodeBytesBase64(bytes){
+  if(!bytes||!bytes.length)return '';
+  if(typeof btoa==='function'){
+    let bin='';
+    for(let i=0;i<bytes.length;i+=8192){
+      bin+=String.fromCharCode.apply(null,bytes.subarray(i,Math.min(bytes.length,i+8192)));
+    }
+    return btoa(bin);
+  }
+  let out='';
+  for(let i=0;i<bytes.length;i+=3){
+    const b0=bytes[i],b1=i+1<bytes.length?bytes[i+1]:0,b2=i+2<bytes.length?bytes[i+2]:0;
+    out+=B64_CHARS[b0>>2]+B64_CHARS[((b0&3)<<4)|(b1>>4)]+(i+1<bytes.length?B64_CHARS[((b1&15)<<2)|(b2>>6)]:'=')+(i+2<bytes.length?B64_CHARS[b2&63]:'=');
+  }
+  return out;
+}
+function decodeProbsU8(b64){
+  const bytes=decodeBase64Bytes(b64);
+  if(!bytes||!bytes.length)return null;
+  const out=new Float32Array(bytes.length);
+  for(let i=0;i<bytes.length;i++)out[i]=bytes[i]/255;
+  return out;
+}
+function encodeProbsU8(probs){
+  if(!probs||!probs.length)return '';
+  const bytes=new Uint8Array(probs.length);
+  for(let i=0;i<probs.length;i++){
+    const v=Number(probs[i]);
+    bytes[i]=Number.isFinite(v)?Math.max(0,Math.min(255,Math.round(v*255))):0;
+  }
+  return encodeBytesBase64(bytes);
+}
 function serializableProjectPayload(current,{omitCachedPeaks=false,omitCachedWords=false}={}){
   const hasCache=(omitCachedPeaks||omitCachedWords)&&projectDir&&savedMedia?.directory===projectDir;
   let changed=false;
@@ -148,11 +205,20 @@ function serializableProjectPayload(current,{omitCachedPeaks=false,omitCachedWor
     const dropPeaks=Boolean(omitCachedPeaks&&rec?.peaksCached&&prev&&
       prev.path===source.path&&prev.peaks===source.peaks&&
       prev.processedPath===source.processedPath&&prev.processedPeaks===source.processedPeaks);
+    const dropVad=Boolean(omitCachedPeaks&&rec?.peaksCached&&prev&&
+      prev.path===source.path&&prev.speechProbs===source.speechProbs&&
+      prev.speechProbHop===source.speechProbHop);
     const dropWords=Boolean(omitCachedWords&&rec?.wordsCached&&prev&&
-      prev.words===source.words&&prev.transcriptionModel===source.transcriptionModel);
+      prev.words===source.words&&
+      prev.transcriptionModel===source.transcriptionModel&&
+      prev.transcriptionEngine===source.transcriptionEngine&&
+      prev.transcriptionQuality===source.transcriptionQuality&&
+      prev.transcriptionLanguage===source.transcriptionLanguage);
     const needPeaks=!dropPeaks&&ArrayBuffer.isView(source.peaks);
     const needProc=!dropPeaks&&ArrayBuffer.isView(source.processedPeaks);
-    if(!dropPeaks&&!dropWords&&!needPeaks&&!needProc)return source;
+    const hasVad=Boolean(source.speechProbs&&source.speechProbs.length);
+    const needVadEncode=!dropVad&&hasVad;
+    if(!dropPeaks&&!dropVad&&!dropWords&&!needPeaks&&!needProc&&!needVadEncode)return source;
     changed=true;
     const next={...source};
     if(dropPeaks){delete next.peaks;delete next.processedPeaks;}
@@ -160,14 +226,19 @@ function serializableProjectPayload(current,{omitCachedPeaks=false,omitCachedWor
       if(needPeaks)next.peaks=normalizePeaksForSave(source.peaks);
       if(needProc)next.processedPeaks=normalizePeaksForSave(source.processedPeaks);
     }
+    if(dropVad){delete next.speechProbs;delete next.speechProbsU8;}
+    else if(needVadEncode){
+      next.speechProbsU8=encodeProbsU8(source.speechProbs);
+      delete next.speechProbs;
+    }
     if(dropWords)delete next.words;
     return next;
   });
   return changed?{...current,sources}:current;
 }
 function autoSavePayload(current,entry,force){
-  const omitCachedPeaks=!force&&entry?.action!=='preprocess'&&entry?.action!=='magic_edit';
-  const omitCachedWords=!force&&!['transcribe','magic_edit','lock_words','unlock_words'].includes(entry?.action);
+  const omitCachedPeaks=!force&&!['preprocess','magic_edit','detect_speech','remove_silence','remove_silence_in_place'].includes(entry?.action);
+  const omitCachedWords=!force&&!['transcribe','replace_draft_transcript','magic_edit','lock_words','unlock_words'].includes(entry?.action);
   return serializableProjectPayload(current,{omitCachedPeaks,omitCachedWords});
 }
 async function flushAutoSave(forceTranscripts=false){
@@ -179,7 +250,7 @@ async function flushAutoSave(forceTranscripts=false){
   try{
     const current=project,epoch=++saveEpoch;
     const payload=autoSavePayload(current,entry,forceTranscripts);
-    if(payload.sources.some(s=>s.peaks!==undefined||s.processedPeaks!==undefined||s.words!==undefined)){
+    if(payload.sources.some(s=>s.peaks!==undefined||s.processedPeaks!==undefined||s.speechProbsU8!==undefined||s.speechProbs!==undefined||s.words!==undefined)){
       savedMedia=null;
     }
     const res=await native('autoSaveProject',{project:payload,uiState:currentUiState(),historyEntry:entry,syncDetails:syncDet,forceWriteTranscripts:forceTranscripts});
@@ -394,8 +465,99 @@ function sopSummaryText(sources,plan){
   }
   return L(`Single mono recording imported (${sources[0].name}).`);
 }
+function selectedSilenceMode(selectId){
+  const raw=$(selectId)?.value;
+  if(raw==='amplitude')return 'amplitude';
+  if(canDetectSpeech())return 'speech';
+  return 'auto';
+}
+function syncSilenceModeUI(){
+  const vadAvail=canDetectSpeech();
+  for(const [selId,fieldId] of [['silenceInPlaceMode','silenceInPlaceThresholdField'],['silenceMode','silenceThresholdField']]){
+    const sel=$(selId),field=$(fieldId);
+    const mode=selectedSilenceMode(selId);
+    if(sel&&!sel.value)sel.value=vadAvail?'speech':'amplitude';
+    const hideThreshold=vadAvail&&mode==='speech';
+    if(field){
+      field.hidden=hideThreshold;
+      field.parentElement?.classList?.toggle?.('single-field',hideThreshold);
+    }
+  }
+}
+function silenceTargetSources(inPlace){
+  const trackIds=inPlace?C.inPlaceSilenceTrackIds(project):(C.isSingleTrackProject(project)?[project.clips[0].track]:[]);
+  if(!trackIds.length)return [];
+  const trackSet=new Set(trackIds);
+  const srcIds=new Set();
+  for(const c of (project.clips||[])){
+    if(c&&c.kind!=='silence'&&trackSet.has(c.track)&&c.sourceId)srcIds.add(c.sourceId);
+  }
+  return project.sources.filter(s=>srcIds.has(s.id));
+}
+async function ensureSpeechProbsForSources(sources){
+  if(!canDetectSpeech()||!Array.isArray(sources)||!sources.length)return false;
+  const seen=new Set();
+  const need=sources.filter(s=>{
+    if(!s||seen.has(s.id))return false;
+    seen.add(s.id);
+    return !(s.speechProbs&&s.speechProbs.length)&&Boolean(s.path)&&!missingSourceIds.has(s.id);
+  });
+  if(!need.length)return sources.some(s=>s?.speechProbs?.length>0);
+  try{
+    const res=await native('detectSpeech',{
+      sources:need.map(s=>({
+        id:s.id,name:s.name,path:s.path,
+        ...(Number.isInteger(s.channelIndex)?{channelIndex:s.channelIndex}:{})
+      }))
+    });
+    const list=Array.isArray(res?.results)?res.results:[];
+    if(!list.length)return sources.some(s=>s?.speechProbs?.length>0);
+    const byId=new Map();
+    for(const item of list){
+      if(!item?.sourceId)continue;
+      const probs=item.speechProbsU8
+        ?decodeProbsU8(item.speechProbsU8)
+        :(Array.isArray(item.speechProbs)?Float32Array.from(item.speechProbs):null);
+      if(probs&&probs.length){
+        byId.set(item.sourceId,{speechProbs:probs,speechProbHop:Number(item.speechProbHop)||0.032});
+      }
+    }
+    if(byId.size){
+      project={
+        ...project,
+        sources:project.sources.map(src=>{
+          const upd=byId.get(src.id);
+          return upd?{...src,...upd}:src;
+        })
+      };
+      return true;
+    }
+  }catch(_e){
+    // Fall back gracefully to waveform amplitude silence detection if VAD is unavailable
+  }
+  return sources.some(s=>project.sources.find(src=>src.id===s.id)?.speechProbs?.length>0);
+}
+function applyTranscriptResultToSource(s,r){
+  const rawWords=(r.words||[]).map((w,idx)=>({...w,id:w.id||String(idx)}));
+  const finalWords=(Array.isArray(s.words)&&s.words.length)?C.transferWordLocks(s.words,rawWords):rawWords;
+  const model=r.model||s.transcriptionModel;
+  const engine=r.engine||(String(model||'').startsWith('tinyasr-')?'tinyasr':'whisper');
+  const quality=r.quality||(engine==='tinyasr'?'draft':'full');
+  const updated={
+    ...s,
+    words:finalWords,
+    transcriptionModel:model,
+    transcriptionEngine:engine,
+    transcriptionQuality:quality,
+    ...(r.language?{transcriptionLanguage:r.language}:{})
+  };
+  C.prepareTranscript(updated.words);
+  return updated;
+}
 function sopStepDescriptions(plan){
   const canTrans=canTranscribe();
+  const draftMode=canTrans&&isDraftTranscriptionPlatform();
+  const vadMode=canDetectSpeech();
   const step1Detail=plan.kind==='stereo'
     ?L('Split stereo into aligned Left & Right tracks (already synced)')
     :plan.kind==='multi'
@@ -405,13 +567,22 @@ function sopStepDescriptions(plan){
           ?L('Auto-detect Zoom reference; use Zoom sync if present, else clap sync')
           :L('Align tracks using simultaneous clap sync'))
       :L('Single mono track (no sync needed)');
+  const step3Detail=plan.removeSilenceMode==='in-place'
+    ?(vadMode?L('Cut non-speech silences in place across speaker tracks (Speech AI)'):L('Cut quiet silences in place across speaker tracks'))
+    :(vadMode?L('Shorten non-speech silences on the voice track (Speech AI)'):L('Shorten quiet silences on the voice track'));
+  const step5Detail=!canTrans
+    ?L('Unavailable on iPad (transcribe on Mac)')
+    :(draftMode?L('Generate offline draft transcript on iPad (replaceable on Mac)'):L('Transcribe speaker audio locally'));
+  const step6Detail=!canTrans
+    ?L('Runs after transcription on Mac')
+    :(draftMode?L('Skipped for draft transcripts (run on Mac with Whisper)'):L('Verify timing and reversibly mute high-confidence fillers (um, uh, 呃, 嗯…)'));
   return [
     {title:L('Auto-sync'),detail:step1Detail,skipped:plan.kind==='mono'},
     {title:L('Suppress mic bleed'),detail:plan.suppressBleed?L('Clean Left & Right channels by suppressing secondary mic bleed'):L('Stereo input only (skipped)'),skipped:!plan.suppressBleed},
-    {title:L('Remove silence in place'),detail:plan.removeSilenceMode==='in-place'?L('Cut quiet silences in place across speaker tracks'):L('Shorten quiet silences on the voice track'),skipped:false},
+    {title:L('Remove silence in place'),detail:step3Detail,skipped:false},
     {title:L('Collapse dead air'),detail:plan.collapseDeadAir?L('Close edit-created gaps where all speakers are silent'):L('Multi-track only (skipped)'),skipped:!plan.collapseDeadAir},
-    {title:L('Start transcription'),detail:canTrans?L('Transcribe speaker audio locally'):L('Unavailable on iPad (transcribe on Mac)'),skipped:!canTrans},
-    {title:L('Mute high-confidence filler words'),detail:canTrans?L('Verify timing and reversibly mute high-confidence fillers (um, uh, 呃, 嗯…)'):L('Runs after transcription on Mac'),skipped:!canTrans}
+    {title:L('Start transcription'),detail:step5Detail,skipped:!canTrans},
+    {title:L('Mute high-confidence filler words'),detail:step6Detail,skipped:!canTrans||draftMode}
   ];
 }
 function updateSopSetupModeUI(){
@@ -475,7 +646,7 @@ async function runInitialSopTranscribeAndMute({modelOverride=null,summaryParts=[
     :project.sources.slice();
   const seenIds=new Set();
   const queue=rawQueue.filter(s=>{if(!s||s.words?.length||seenIds.has(s.id))return false;seenIds.add(s.id);return true;});
-  let transcribedCount=0;
+  let transcribedCount=0,draftCount=0;
   for(let i=0;i<queue.length;i++){
     const s=project.sources.find(src=>src.id===queue[i].id)||queue[i];
     if(!s)continue;
@@ -491,12 +662,12 @@ async function runInitialSopTranscribeAndMute({modelOverride=null,summaryParts=[
       });
       const result=r.words||[];
       if(result.length){
-        const updated={...s,words:result.map((w,idx)=>({...w,id:w.id||String(idx)})),transcriptionModel:r.model};
-        C.prepareTranscript(updated.words);
-        checkpoint('transcribe','Transcribed '+s.name,{sourceId:s.id,model:r.model,words:result.length});
+        const updated=applyTranscriptResultToSource(s,r);
+        checkpoint('transcribe','Transcribed '+s.name,{sourceId:s.id,model:updated.transcriptionModel,engine:updated.transcriptionEngine,quality:updated.transcriptionQuality,words:result.length});
         project={...project,sources:project.sources.map(src=>src.id===s.id?updated:src)};
         changed(true);
         transcribedCount++;
+        if(C.isDraftTranscript(updated))draftCount++;
       }
     }catch(e){
       finished();
@@ -509,10 +680,20 @@ async function runInitialSopTranscribeAndMute({modelOverride=null,summaryParts=[
     }finally{finished();}
   }
   if(transcribedCount>0){
-    summaryParts.push(transcribedCount===1?L('1 track transcribed'):L(`${transcribedCount} tracks transcribed`));
+    if(draftCount===transcribedCount){
+      summaryParts.push(transcribedCount===1?L('1 draft track transcribed'):L(`${transcribedCount} draft tracks transcribed`));
+    }else{
+      summaryParts.push(transcribedCount===1?L('1 track transcribed'):L(`${transcribedCount} tracks transcribed`));
+    }
   }
 
-  // Step 6: Mute high-confidence filler words (verified via cutActivity)
+  // Step 6: Mute high-confidence filler words (skipped on iPad draft transcripts since TinyASR strips fillers)
+  if(isDraftTranscriptionPlatform()||(transcribedCount>0&&draftCount===transcribedCount)){
+    toast(summaryParts.length
+      ?L(`Initial setup complete (${summaryParts.join(' · ')}). Open on Mac to replace with Whisper and mute fillers.`)
+      :L('Initial setup complete. Open on Mac to replace with Whisper and mute fillers.'));
+    return;
+  }
   indexTimeline();
   const rawMatches=[];
   const clipIndices=orderedClipsWithWords();
@@ -644,25 +825,35 @@ async function runInitialImportSop(sources,plan){
     // Step 3: Remove silence in place (or single-track silence removal for mono)
     if(plan.removeSilenceMode==='in-place'&&C.canRemoveSilenceInPlace(project)){
       ui($('progressTitle'),L('Initial setup (3/6): Removing silence in place…'));
-      ui($('progressDetail'),L('Cutting quiet silences on each speaker track…'));
       const rawDb=Number($('silenceInPlaceThresholdDb')?.value),rawGap=Number($('silenceInPlaceKeepGap')?.value);
       const thresholdDb=Number.isFinite(rawDb)&&rawDb>=-80&&rawDb<=-5?rawDb:-40;
       const keepGap=Number.isFinite(rawGap)&&rawGap>=0&&rawGap<=10?rawGap:0.35;
-      const silRes=C.removeSilencesInPlace(project,{thresholdDb,keepGap});
+      const mode=selectedSilenceMode('silenceInPlaceMode');
+      if(mode!=='amplitude'&&canDetectSpeech()){
+        ui($('progressDetail'),L('Detecting speech with Silero VAD…'));
+        await ensureSpeechProbsForSources(silenceTargetSources(true));
+      }
+      ui($('progressDetail'),L('Cutting quiet silences on each speaker track…'));
+      const silRes=C.removeSilencesInPlace(project,{thresholdDb,keepGap,mode});
       if(silRes.count>0){
-        checkpoint('remove_silence_in_place',`Initial setup: Removed ${silRes.count} silences in place (${silRes.removedSeconds.toFixed(1)}s)`,{count:silRes.count,seconds:silRes.removedSeconds,thresholdDb,keepGap});
+        checkpoint('remove_silence_in_place',`Initial setup: Removed ${silRes.count} silences in place (${silRes.removedSeconds.toFixed(1)}s)`,{count:silRes.count,seconds:silRes.removedSeconds,thresholdDb,keepGap,mode,usedSpeechDetection:silRes.usedSpeechDetection});
         project=silRes.project;changed(true);
         summaryParts.push(L(`${silRes.count} silences cut`));
       }
     }else if(plan.removeSilenceMode==='single'&&C.isSingleTrackProject(project)){
       ui($('progressTitle'),L('Initial setup (3/6): Removing silence…'));
-      ui($('progressDetail'),L('Shortening quiet silences…'));
       const rawDb=Number($('silenceThresholdDb')?.value),rawGap=Number($('silenceKeepGap')?.value);
       const thresholdDb=Number.isFinite(rawDb)&&rawDb>=-80&&rawDb<=-5?rawDb:-40;
       const keepGap=Number.isFinite(rawGap)&&rawGap>=0&&rawGap<=10?rawGap:0.35;
-      const silRes=C.removeSingleTrackSilences(project,{thresholdDb,keepGap});
+      const mode=selectedSilenceMode('silenceMode');
+      if(mode!=='amplitude'&&canDetectSpeech()){
+        ui($('progressDetail'),L('Detecting speech with Silero VAD…'));
+        await ensureSpeechProbsForSources(silenceTargetSources(false));
+      }
+      ui($('progressDetail'),L('Shortening quiet silences…'));
+      const silRes=C.removeSingleTrackSilences(project,{thresholdDb,keepGap,mode});
       if(silRes.count>0){
-        checkpoint('remove_silence',`Initial setup: Removed ${silRes.count} silences (${silRes.removedSeconds.toFixed(1)}s)`,{count:silRes.count,seconds:silRes.removedSeconds,thresholdDb,keepGap});
+        checkpoint('remove_silence',`Initial setup: Removed ${silRes.count} silences (${silRes.removedSeconds.toFixed(1)}s)`,{count:silRes.count,seconds:silRes.removedSeconds,thresholdDb,keepGap,mode,usedSpeechDetection:silRes.usedSpeechDetection});
         project=silRes.project;changed(true);
         summaryParts.push(L(`${silRes.count} silences cut`));
       }
@@ -692,7 +883,7 @@ async function runInitialImportSop(sources,plan){
   await runInitialSopTranscribeAndMute({summaryParts});
 }
 async function importAudio(){
-  if(busy||arrangementBlocked())return;
+  if(busy||recordingState.active||arrangementBlocked())return;
   const isFirstImport=!project.sources.length&&!project.clips.length;
   work('Importing audio');
   let importedSources=null;
@@ -707,6 +898,135 @@ async function importAudio(){
   }catch(e){fail(e);}finally{finished();}
   if(importedSources&&isFirstImport){
     openSopSetupDialog(importedSources);
+  }
+}
+function fmtRecTime(seconds){
+  const s=Math.max(0,Number(seconds)||0);
+  const mins=Math.floor(s/60);
+  const secs=Math.floor(s%60);
+  const tenths=Math.floor((s*10)%10);
+  return `${String(mins).padStart(2,'0')}:${String(secs).padStart(2,'0')}.${tenths}`;
+}
+function handleRecordingStatusEvent(data){
+  if(!data)return;
+  const st=data.state||'idle';
+  const wasActive=recordingState.active;
+  const active=st==='recording'||st==='paused';
+  recordingState={
+    active,
+    paused:st==='paused',
+    elapsed:Number.isFinite(Number(data.elapsed))?Number(data.elapsed):0,
+    level:Number.isFinite(Number(data.level))?Math.max(0,Math.min(1,Number(data.level))):0,
+    peak:Number.isFinite(Number(data.peak))?Math.max(0,Math.min(1,Number(data.peak))):0,
+    inputName:typeof data.inputName==='string'?data.inputName:recordingState.inputName
+  };
+  renderRecordingBar();
+  renderIPadToolbar();
+  if(wasActive!==active)renderControls();
+}
+function renderRecordingBar(){
+  const bar=$('recordingBar');
+  if(!bar)return;
+  bar.hidden=!recordingState.active;
+  if(!recordingState.active)return;
+  if($('recordingDot'))$('recordingDot').classList?.toggle?.('paused',recordingState.paused);
+  if($('recordingStateLabel'))ui($('recordingStateLabel'),recordingState.paused?'Paused':'Recording');
+  if($('recordingTimer'))$('recordingTimer').textContent=fmtRecTime(recordingState.elapsed);
+  if($('recordingInputName'))$('recordingInputName').textContent=recordingState.inputName||'';
+  if($('recordingMeterFill'))$('recordingMeterFill').style.width=`${Math.round(recordingState.level*100)}%`;
+  if($('recordingPauseBtn')){
+    ui($('recordingPauseBtn'),recordingState.paused?'Resume':'Pause');
+    $('recordingPauseBtn').disabled=busy;
+  }
+  if($('recordingCancelBtn'))$('recordingCancelBtn').disabled=busy;
+  if($('recordingStopBtn'))$('recordingStopBtn').disabled=busy;
+}
+async function addRecordedSourceToProject(source){
+  await ensureProjectDirForSources();
+  checkpoint('record_audio','Recorded '+source.name,{sourceId:source.id,name:source.name,duration:source.duration});
+  activeSource=source.id;
+  const library=project.sources.concat([source]);
+  if(C.isSyncLocked(project)){
+    project={...project,sources:library};
+    changed(true);
+    return;
+  }
+  const tracks=tracksList();
+  let voice=tracks.find(t=>t.role==='speaker');
+  if(!voice){
+    voice={id:C.nextTrackId(tracks),name:'Voice',role:'speaker',color:C.DEFAULT_COLORS[0],muted:false,solo:false,gain:1,includeInExport:true};
+    project={...project,tracks:[voice,...tracks]};
+    renderedTracksSignature='';renderedLabelsSignature='';
+  }
+  const clips=project.clips.slice();
+  const start=clips.reduce((end,c)=>c.track===voice.id?Math.max(end,c.start+c.duration):end,0);
+  clips.push({id:C.uid(),sourceId:source.id,sourceStart:0,duration:source.duration,start,track:voice.id});
+  project={...project,sources:library,clips};
+  activeTrack=voice.id;
+  activeLaneKey=laneKeyForTrack(voice.id);
+  setFitScale();
+  changed(true);
+}
+async function startIPadRecording(){
+  if(busy||recordingState.active||!canRecord()||arrangementBlocked())return;
+  stop();
+  triggerHaptic('medium');
+  try{
+    const res=await native('startRecording',{projectName:project.name});
+    handleRecordingStatusEvent(res||{state:'recording',elapsed:0,level:0,peak:0});
+  }catch(e){
+    fail(e,true);
+  }
+}
+async function togglePauseIPadRecording(){
+  if(busy||!recordingState.active)return;
+  triggerHaptic('light');
+  try{
+    const res=await native(recordingState.paused?'resumeRecording':'pauseRecording');
+    handleRecordingStatusEvent(res||{state:recordingState.paused?'recording':'paused',elapsed:recordingState.elapsed,level:0,peak:0,inputName:recordingState.inputName});
+  }catch(e){
+    fail(e,true);
+  }
+}
+async function cancelIPadRecording(){
+  if(busy||!recordingState.active)return;
+  triggerHaptic('light');
+  try{
+    await native('cancelRecording');
+  }catch(e){
+    fail(e);
+  }
+  recordingState={active:false,paused:false,elapsed:0,level:0,peak:0,inputName:''};
+  renderRecordingBar();
+  renderControls();
+  renderIPadToolbar();
+  toast('Recording discarded.');
+}
+async function stopIPadRecording(){
+  if(busy||!recordingState.active)return;
+  triggerHaptic('medium');
+  recordingState={active:false,paused:false,elapsed:0,level:0,peak:0,inputName:''};
+  renderRecordingBar();
+  work('Saving recording…');
+  let recordedSource=null;
+  try{
+    const r=await native('stopRecording');
+    if(r?.projectKey&&!currentProjectKey)currentProjectKey=r.projectKey;
+    recordedSource=r?.source||null;
+    if(recordedSource){
+      await addRecordedSourceToProject(recordedSource);
+    }
+  }catch(e){
+    fail(e,true);
+  }finally{
+    finished();
+  }
+  if(!recordedSource)return;
+  if(canTranscribe()){
+    if(transcriptHidden)setTranscriptHidden(false);
+    await transcribe(recordedSource.id);
+  }else{
+    toast('Recording saved to timeline.');
   }
 }
 function musicStartFor(trackId,duration,preferred=time){
@@ -1175,11 +1495,20 @@ function renderControls(selectionUpdate=false){
   $('removeSilenceBtn').disabled=busy||reviewing||!singleTrack;
   $('reviewSelection').disabled=busy||!hasSelection;
   $('applyPosition').disabled=busy||reviewing||selectedClipSynced;
-  for(const id of ['applyEffects','import','importMusic','emptyImport','multiSpeakerSetup','emptyMultiSpeaker','addTrack'])$(id).disabled=busy||reviewing;
-  for(const el of document.querySelectorAll('[data-delete-track]'))el.disabled=busy||reviewing;
-  $('play').disabled=busy||(!project.clips.length&&!previewPlayback);
-  $('modelManage').disabled=busy||!canTranscribe();
-  if($('transcribe'))$('transcribe').disabled=busy||!project.sources.length||!canTranscribe();
+  const recActive=recordingState.active;
+  const showRecord=canRecord();
+  if($('recordAudioBtn')){$('recordAudioBtn').hidden=!showRecord;$('recordAudioBtn').disabled=busy||reviewing||recActive;}
+  if($('emptyRecord')){$('emptyRecord').hidden=!showRecord;$('emptyRecord').disabled=busy||reviewing||recActive;}
+  if($('ipadRecordBtn'))$('ipadRecordBtn').hidden=!showRecord;
+  for(const id of ['applyEffects','import','importMusic','emptyImport','multiSpeakerSetup','emptyMultiSpeaker','addTrack'])$(id).disabled=busy||reviewing||recActive;
+  for(const el of document.querySelectorAll('[data-delete-track]'))el.disabled=busy||reviewing||recActive;
+  $('play').disabled=busy||recActive||(!project.clips.length&&!previewPlayback);
+  if($('transcribeRow'))$('transcribeRow').hidden=!canTranscribe();
+  $('modelManage').disabled=busy||recActive||!canTranscribe();
+  if($('transcribe'))$('transcribe').disabled=busy||recActive||!project.sources.length||!canTranscribe();
+  syncSilenceModeUI();
+  renderRecordingBar();
+  renderDraftTranscriptBanner();
   renderIPadToolbar();
   renderCloudSyncStatus();
   $('bulkDelete').disabled=busy||!matches.length;
@@ -1251,9 +1580,17 @@ function renderSources(){
   ui($('sourceCount'),project.sources.length);
   renderMissingMediaBanner();
   renderIPadLocalAudioBanner();
+  renderDraftTranscriptBanner();
   const multi=C.isMultiSpeaker(project),voiceTrack=tracksList().find(t=>t.role==='speaker'),musicTrack=tracksList().find(t=>t.role==='music');
   const transcribeBtnHtml=canTranscribe()?`<button data-transcribe title="${escape(L('Transcribe this recording'))}">文</button>`:'';
-  $('sources').innerHTML=project.sources.map(s=>`<div class="source ${activeSource===s.id?'selected':''}${missingSourceIds.has(s.id)?' missing':''}" data-source="${escape(s.id)}"><div class="source-top"><span class="source-symbol">≋</span><div class="source-name"><b title="${escape(s.name)}">${escape(s.name)}</b><small>${fmt(s.duration)} · ${escape(sourceChannelLabel(s))}</small></div></div><div class="source-controls">${multi?`<button data-add="${musicTrack?musicTrack.id:'music'}">${L('＋ Music')}</button>`:`<button data-add="${voiceTrack?voiceTrack.id:'voice'}">${L('＋ Voice')}</button><button data-add="${musicTrack?musicTrack.id:'music'}">${L('＋ Music')}</button>`}${transcribeBtnHtml}</div>${missingSourceIds.has(s.id)?'<div class="source-missing">'+L(isIPad()?'⚠ Needs local audio copy':'⚠ Audio file missing')+'</div>':''}${s.words?.length?'<div class="source-transcribed">'+L('✓ Transcript ready')+'</div>':''}</div>`).join('');
+  $('sources').innerHTML=project.sources.map(s=>{
+    const transcriptBadge=s.words?.length
+      ?(C.isDraftTranscript(s)
+        ?'<div class="source-transcribed source-draft-badge">'+L('✓ Draft transcript (iPad)')+'</div>'
+        :'<div class="source-transcribed">'+L('✓ Transcript ready')+'</div>')
+      :'';
+    return `<div class="source ${activeSource===s.id?'selected':''}${missingSourceIds.has(s.id)?' missing':''}" data-source="${escape(s.id)}"><div class="source-top"><span class="source-symbol">≋</span><div class="source-name"><b title="${escape(s.name)}">${escape(s.name)}</b><small>${fmt(s.duration)} · ${escape(sourceChannelLabel(s))}</small></div></div><div class="source-controls">${multi?`<button data-add="${musicTrack?musicTrack.id:'music'}">${L('＋ Music')}</button>`:`<button data-add="${voiceTrack?voiceTrack.id:'voice'}">${L('＋ Voice')}</button><button data-add="${musicTrack?musicTrack.id:'music'}">${L('＋ Music')}</button>`}${transcribeBtnHtml}</div>${missingSourceIds.has(s.id)?'<div class="source-missing">'+L(isIPad()?'⚠ Needs local audio copy':'⚠ Audio file missing')+'</div>':''}${transcriptBadge}</div>`;
+  }).join('');
 }
 function laneY(track){return laneMetrics(track).top;}
 // Studio edits replace the clips array. Keep spatial data private to this UI
@@ -3583,7 +3920,31 @@ function refreshMatches(){
   displayMatchKeys=new Set(rawMatches.flatMap(m=>m.words.map(w=>w.key)));
   classifyActiveMatches();
 }
+function renderDraftTranscriptBanner(){
+  const banner=$('draftTranscriptBanner');
+  if(!banner)return;
+  const drafts=C.draftTranscriptSources(project);
+  if(!drafts.length){banner.hidden=true;return;}
+  banner.hidden=false;
+  const canUpgrade=canTranscribe()&&!isDraftTranscriptionPlatform();
+  const textEl=$('draftTranscriptText');
+  if(textEl){
+    if(canUpgrade){
+      ui(textEl,drafts.length===1
+        ?'On-device iPad draft transcript. Replace with Whisper for full accuracy and filler words.'
+        :`${drafts.length} tracks have iPad draft transcripts. Replace with Whisper for full accuracy and filler words.`);
+    }else{
+      ui(textEl,'Offline draft transcript (TinyASR). Open on Mac to replace with Whisper.');
+    }
+  }
+  const btn=$('replaceDraftTranscriptBtn');
+  if(btn){
+    btn.hidden=!canUpgrade;
+    btn.disabled=busy;
+  }
+}
 function renderTranscript({edit=false}={}){
+  renderDraftTranscriptBanner();
   const filtering=!!$('search').value.trim()||filterLabels.size>0;
   if(!edit||filtering){refreshMatches();captionRevision++;}
   ui($('fillerCount'),[...fillerCounts.values()].reduce((sum,n)=>sum+n,0));
@@ -4007,41 +4368,77 @@ function collapseDeadAir({includeMuted=false}={}){
 }
 $('collapseDeadAir').onclick=()=>collapseDeadAir({includeMuted:false});
 if($('collapseDeadAirIncludeMuted'))$('collapseDeadAirIncludeMuted').onclick=()=>collapseDeadAir({includeMuted:true});
-function removeSingleTrackSilence(){
-  if(busy||arrangementBlocked()||!C.isSingleTrackProject(project))return;
-  const thresholdDb=Number($('silenceThresholdDb')?.value);
-  const keepGap=Number($('silenceKeepGap')?.value);
+function finishSingleTrackSilenceRemoval({thresholdDb,keepGap,mode}){
   try{
-    const res=C.removeSingleTrackSilences(project,{thresholdDb,keepGap});
+    const res=C.removeSingleTrackSilences(project,{thresholdDb,keepGap,mode});
     if(!res.count){
-      toast(`No silences longer than ${keepGap.toFixed(2)}s found below ${thresholdDb} dB.`);
+      toast(res.usedSpeechDetection
+        ?`No non-speech silences longer than ${keepGap.toFixed(2)}s found.`
+        :`No silences longer than ${keepGap.toFixed(2)}s found below ${thresholdDb} dB.`);
       return;
     }
-    checkpoint('remove_silence',`Removed ${res.count} silence${res.count===1?'':'s'} (${res.removedSeconds.toFixed(1)}s)`,{count:res.count,seconds:res.removedSeconds,thresholdDb,keepGap});
+    checkpoint('remove_silence',`Removed ${res.count} silence${res.count===1?'':'s'} (${res.removedSeconds.toFixed(1)}s)`,{count:res.count,seconds:res.removedSeconds,thresholdDb,keepGap,mode,usedSpeechDetection:res.usedSpeechDetection});
     project=res.project;
     changed(true);
     toast(`Removed ${res.count} silence${res.count===1?'':'s'} (${res.removedSeconds.toFixed(1)}s). ⌘Z to undo.`);
   }catch(e){fail(e);}
 }
+function removeSingleTrackSilence(){
+  if(busy||arrangementBlocked()||!C.isSingleTrackProject(project))return;
+  const thresholdDb=Number($('silenceThresholdDb')?.value);
+  const keepGap=Number($('silenceKeepGap')?.value);
+  const mode=selectedSilenceMode('silenceMode');
+  const targets=silenceTargetSources(false);
+  const needsVad=mode!=='amplitude'&&canDetectSpeech()&&targets.some(s=>!(s.speechProbs&&s.speechProbs.length)&&s.path&&!missingSourceIds.has(s.id));
+  if(!needsVad){
+    finishSingleTrackSilenceRemoval({thresholdDb,keepGap,mode});
+    return;
+  }
+  return (async()=>{
+    work('Detecting speech…');
+    ui($('progressDetail'),L('Detecting speech with Silero VAD…'));
+    try{await ensureSpeechProbsForSources(targets);}finally{finished();}
+    finishSingleTrackSilenceRemoval({thresholdDb,keepGap,mode});
+  })();
+}
 if($('removeSilenceBtn'))$('removeSilenceBtn').onclick=removeSingleTrackSilence;
-function removeSilenceInPlace(){
-  if(busy||arrangementBlocked()||!C.canRemoveSilenceInPlace(project))return;
-  const thresholdDb=Number($('silenceInPlaceThresholdDb')?.value);
-  const keepGap=Number($('silenceInPlaceKeepGap')?.value);
+function finishSilenceInPlaceRemoval({thresholdDb,keepGap,mode}){
   try{
-    const res=C.removeSilencesInPlace(project,{thresholdDb,keepGap});
+    const res=C.removeSilencesInPlace(project,{thresholdDb,keepGap,mode});
     if(!res.count){
-      toast(`No silences longer than ${keepGap.toFixed(2)}s found below ${thresholdDb} dB.`);
+      toast(res.usedSpeechDetection
+        ?`No non-speech silences longer than ${keepGap.toFixed(2)}s found.`
+        :`No silences longer than ${keepGap.toFixed(2)}s found below ${thresholdDb} dB.`);
       return;
     }
     const trackSuffix=res.trackCount===1?'':'s';
-    checkpoint('remove_silence_in_place',`Removed ${res.count} silence${res.count===1?'':'s'} in place across ${res.trackCount} track${trackSuffix} (${res.removedSeconds.toFixed(1)}s)`,{count:res.count,trackCount:res.trackCount,seconds:res.removedSeconds,thresholdDb,keepGap});
+    checkpoint('remove_silence_in_place',`Removed ${res.count} silence${res.count===1?'':'s'} in place across ${res.trackCount} track${trackSuffix} (${res.removedSeconds.toFixed(1)}s)`,{count:res.count,trackCount:res.trackCount,seconds:res.removedSeconds,thresholdDb,keepGap,mode,usedSpeechDetection:res.usedSpeechDetection});
     project=res.project;
     changed(true);
     toast(`Removed ${res.count} silence${res.count===1?'':'s'} in place across ${res.trackCount} track${trackSuffix} (${res.removedSeconds.toFixed(1)}s). ⌘Z to undo.`);
   }catch(e){fail(e);}
 }
+function removeSilenceInPlace(){
+  if(busy||arrangementBlocked()||!C.canRemoveSilenceInPlace(project))return;
+  const thresholdDb=Number($('silenceInPlaceThresholdDb')?.value);
+  const keepGap=Number($('silenceInPlaceKeepGap')?.value);
+  const mode=selectedSilenceMode('silenceInPlaceMode');
+  const targets=silenceTargetSources(true);
+  const needsVad=mode!=='amplitude'&&canDetectSpeech()&&targets.some(s=>!(s.speechProbs&&s.speechProbs.length)&&s.path&&!missingSourceIds.has(s.id));
+  if(!needsVad){
+    finishSilenceInPlaceRemoval({thresholdDb,keepGap,mode});
+    return;
+  }
+  return (async()=>{
+    work('Detecting speech…');
+    ui($('progressDetail'),L('Detecting speech with Silero VAD…'));
+    try{await ensureSpeechProbsForSources(targets);}finally{finished();}
+    finishSilenceInPlaceRemoval({thresholdDb,keepGap,mode});
+  })();
+}
 if($('removeSilenceInPlaceBtn'))$('removeSilenceInPlaceBtn').onclick=removeSilenceInPlace;
+if($('silenceInPlaceMode'))$('silenceInPlaceMode').onchange=syncSilenceModeUI;
+if($('silenceMode'))$('silenceMode').onchange=syncSilenceModeUI;
 function suppressMicBleed(){
   if(busy||arrangementBlocked()||!C.canSuppressMicBleed(project))return;
   const minMarginDb=Number($('bleedMarginDb')?.value);
@@ -4370,7 +4767,7 @@ function unpackBridgeProject(raw){
   if(!raw||!Array.isArray(raw.sources))return raw;
   let changed=false;
   const sources=raw.sources.map(s=>{
-    if(!s||(!s.peaksU16&&!s.processedPeaksU16))return s;
+    if(!s||(!s.peaksU16&&!s.processedPeaksU16&&!s.speechProbsU8))return s;
     changed=true;
     const next={...s};
     if(next.peaksU16){
@@ -4382,6 +4779,11 @@ function unpackBridgeProject(raw){
       const decoded=decodePeaksU16(next.processedPeaksU16);
       if(decoded)next.processedPeaks=decoded;
       delete next.processedPeaksU16;
+    }
+    if(next.speechProbsU8){
+      const decoded=decodeProbsU8(next.speechProbsU8);
+      if(decoded)next.speechProbs=decoded;
+      delete next.speechProbsU8;
     }
     return next;
   });
@@ -4395,7 +4797,8 @@ function loadProject(r){
     monitorState.clear();collapsedTracks.clear();selectedTracks.clear();cutActivityCache.clear();candidateCheckEpoch++;
     clearTimingNotice();
     clearTimeout(autoSaveTimer);saveEpoch++;savedMedia=null;
-    pendingHistoryEntry=null;lastSyncDetails=null;pendingSopImport=null;pendingSopAfterModelInstall=null;
+    pendingHistoryEntry=null;lastSyncDetails=null;pendingSopImport=null;pendingSopAfterModelInstall=null;pendingReplaceDrafts=false;
+    recordingState={active:false,paused:false,elapsed:0,level:0,peak:0,inputName:''};
     project=loaded;projectDir=r.directory||null;
     isCloudProject=Boolean(r.isCloud);
     currentCloudSync=r.cloudSync||loaded.cloudSync||null;
@@ -4470,9 +4873,22 @@ function rememberModelStatus(status){
 }
 function modelPartialPercent(model){return !model?.installed&&model?.partialBytes>0&&model?.bytes>0?Math.min(99,Math.max(1,Math.floor(model.partialBytes/model.bytes*100))):0;}
 function modelOptionText(m){const pct=modelPartialPercent(m);return escape(L(m.label))+' · '+modelSize(m.bytes)+' · '+(m.installed?L('Installed'):pct?L(`Partially downloaded (${pct}%)`):L('Not downloaded'));}
+function updateModelDialogCopy(){
+  const draft=modelStatus?.engine==='tinyasr'||isDraftTranscriptionPlatform();
+  if($('modelDialogIntro'))ui($('modelDialogIntro'),draft
+    ?'Fast offline draft models run locally on your iPad. Replace with Whisper on your Mac anytime.'
+    :'All models support Chinese and English. Transcription stays on your Mac.');
+  if($('modelDialogRetention'))ui($('modelDialogRetention'),draft
+    ?'Downloaded draft models stay on this iPad when you update the app. Switching models keeps your other downloads.'
+    :'Downloaded models and your choice stay on this Mac when you update the app. Switching models keeps your other downloads.');
+  if($('modelDialogTiming'))ui($('modelDialogTiming'),draft
+    ?'Draft transcripts focus on fast browsing and rough edits. Replace with Whisper on Mac before bulk filler removal.'
+    :'Smaller models may miss more words. Listen before using transcript timing to cut audio.');
+}
 function renderModelChoice(){
   const model=modelStatus?.models.find(m=>m.id===modelChoice);if(!model)return;
   const pct=modelPartialPercent(model);
+  updateModelDialogCopy();
   ui($('modelName'),model.label);
   ui($('modelDescription'),model.detail);
   ui($('modelSize'),modelSize(model.bytes)+' download');
@@ -4491,44 +4907,95 @@ async function showModels(sourceId=null,status=null){
   }catch(e){pendingTranscribe=null;fail(e);}
 }
 async function transcribe(sourceId){
-  if(busy)return;
+  if(busy||!canTranscribe())return;
+  const draftPlatform=isDraftTranscriptionPlatform();
   if(!sourceId&&C.isMultiSpeaker(project)){
     const speakerSources=tracksList().filter(t=>t.role==='speaker').map(t=>project.sources.find(s=>s.id===t.sourceId)).filter(Boolean);
-    const pendingSources=speakerSources.filter(s=>!s.words?.length);
+    const pendingSources=speakerSources.filter(s=>!s.words?.length||(!draftPlatform&&C.isDraftTranscript(s)));
     const queue=pendingSources.length?pendingSources:(speakerSources.filter(s=>s.id===activeSource).length?[project.sources.find(s=>s.id===activeSource)]:speakerSources.slice(0,1));
     if(!queue.length)return;
     try{
       const status=await native('modelStatus');rememberModelStatus(status);
+      if(status.supported===false){toast('Transcription runs on Mac. Transcribe on your Mac and transcripts sync automatically over iCloud.');return;}
       if(!status.installed){await showModels(queue[0].id,status);return;}
       for(let i=0;i<queue.length;i++){
-        activeSource=queue[i].id;
-        await runTranscription(queue[i],status.model,queue.length>1?` (${i+1}/${queue.length})`:'');
+        const cur=project.sources.find(src=>src.id===queue[i].id)||queue[i];
+        activeSource=cur.id;
+        const replacingDraft=!draftPlatform&&C.isDraftTranscript(cur);
+        await runTranscription(cur,status.model,queue.length>1?` (${i+1}/${queue.length})`:'',{replacingDraft});
       }
     }catch(e){fail(e);}
     return;
   }
-  const s=project.sources.find(s=>s.id===(sourceId||activeSource))||project.sources.find(s=>!s.words?.length)||project.sources[0];if(!s)return;
+  const s=project.sources.find(s=>s.id===(sourceId||activeSource))||project.sources.find(s=>!s.words?.length||(!draftPlatform&&C.isDraftTranscript(s)))||project.sources[0];if(!s)return;
   activeSource=s.id;
-  try{const status=await native('modelStatus');rememberModelStatus(status);if(!status.installed){await showModels(s.id,status);return;}await runTranscription(s,status.model);}catch(e){fail(e);}
-}
-async function runTranscription(s,model=modelStatus?.model,suffix=''){
-  work('Transcribing '+s.name+suffix,true);
   try{
-    const activeRanges=C.sourceActiveRanges(project,s.id);
+    const status=await native('modelStatus');rememberModelStatus(status);
+    if(status.supported===false){toast('Transcription runs on Mac. Transcribe on your Mac and transcripts sync automatically over iCloud.');return;}
+    if(!status.installed){await showModels(s.id,status);return;}
+    const replacingDraft=!draftPlatform&&C.isDraftTranscript(s);
+    await runTranscription(s,status.model,'',{replacingDraft});
+  }catch(e){fail(e);}
+}
+async function replaceDraftTranscriptsWithWhisper(modelOverride=null){
+  if(busy||!canTranscribe()||isDraftTranscriptionPlatform())return;
+  const drafts=C.draftTranscriptSources(project);
+  if(!drafts.length)return;
+  let chosenModel=modelOverride;
+  try{
+    const status=await native('modelStatus');rememberModelStatus(status);
+    if(status.supported===false)return;
+    if(!chosenModel&&!status.installed){
+      pendingReplaceDrafts=true;
+      await showModels(drafts[0].id,status);
+      return;
+    }
+    chosenModel=chosenModel||status.model;
+  }catch(e){fail(e);return;}
+  let replaced=0;
+  for(let i=0;i<drafts.length;i++){
+    const cur=project.sources.find(src=>src.id===drafts[i].id);
+    if(!cur)continue;
+    activeSource=cur.id;
+    const ok=await runTranscription(cur,chosenModel,drafts.length>1?` (${i+1}/${drafts.length})`:'',{replacingDraft:true,silentToast:drafts.length>1});
+    if(ok)replaced++;
+    else if(replaced<i)break;
+  }
+  if(drafts.length>1&&replaced>0){
+    toast(replaced===1
+      ?'Replaced 1 draft transcript with Whisper. Timeline edits and word locks were kept.'
+      :`Replaced ${replaced} draft transcripts with Whisper. Timeline edits and word locks were kept.`);
+  }
+}
+async function runTranscription(s,model=modelStatus?.model,suffix='',{replacingDraft=false,silentToast=false}={}){
+  const cur=project.sources.find(src=>src.id===s.id)||s;
+  work((replacingDraft?'Replacing draft transcript: ':'Transcribing ')+cur.name+suffix,true);
+  try{
+    const activeRanges=C.sourceActiveRanges(project,cur.id);
     const r=await native('transcribe',{
       model,
-      source:{id:s.id,name:s.name,path:s.path,duration:s.duration,...(Number.isInteger(s.channelIndex)?{channelIndex:s.channelIndex}:{})},
+      source:{id:cur.id,name:cur.name,path:cur.path,duration:cur.duration,...(Number.isInteger(cur.channelIndex)?{channelIndex:cur.channelIndex}:{})},
       ...(activeRanges?{activeRanges}:{})
     });
     const result=r.words||[];
-    if(!result.length){toast('No speech was detected in this recording.');return;}
-    const updated={...s,words:result.map((w,i)=>({...w,id:w.id||String(i)})),transcriptionModel:r.model};
-    C.prepareTranscript(updated.words);
-    checkpoint('transcribe','Transcribed '+s.name,{sourceId:s.id,model:r.model,words:result.length});
-    project={...project,sources:project.sources.map(src=>src===s?updated:src)};
+    if(!result.length){toast('No speech was detected in this recording.');return false;}
+    const updated=applyTranscriptResultToSource(cur,r);
+    const action=replacingDraft?'replace_draft_transcript':'transcribe';
+    const summary=(replacingDraft?'Replaced draft transcript for ':'Transcribed ')+cur.name;
+    checkpoint(action,summary,{sourceId:cur.id,model:updated.transcriptionModel,engine:updated.transcriptionEngine,quality:updated.transcriptionQuality,words:result.length});
+    project={...project,sources:project.sources.map(src=>src.id===cur.id?updated:src)};
     changed(true);
-    toast('Transcript ready. Listen to the highlighted filler candidates before deleting.');
-  }catch(e){fail(e,true);}finally{finished();}
+    if(!silentToast){
+      if(replacingDraft){
+        toast('Replaced draft transcript with Whisper. Timeline edits and word locks were kept.');
+      }else if(C.isDraftTranscript(updated)){
+        toast('Draft transcript ready. Replace with Whisper on your Mac for full accuracy and filler words.');
+      }else{
+        toast('Transcript ready. Listen to the highlighted filler candidates before deleting.');
+      }
+    }
+    return true;
+  }catch(e){fail(e,true);return false;}finally{finished();}
 }
 function setPlaybackRate(nextRate){
   const raw=Number(nextRate);
@@ -4587,7 +5054,8 @@ async function saveCurrentProject(saveAs=false){
       if(projectDir)rememberSavedMedia(project,projectDir);
       autoSaveErrorNotified=false;
       lastSavedAt=formatClock(r.savedAt)||lastSavedAt;
-      pendingHistoryEntry=null;lastSyncDetails=null;pendingSopImport=null;pendingSopAfterModelInstall=null;
+      pendingHistoryEntry=null;lastSyncDetails=null;pendingSopImport=null;pendingSopAfterModelInstall=null;pendingReplaceDrafts=false;
+    recordingState={active:false,paused:false,elapsed:0,level:0,peak:0,inputName:''};
       setDirty(false);
       toast('Project saved. Keep the original recordings in their current locations.');
     }
@@ -4673,16 +5141,17 @@ $('exportSubtitles').onclick=async()=>{
   }catch(e){fail(e);}finally{finished();}
 };
 $('transcribe').onclick=()=>transcribe();
+if($('replaceDraftTranscriptBtn'))$('replaceDraftTranscriptBtn').onclick=()=>replaceDraftTranscriptsWithWhisper();
 $('modelManage').onclick=()=>showModels();
 $('modelChoice').onchange=()=>{modelChoice=$('modelChoice').value;renderModelChoice();};
-$('modelDialog').onclose=()=>{pendingTranscribe=null;pendingSopAfterModelInstall=null;};
-$('modelCancel').onclick=()=>{pendingTranscribe=null;pendingSopAfterModelInstall=null;$('modelDialog').close();};
+$('modelDialog').onclose=()=>{pendingTranscribe=null;pendingSopAfterModelInstall=null;pendingReplaceDrafts=false;};
+$('modelCancel').onclick=()=>{pendingTranscribe=null;pendingSopAfterModelInstall=null;pendingReplaceDrafts=false;$('modelDialog').close();};
 $('toast').onclick=()=>{clearTimeout(toastTimer);$('toast').hidden=true;};
 $('modelInstall').onclick=async()=>{
   if(busy)return;
   const model=modelStatus?.models.find(m=>m.id===modelChoice);if(!model)return;
-  const sourceId=pendingTranscribe;const sopResume=pendingSopAfterModelInstall;
-  pendingTranscribe=null;pendingSopAfterModelInstall=null;modelError='';$('modelError').hidden=true;$('modelDialog').close();
+  const sourceId=pendingTranscribe;const sopResume=pendingSopAfterModelInstall;const replaceResume=pendingReplaceDrafts;
+  pendingTranscribe=null;pendingSopAfterModelInstall=null;pendingReplaceDrafts=false;modelError='';$('modelError').hidden=true;$('modelDialog').close();
   work(model.installed?'Selecting transcription model':'Downloading '+model.label,true);
   try{
     if(!model.installed)await native('installModel',{model:model.id});
@@ -4691,8 +5160,15 @@ $('modelInstall').onclick=async()=>{
       await runInitialSopTranscribeAndMute({modelOverride:model.id,summaryParts:sopResume.summaryParts||[]});
       return;
     }
+    if(replaceResume){
+      await replaceDraftTranscriptsWithWhisper(model.id);
+      return;
+    }
     const source=project.sources.find(s=>s.id===sourceId);
-    if(source)await runTranscription(source,model.id);else toast(model.label+' selected. Your other downloaded models are kept.');
+    if(source){
+      const replacingDraft=!isDraftTranscriptionPlatform()&&C.isDraftTranscript(source);
+      await runTranscription(source,model.id,'',{replacingDraft});
+    }else toast(model.label+' selected. Your other downloaded models are kept.');
   }catch(e){
     if(!isCancelled(e)){modelError=e.message;if(isNative)native('modelStatus').then(rememberModelStatus).catch(()=>{});}
     fail(e,true);
@@ -7744,9 +8220,10 @@ function openIPadMoreMenu(){
     {action:'paste',label:L('Paste segment'),disabled:!copiedClip||reviewing},
     ...(mergeInfo&&mergeInfo.canMerge?[{action:'merge',label:L('Merge'),disabled:reviewing}]:[]),
     ...(hasMulti&&groupInfo&&groupInfo.action!=='none'?[{action:'group',label:groupInfo.action==='ungroup'?L('Ungroup'):L('Group segments'),disabled:reviewing}]:[]),
-    {action:'silence',label:L('Insert silence'),disabled:reviewing||C.isSyncedTrack(project,activeTrack)},
+    {action:'silence',label:L('Insert silence'),disabled:reviewing||recordingState.active||C.isSyncedTrack(project,activeTrack)},
     {sep:true},
-    {action:'import',label:L('Import audio'),disabled:reviewing},
+    ...(canRecord()?[{action:'record',label:L('Record audio'),disabled:reviewing||recordingState.active}]:[]),
+    {action:'import',label:L('Import audio'),disabled:reviewing||recordingState.active},
     {action:'multispeaker',label:L('Multi-speaker sync'),disabled:reviewing},
     {action:'music',label:L('Import music'),disabled:reviewing},
     {action:'addTrack',label:L('Add track'),disabled:reviewing},
@@ -7778,18 +8255,28 @@ function renderIPadToolbar(){
   if($('ipadUndoBtn'))$('ipadUndoBtn').disabled=busy||!undoStack.length;
   if($('ipadRedoBtn'))$('ipadRedoBtn').disabled=busy||!redoStack.length;
   const reviewing=!!project.review;
+  const recActive=recordingState.active;
+  if($('ipadRecordBtn')){
+    $('ipadRecordBtn').hidden=!canRecord();
+    $('ipadRecordBtn').disabled=busy||reviewing;
+    $('ipadRecordBtn').classList?.toggle?.('recording',recActive);
+    if($('ipadRecordLabel')){
+      if(recActive)$('ipadRecordLabel').textContent=`${L('Stop')} · ${fmt(recordingState.elapsed)}`;
+      else ui($('ipadRecordLabel'),'Record');
+    }
+  }
   const targets=clipAtPlayheadForMute();
   const hasTargets=targets.length>0;
   const allMuted=hasTargets&&targets.every(c=>c.muted);
-  if($('ipadSplitBtn'))$('ipadSplitBtn').disabled=busy||reviewing||!project.clips.length;
+  if($('ipadSplitBtn'))$('ipadSplitBtn').disabled=busy||reviewing||recActive||!project.clips.length;
   if($('ipadMuteBtn')){
-    $('ipadMuteBtn').disabled=busy||reviewing||!hasTargets;
+    $('ipadMuteBtn').disabled=busy||reviewing||recActive||!hasTargets;
     $('ipadMuteBtn').classList?.toggle?.('muted-active',allMuted);
     $('ipadMuteBtn').innerHTML=(allMuted?'🔊 ':'🔇 ')+`<span>${escape(L(allMuted?'Unmute':'Mute'))}</span>`;
   }
-  if($('ipadStarBtn'))$('ipadStarBtn').disabled=busy||reviewing||!hasTargets;
+  if($('ipadStarBtn'))$('ipadStarBtn').disabled=busy||reviewing||recActive||!hasTargets;
   const hasDeletable=selected.size>0||selectedClipIds().length>0||!!range;
-  if($('ipadDeleteBtn'))$('ipadDeleteBtn').disabled=busy||!hasDeletable;
+  if($('ipadDeleteBtn'))$('ipadDeleteBtn').disabled=busy||recActive||!hasDeletable;
   if($('ipadTouchModeBtn')){
     $('ipadTouchModeBtn').classList?.toggle?.('select-mode',ipadTouchMode==='select');
     if($('ipadTouchModeLabel'))ui($('ipadTouchModeLabel'),ipadTouchMode==='select'?'⬚ Select':'✋ Pan');
@@ -8047,12 +8534,17 @@ function applyPlatformMode(info){
   if(info.platform)appPlatform=info.platform;
   if(info.deviceName)appDeviceName=info.deviceName;
   if(info.capabilities&&typeof info.capabilities==='object')appCapabilities={...appCapabilities,...info.capabilities};
-  else if(appPlatform==='iPadOS')appCapabilities={...appCapabilities,transcription:false,localAudioVault:true,exportSourceCopies:false};
+  else if(appPlatform==='iPadOS')appCapabilities={...appCapabilities,transcription:true,transcriptionMode:'draft',speechDetection:true,recording:true,localAudioVault:true,exportSourceCopies:false};
   if(info.cloudRoot)cloudRootInfo=info.cloudRoot;
   const ipad=isIPad();
   document.documentElement?.classList?.toggle?.('platform-ipad',ipad);
   document.body?.classList?.toggle?.('platform-ipad',ipad);
   if($('localAudioFootText'))ui($('localAudioFootText'),ipad?'Audio stays on this iPad':'Audio stays on this Mac');
+  if($('transcribeRow'))$('transcribeRow').hidden=!canTranscribe();
+  if(isDraftTranscriptionPlatform()&&!modelStatus&&$('modelManage'))ui($('modelManage'),'Model: Auto (ZH + EN) ▾');
+  syncSilenceModeUI();
+  renderRecordingBar();
+  updateModelDialogCopy();
   if(ipad&&!project.sources.length&&!project.clips.length){
     if(!libraryHidden){
       libraryHidden=true;
@@ -8094,6 +8586,12 @@ if($('ipadSyncPill'))$('ipadSyncPill').onclick=openCloudSyncDialog;
 if($('cloudSyncOpenBtn'))$('cloudSyncOpenBtn').onclick=openCloudSyncDialog;
 if($('ipadUndoBtn'))$('ipadUndoBtn').onclick=()=>{triggerHaptic('light');history(true);};
 if($('ipadRedoBtn'))$('ipadRedoBtn').onclick=()=>{triggerHaptic('light');history(false);};
+if($('ipadRecordBtn'))$('ipadRecordBtn').onclick=()=>{if(recordingState.active)stopIPadRecording();else startIPadRecording();};
+if($('recordAudioBtn'))$('recordAudioBtn').onclick=startIPadRecording;
+if($('emptyRecord'))$('emptyRecord').onclick=startIPadRecording;
+if($('recordingPauseBtn'))$('recordingPauseBtn').onclick=togglePauseIPadRecording;
+if($('recordingCancelBtn'))$('recordingCancelBtn').onclick=cancelIPadRecording;
+if($('recordingStopBtn'))$('recordingStopBtn').onclick=stopIPadRecording;
 if($('ipadSplitBtn'))$('ipadSplitBtn').onclick=()=>{triggerHaptic('light');split();};
 if($('ipadMuteBtn'))$('ipadMuteBtn').onclick=toggleSmartMute;
 if($('ipadStarBtn'))$('ipadStarBtn').onclick=toggleSmartStar;
@@ -8113,6 +8611,7 @@ if($('ipadMoreMenu')){
     else if(act==='merge')applyMergeSelection(selectedClipIds());
     else if(act==='group')applyGroupSelectionAction(selectedClipIds(),'toggle');
     else if(act==='silence')openSilenceDialog();
+    else if(act==='record')startIPadRecording();
     else if(act==='import')importAudio();
     else if(act==='multispeaker')openMultiSpeakerDialog();
     else if(act==='music')importMusic();
@@ -8221,6 +8720,10 @@ function applyLanguage(language,initial=false){
  renderCloudSyncStatus();
  renderCloudSyncBanner();
  renderIPadLocalAudioBanner();
+ renderRecordingBar();
+ renderDraftTranscriptBanner();
+ syncSilenceModeUI();
+ updateModelDialogCopy();
  if($('sopSetupDialog')?.open&&pendingSopImport){
    if($('sopSetupSummary'))$('sopSetupSummary').textContent=sopSummaryText(pendingSopImport.sources,pendingSopImport.plan);
    if($('sopStepsList'))$('sopStepsList').innerHTML=sopStepDescriptions(pendingSopImport.plan).map(step=>`<li class="${step.skipped?'skipped':''}"><strong>${escape(step.title)}</strong><small>${escape(step.detail)}</small></li>`).join('');

@@ -23,6 +23,8 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
 
     private var webView: WKWebView!
     private let audio = AudioEngine()
+    private let recorder = iPadAudioRecorder()
+    private let transcriber = TinyASRTranscriber()
     private let cloudWatcher = CloudProjectWatcher()
     private var resourceDirectory: URL!
     private var projectURL: URL?
@@ -93,6 +95,8 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
         view.addSubview(webView)
 
         audio.eventHandler = { [weak self] name, value in self?.emit(name, value) }
+        recorder.eventHandler = { [weak self] name, value in self?.emit(name, value) }
+        transcriber.eventHandler = { [weak self] name, value in self?.emit(name, value) }
         cloudWatcher.onRemoteChange = { [weak self] info in self?.emit("cloudSyncUpdate", info) }
         cloudWatcher.onConflict = { [weak self] conflicts in self?.emit("cloudSyncConflict", ["conflicts": conflicts]) }
 
@@ -133,6 +137,7 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
     }
 
     deinit {
+        if recorder.isActive { _ = recorder.cancel() }
         cloudWatcher.stop()
         activeProjectSecurityScopedURL?.stopAccessingSecurityScopedResource()
         activeProjectSecurityScopedURL = nil
@@ -318,23 +323,15 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
         guard message.frameInfo.isMainFrame, let body = message.body as? [String: Any],
               let action = body["action"] as? String, let id = body["id"] else { return }
         let payload = body["payload"] as? [String: Any] ?? [:]
+        let longTranscriberOperation = action == "transcribe" || action == "installModel"
+        if longTranscriberOperation { pendingOperations += 1 }
+        if transcriber.handle(action: action, payload: payload, completion: { [weak self] result, error in
+            if longTranscriberOperation { DispatchQueue.main.async { self?.pendingOperations -= 1 } }
+            self?.resolve(id: id, result: result, error: error)
+        }) { return }
 
         do {
             switch action {
-            case "modelStatus":
-                resolve(id: id, result: [
-                    "supported": false,
-                    "installed": false,
-                    "downloading": false,
-                    "downloadingModel": "",
-                    "model": "",
-                    "bytes": 0,
-                    "models": []
-                ])
-            case "transcribe", "installModel", "selectModel":
-                throw StudioError.message("Transcription runs on Mac. Transcribe on your Mac and transcripts sync automatically over iCloud.")
-            case "cancelTranscription":
-                resolve(id: id, result: ["cancelled": false])
             case "importAudio":
                 presentAudioImportPicker(id: id, splitStereo: false)
             case "importSplitStereo":
@@ -348,6 +345,17 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
                     do { self.resolve(id: id, result: try CutActivity.analyze(payload: payload)) }
                     catch { self.resolve(id: id, error: error) }
                 }
+            case "detectSpeech":
+                pendingOperations += 1
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { DispatchQueue.main.async { self.pendingOperations -= 1 } }
+                    do {
+                        let result = try SpeechDetector.handle(payload: payload) { message, progress in
+                            self.emit("speechDetectProgress", ["message": message, "progress": progress])
+                        }
+                        self.resolve(id: id, result: result)
+                    } catch { self.resolve(id: id, error: error) }
+                }
             case "syncAudio":
                 pendingOperations += 1
                 DispatchQueue.global(qos: .userInitiated).async {
@@ -359,10 +367,30 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
                         self.resolve(id: id, result: result)
                     } catch { self.resolve(id: id, error: error) }
                 }
-            case "play": resolve(id: id, result: try audio.play(payload: payload))
+            case "play":
+                guard !recorder.isActive else {
+                    throw StudioError.message("Stop recording before playing audio.")
+                }
+                resolve(id: id, result: try audio.play(payload: payload))
             case "pause": resolve(id: id, result: audio.pause())
             case "seek": resolve(id: id, result: audio.seek(time: (payload["time"] as? NSNumber)?.doubleValue ?? 0))
             case "setRate": resolve(id: id, result: audio.setRate(rate: (payload["rate"] as? NSNumber)?.doubleValue ?? 1))
+            case "startRecording":
+                startRecording(id: id, payload: payload)
+            case "pauseRecording":
+                resolve(id: id, result: try recorder.pause())
+            case "resumeRecording":
+                resolve(id: id, result: try recorder.resume())
+            case "stopRecording":
+                stopRecording(id: id)
+            case "cancelRecording":
+                if recorder.isActive {
+                    let res = recorder.cancel()
+                    pendingOperations = max(0, pendingOperations - 1)
+                    resolve(id: id, result: res)
+                } else {
+                    resolve(id: id, result: ["cancelled": true])
+                }
             case "exportAudio": exportAudio(id: id, payload: payload)
             case "exportSubtitles": exportSubtitles(id: id, payload: payload)
             case "ensureProjectDir": ensureProjectDir(id: id, payload: payload)
@@ -434,7 +462,10 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
                         "language": StudioLanguage.current,
                         "hideExportAckPrompt": UserDefaults.standard.bool(forKey: Self.hideExportAckDefaultsKey),
                         "capabilities": [
-                            "transcription": false,
+                            "transcription": true,
+                            "transcriptionMode": "draft",
+                            "speechDetection": SpeechDetector.isAvailable(),
+                            "recording": true,
                             "cloudSync": true,
                             "localAudioVault": true,
                             "exportSourceCopies": false
@@ -656,6 +687,48 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
     }
 
     // MARK: - Project & Audio Operations
+
+    private func startRecording(id: Any, payload: [String: Any]) {
+        guard !recorder.isActive else {
+            resolve(id: id, error: StudioError.message("A recording is already in progress."))
+            return
+        }
+        _ = audio.pause()
+        let preferredProject = (payload["projectName"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "new_project"
+        let preferredTakeName = payload["name"] as? String
+        do {
+            if projectDirectoryURL == nil {
+                let dir = try createDefaultProjectDirectory(preferredName: preferredProject)
+                projectDirectoryURL = dir
+                projectURL = dir.appendingPathComponent("project.podcaststudio")
+            }
+            let pKey = activeProjectKey(preferredName: preferredProject)
+            pendingOperations += 1
+            recorder.start(projectKey: pKey, preferredName: preferredTakeName) { [weak self] result, error in
+                guard let self else { return }
+                if let error {
+                    self.pendingOperations = max(0, self.pendingOperations - 1)
+                    self.resolve(id: id, error: error)
+                } else {
+                    self.resolve(id: id, result: result)
+                }
+            }
+        } catch {
+            resolve(id: id, error: error)
+        }
+    }
+
+    private func stopRecording(id: Any) {
+        guard recorder.isActive else {
+            resolve(id: id, error: StudioError.message("No recording is in progress."))
+            return
+        }
+        recorder.stop { [weak self] result, error in
+            guard let self else { return }
+            self.pendingOperations = max(0, self.pendingOperations - 1)
+            self.resolve(id: id, result: result, error: error)
+        }
+    }
 
     private func splitStereoSource(id: Any, payload: [String: Any]) {
         guard let path = payload["path"] as? String, !path.isEmpty else {

@@ -71,11 +71,13 @@ final class Transcriber: NSObject, NativeTranscribing, URLSessionDataDelegate {
     private func status() -> [String: Any] {
         lock.lock(); let downloadingModel = operation?.isDownload == true ? operation?.model.id : nil; lock.unlock()
         let selected = store.selected
-        return ["installed": store.installed(selected), "downloading": downloadingModel != nil,
+        return ["supported": true, "engine": "whisper", "quality": "full",
+                "installed": store.installed(selected), "downloading": downloadingModel != nil,
                 "downloadingModel": downloadingModel ?? "", "model": selected.id, "bytes": selected.bytes,
                 "models": store.models.map { model in
                     ["id": model.id, "label": model.label, "detail": model.detail, "bytes": model.bytes,
-                     "installed": store.installed(model), "partialBytes": store.partialBytes(model)] as [String: Any]
+                     "installed": store.installed(model), "partialBytes": store.partialBytes(model),
+                     "engine": "whisper", "quality": "full"] as [String: Any]
                 }]
     }
     private func requestedModel(_ payload: [String: Any]) throws -> TranscriptionModel {
@@ -583,6 +585,8 @@ final class Transcriber: NSObject, NativeTranscribing, URLSessionDataDelegate {
                 result = WhisperTranscript.remapPackedResult(result, segments: prepared.segments, sourceID: sourceID)
             }
             result["model"] = op.model.id
+            result["engine"] = "whisper"
+            result["quality"] = "full"
             emit("transcriptionProgress", ["sourceId": sourceID, "phase": "complete", "progress": 1, "message": "Transcript ready"])
             finish(op, result)
         } catch { finish(op, nil, error) }
