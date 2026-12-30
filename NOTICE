@@ -1,0 +1,10 @@
+Two Of Coins Studio
+Copyright 2026 Ruidong Chen (Two of Coins Podcast)
+
+This product includes software developed by Ruidong Chen for Two of Coins Podcast.
+
+Third-party components and licenses:
+- tinyasr (https://github.com/dkaraush/tinyasr) — Apache License 2.0 (see docs/TINYASR-LICENSE.txt)
+- Silero VAD (https://github.com/snakers4/silero-vad) — MIT License (see docs/SILERO-VAD-LICENSE.txt)
+- whisper.cpp (https://github.com/ggml-org/whisper.cpp) — MIT License (see docs/WHISPER-LICENSE.txt)
+- OpenAI Whisper models — MIT License (see docs/WHISPER-MODEL-LICENSE.txt)
