@@ -106,7 +106,7 @@ struct StudioTrackVolume {
             throw StudioError.message("Track volume time offset is invalid.")
         }
         let rawRegions = data["volumeRegions"] as? [[String: Any]] ?? []
-        let parsedRegions = try rawRegions.map { try StudioVolumeRegion($0) }
+        let parsedRegions = try rawRegions.map { try StudioVolumeRegion($0) }.sorted { $0.start < $1.start }
         track = rawTrack
         gain = g
         timeOffset = offset
@@ -120,10 +120,21 @@ struct StudioTrackVolume {
     func gainAt(time: Double) -> Float {
         var mul = 1.0
         for r in regions {
-            mul *= r.multiplier(at: time)
+            if r.start > time { break }
+            if time <= r.end {
+                mul *= r.multiplier(at: time)
+            }
         }
         return Float(gain * mul)
     }
+}
+
+@inline(__always)
+private func studioSoftLimit(_ value: Float) -> Float {
+    let ax = abs(value)
+    if ax <= 0.92 { return value }
+    let shaped = Float(0.92) + Float(0.07) * tanh((ax - Float(0.92)) / Float(0.07))
+    return value >= 0 ? shaped : -shaped
 }
 
 private final class TrackVolumeTapContext {
@@ -144,31 +155,41 @@ private final class TrackVolumeTapContext {
 
     init(_ volume: StudioTrackVolume, clipBoosts: [ClipBoost] = [], sourceChannel: Int? = nil) {
         self.volume = volume
-        self.clipBoosts = clipBoosts
+        self.clipBoosts = clipBoosts.sorted { $0.start < $1.start }
         self.sourceChannel = sourceChannel
     }
 
     private func clipBoostAt(compositionTime t: Double) -> Float {
-        for b in clipBoosts {
-            if t >= b.start && t <= b.end { return Float(b.boost) }
+        guard !clipBoosts.isEmpty else { return 1.0 }
+        var lo = 0
+        var hi = clipBoosts.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if clipBoosts[mid].start <= t {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        let idx = lo - 1
+        if idx >= 0 {
+            let b = clipBoosts[idx]
+            if t >= b.start && t < b.end { return Float(b.boost) }
         }
         return 1.0
     }
 
-    func apply(to bufferList: UnsafeMutablePointer<AudioBufferList>, frames: Int, startTime: Double) {
+    func apply(to bufferList: UnsafeMutablePointer<AudioBufferList>, frames: Int, startTime: Double, frameStep: Double? = nil) {
         guard frames > 0, isFloat, bytesPerSample == 4 else { return }
         let sr = max(1.0, sampleRate)
+        let step = frameStep.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? (1.0 / sr)
         let list = UnsafeMutableAudioBufferListPointer(bufferList)
-        let hasBoost = volume.gain > 1.0 || volume.regions.contains { $0.gain > 1.0 } || !clipBoosts.isEmpty
 
         @inline(__always)
         func shapeSample(_ value: Float, gain: Float) -> Float {
             let scaled = value * gain
-            if !hasBoost { return scaled }
-            let ax = abs(scaled)
-            if ax <= 0.92 { return scaled }
-            let shaped = Float(0.92) + Float(0.07) * tanh((ax - Float(0.92)) / Float(0.07))
-            return scaled >= 0 ? shaped : -shaped
+            if gain <= 1.000001 { return scaled }
+            return studioSoftLimit(scaled)
         }
 
         if isNonInterleaved {
@@ -185,7 +206,7 @@ private final class TrackVolumeTapContext {
                     }
                 }
                 for f in 0..<count {
-                    let t = startTime + Double(f) / sr
+                    let t = startTime + Double(f) * step
                     let compTime = t - volume.timeOffset
                     let g = volume.gainAt(time: t) * clipBoostAt(compositionTime: compTime)
                     let out = shapeSample(srcPtr[f], gain: g)
@@ -194,14 +215,20 @@ private final class TrackVolumeTapContext {
                     }
                 }
             } else {
+                var ptrs = [UnsafeMutablePointer<Float>?](repeating: nil, count: list.count)
+                var count = frames
                 for bufIndex in 0..<list.count {
-                    guard let mData = list[bufIndex].mData else { continue }
-                    let count = min(frames, Int(list[bufIndex].mDataByteSize) / 4)
-                    let ptr = mData.assumingMemoryBound(to: Float.self)
-                    for f in 0..<count {
-                        let t = startTime + Double(f) / sr
-                        let compTime = t - volume.timeOffset
-                        let g = volume.gainAt(time: t) * clipBoostAt(compositionTime: compTime)
+                    if let mData = list[bufIndex].mData {
+                        ptrs[bufIndex] = mData.assumingMemoryBound(to: Float.self)
+                        count = min(count, Int(list[bufIndex].mDataByteSize) / 4)
+                    }
+                }
+                for f in 0..<count {
+                    let t = startTime + Double(f) * step
+                    let compTime = t - volume.timeOffset
+                    let g = volume.gainAt(time: t) * clipBoostAt(compositionTime: compTime)
+                    for bufIndex in 0..<list.count {
+                        guard let ptr = ptrs[bufIndex] else { continue }
                         ptr[f] = shapeSample(ptr[f], gain: g)
                     }
                 }
@@ -212,7 +239,7 @@ private final class TrackVolumeTapContext {
             let ptr = mData.assumingMemoryBound(to: Float.self)
             if let chIdx = sourceChannel, ch > 1, chIdx >= 0, chIdx < ch {
                 for f in 0..<count {
-                    let t = startTime + Double(f) / sr
+                    let t = startTime + Double(f) * step
                     let compTime = t - volume.timeOffset
                     let g = volume.gainAt(time: t) * clipBoostAt(compositionTime: compTime)
                     let base = f * ch
@@ -223,7 +250,7 @@ private final class TrackVolumeTapContext {
                 }
             } else {
                 for f in 0..<count {
-                    let t = startTime + Double(f) / sr
+                    let t = startTime + Double(f) * step
                     let compTime = t - volume.timeOffset
                     let g = volume.gainAt(time: t) * clipBoostAt(compositionTime: compTime)
                     let base = f * ch
@@ -268,8 +295,11 @@ private func makeTrackVolumeTap(context: TrackVolumeTapContext) throws -> MTAudi
             numberFramesOut.pointee = sourceFrames
             let ctx = Unmanaged<TrackVolumeTapContext>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
             let rawStart = CMTimeGetSeconds(timeRange.start)
-            let startSec = (rawStart.isFinite ? rawStart : 0.0) + ctx.volume.timeOffset
-            ctx.apply(to: bufferListInOut, frames: Int(sourceFrames), startTime: startSec)
+            guard rawStart.isFinite else { return }
+            let startSec = rawStart + ctx.volume.timeOffset
+            let rawDur = CMTimeGetSeconds(timeRange.duration)
+            let frameStep: Double? = (rawDur.isFinite && rawDur > 0 && sourceFrames > 0) ? (rawDur / Double(sourceFrames)) : nil
+            ctx.apply(to: bufferListInOut, frames: Int(sourceFrames), startTime: startSec, frameStep: frameStep)
         }
     )
     var tap: MTAudioProcessingTap?
@@ -347,19 +377,759 @@ private final class StudioSilenceSource {
     deinit { try? FileManager.default.removeItem(at: url) }
 }
 
+struct StudioMixPlan {
+    static let sampleRate: Double = 48_000.0
+    static let sampleRateInt: Int = 48_000
+
+    struct PlannedClip {
+        var clip: StudioClip
+        let sourceKey: String
+        let sourcePath: String
+        let sourceChannel: Int?
+        let duration: Double
+        let startFrame: Int64
+        let endFrame: Int64
+        let sourceStartFrame: Int64
+    }
+
+    struct Lane {
+        let track: Int
+        let sourceKey: String
+        let sourcePath: String
+        let sourceChannel: Int?
+        let clips: [PlannedClip]
+    }
+
+    let lanes: [Lane]
+    let trackVolumes: [Int: StudioTrackVolume]
+    let totalDuration: Double
+    let totalFrames: Int64
+
+    init(payload: [String: Any]) throws {
+        let sources = try (payload["sources"] as? [[String: Any]] ?? []).map { try StudioSource($0) }
+        let rawClips = try (payload["clips"] as? [[String: Any]] ?? []).map { try StudioClip($0) }
+        let clips = rawClips.enumerated().sorted { lhs, rhs in
+            if lhs.element.start != rhs.element.start { return lhs.element.start < rhs.element.start }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+        let parsedTrackVolumes = try (payload["tracks"] as? [[String: Any]] ?? []).map { try StudioTrackVolume($0) }
+        var trackVolumeMap = [Int: StudioTrackVolume]()
+        for tv in parsedTrackVolumes { trackVolumeMap[tv.track] = tv }
+        guard !clips.isEmpty else { throw StudioError.message("Add some audio to the timeline first.") }
+
+        var sourceMap = [String: StudioSource]()
+        for source in sources { sourceMap[source.id] = source }
+        var assetDurations = [String: Double]()
+
+        var planned = [PlannedClip]()
+        planned.reserveCapacity(clips.count)
+        var trackLastIndex = [Int: Int]()
+        var maxEnd = 0.0
+
+        for var clip in clips {
+            let actualDuration: Double
+            let sourceKey: String
+            let sourcePath: String
+            let sourceChannel: Int?
+            if clip.isSilence {
+                actualDuration = clip.duration
+                sourceKey = "__silence__"
+                sourcePath = ""
+                sourceChannel = nil
+            } else {
+                guard let source = sourceMap[clip.sourceID] else {
+                    throw StudioError.message("A clip's source file is missing from the project.")
+                }
+                let path = source.effectivePath
+                let assetDuration: Double
+                if let cached = assetDurations[source.id] {
+                    assetDuration = cached
+                } else {
+                    let loaded = try AudioEngine.cachedAudioAsset(at: path)
+                    assetDuration = loaded.duration
+                    assetDurations[source.id] = assetDuration
+                }
+                guard clip.sourceStart < assetDuration else {
+                    throw StudioError.message("A clip begins past the end of its source audio.")
+                }
+                actualDuration = min(clip.duration, assetDuration - clip.sourceStart)
+                sourceKey = source.id
+                sourcePath = path
+                sourceChannel = source.effectiveChannelIndex
+            }
+            if let previous = trackLastIndex[clip.track], !clip.isSilence, !planned[previous].clip.isSilence {
+                let left = planned[previous]
+                if abs(left.clip.start + left.duration - clip.start) < 0.000001 {
+                    let continuous = left.clip.sourceID == clip.sourceID &&
+                        abs(left.clip.sourceStart + left.duration - clip.sourceStart) < 0.000001
+                    if !continuous && left.clip.fadeOut == 0 && clip.fadeIn == 0 {
+                        planned[previous].clip.fadeOut = max(0, min(0.005, left.duration / 2, left.duration - left.clip.fadeIn))
+                        clip.fadeIn = max(0, min(0.005, actualDuration / 2, actualDuration - clip.fadeOut))
+                    }
+                }
+            }
+            if !clip.isSilence {
+                if let previous = trackLastIndex[clip.track] {
+                    let prevEnd = planned[previous].clip.start + planned[previous].duration
+                    if clip.start + actualDuration >= prevEnd - 0.000001 {
+                        trackLastIndex[clip.track] = planned.count
+                    }
+                } else {
+                    trackLastIndex[clip.track] = planned.count
+                }
+            }
+            let startFrame = Int64((clip.start * Self.sampleRate).rounded())
+            let endFrame = max(startFrame + 1, Int64(((clip.start + actualDuration) * Self.sampleRate).rounded()))
+            let sourceStartFrame = Int64((clip.sourceStart * Self.sampleRate).rounded())
+            maxEnd = max(maxEnd, clip.start + actualDuration)
+            planned.append(PlannedClip(
+                clip: clip,
+                sourceKey: sourceKey,
+                sourcePath: sourcePath,
+                sourceChannel: sourceChannel,
+                duration: actualDuration,
+                startFrame: startFrame,
+                endFrame: endFrame,
+                sourceStartFrame: sourceStartFrame
+            ))
+        }
+
+        // Rescale fade lengths against actualDuration after de-click updates.
+        for i in 0..<planned.count {
+            let dur = planned[i].duration
+            let boundedIn = min(dur, max(0, planned[i].clip.fadeIn))
+            let boundedOut = min(dur, max(0, planned[i].clip.fadeOut))
+            let scale = min(1.0, dur / max(dur, boundedIn + boundedOut))
+            planned[i].clip.fadeIn = boundedIn * scale
+            planned[i].clip.fadeOut = boundedOut * scale
+        }
+
+        var laneBuilders = [(track: Int, sourceKey: String, sourcePath: String, sourceChannel: Int?, endFrame: Int64, clips: [PlannedClip])]()
+        for pc in planned where !pc.clip.isSilence {
+            if let idx = laneBuilders.firstIndex(where: { $0.track == pc.clip.track && $0.sourceKey == pc.sourceKey && $0.endFrame <= pc.startFrame }) {
+                laneBuilders[idx].clips.append(pc)
+                laneBuilders[idx].endFrame = pc.endFrame
+            } else {
+                laneBuilders.append((pc.clip.track, pc.sourceKey, pc.sourcePath, pc.sourceChannel, pc.endFrame, [pc]))
+            }
+        }
+        lanes = laneBuilders.map { Lane(track: $0.track, sourceKey: $0.sourceKey, sourcePath: $0.sourcePath, sourceChannel: $0.sourceChannel, clips: $0.clips) }
+        trackVolumes = trackVolumeMap
+        totalDuration = maxEnd
+        totalFrames = maxEnd > 0 ? max(1, Int64((maxEnd * Self.sampleRate).rounded())) : 0
+    }
+}
+
+final class StudioSourceReader {
+    private static let fastBufferCapacity: AVAudioFrameCount = 8192
+    private static let maxSequentialSkipFrames: Int64 = 12_000
+
+    private let path: String
+    private let sourceChannel: Int?
+    private let sampleRate: Double = StudioMixPlan.sampleRate
+
+    // Fast path: 48 kHz linear PCM via AVAudioFile
+    private var audioFile: AVAudioFile?
+    private var pcmBuffer: AVAudioPCMBuffer?
+    private var audioFileLength: Int64 = 0
+    private var audioFileChannels: Int = 0
+
+    // General streaming path: AVAssetReader on single-file AVURLAsset
+    private var asset: AVURLAsset?
+    private var track: AVAssetTrack?
+    private var nativeChannels: Int = 2
+    private var reader: AVAssetReader?
+    private var output: AVAssetReaderTrackOutput?
+    private var stagingL = [Float]()
+    private var stagingR = [Float]()
+    private var stagingOffset = 0
+    private var stagingCount = 0
+    private var stagingStartFrame: Int64 = 0
+    private var nextDecodedFrame: Int64 = 0
+    private var readerEOF = false
+    private var awaitingFirstBuffer = false
+    private var copyScratch = [Float]()
+
+    init(path: String, sourceChannel: Int?) throws {
+        self.path = path
+        self.sourceChannel = sourceChannel
+        let url = URL(fileURLWithPath: path)
+
+        if let af = try? AVAudioFile(forReading: url) {
+            let fileFmt = af.fileFormat
+            let procFmt = af.processingFormat
+            let ch = Int(fileFmt.channelCount)
+            let isPCM = fileFmt.streamDescription.pointee.mFormatID == kAudioFormatLinearPCM
+            let is48k = abs(fileFmt.sampleRate - sampleRate) < 0.5 && abs(procFmt.sampleRate - sampleRate) < 0.5
+            let isFloatNonInterleaved = procFmt.commonFormat == .pcmFormatFloat32 && !procFmt.isInterleaved
+            let channelOK = (sourceChannel != nil && sourceChannel! >= 0 && sourceChannel! < ch) ||
+                (sourceChannel == nil && ch >= 1 && ch <= 2)
+            if isPCM && is48k && isFloatNonInterleaved && channelOK,
+               let buf = AVAudioPCMBuffer(pcmFormat: procFmt, frameCapacity: Self.fastBufferCapacity) {
+                audioFile = af
+                pcmBuffer = buf
+                audioFileLength = max(0, af.length)
+                audioFileChannels = ch
+                return
+            }
+        }
+
+        let loaded = try AudioEngine.cachedAudioAsset(at: path)
+        asset = loaded.asset
+        track = loaded.track
+        if let desc = loaded.track.formatDescriptions.first {
+            let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc as! CMAudioFormatDescription)
+            nativeChannels = max(1, Int(asbd?.pointee.mChannelsPerFrame ?? 2))
+        }
+        if let ch = sourceChannel, ch < 0 || ch >= nativeChannels {
+            throw StudioError.message("This audio file does not contain channel \(ch + 1).")
+        }
+    }
+
+    deinit {
+        reader?.cancelReading()
+    }
+
+    func read(fromFrame: Int64, count: Int, intoLeft left: inout [Float], intoRight right: inout [Float]) {
+        guard count > 0 else { return }
+        if left.count < count { left = [Float](repeating: 0, count: count) }
+        if right.count < count { right = [Float](repeating: 0, count: count) }
+        for i in 0..<count {
+            left[i] = 0
+            right[i] = 0
+        }
+        guard fromFrame >= 0 else { return }
+        if let af = audioFile, let buf = pcmBuffer {
+            readFromAudioFile(af, buffer: buf, fromFrame: fromFrame, count: count, intoLeft: &left, intoRight: &right)
+        } else {
+            readFromAssetReader(fromFrame: fromFrame, count: count, intoLeft: &left, intoRight: &right)
+        }
+    }
+
+    private func readFromAudioFile(
+        _ af: AVAudioFile,
+        buffer: AVAudioPCMBuffer,
+        fromFrame: Int64,
+        count: Int,
+        intoLeft left: inout [Float],
+        intoRight right: inout [Float]
+    ) {
+        guard fromFrame < audioFileLength else { return }
+        if af.framePosition != fromFrame {
+            af.framePosition = fromFrame
+        }
+        var written = 0
+        let remainingTotal = min(Int64(count), audioFileLength - fromFrame)
+        while written < Int(remainingTotal) {
+            let want = AVAudioFrameCount(min(Int64(Self.fastBufferCapacity), remainingTotal - Int64(written)))
+            buffer.frameLength = 0
+            do {
+                try af.read(into: buffer, frameCount: want)
+            } catch {
+                break
+            }
+            let got = Int(buffer.frameLength)
+            guard got > 0, let channels = buffer.floatChannelData else { break }
+            let availCh = min(audioFileChannels, Int(buffer.format.channelCount))
+            guard availCh >= 1 else { break }
+            if let ch = sourceChannel, ch >= 0, ch < availCh {
+                let src = channels[ch]
+                for i in 0..<got {
+                    let s = src[i]
+                    left[written + i] = s
+                    right[written + i] = s
+                }
+            } else if availCh == 1 {
+                let src = channels[0]
+                for i in 0..<got {
+                    let s = src[i]
+                    left[written + i] = s
+                    right[written + i] = s
+                }
+            } else {
+                let srcL = channels[0]
+                let srcR = channels[1]
+                for i in 0..<got {
+                    left[written + i] = srcL[i]
+                    right[written + i] = srcR[i]
+                }
+            }
+            written += got
+        }
+    }
+
+    private func openAssetReader(at frame: Int64) {
+        reader?.cancelReading()
+        reader = nil
+        output = nil
+        stagingL.removeAll(keepingCapacity: true)
+        stagingR.removeAll(keepingCapacity: true)
+        stagingOffset = 0
+        stagingCount = 0
+        stagingStartFrame = frame
+        nextDecodedFrame = frame
+        readerEOF = false
+        awaitingFirstBuffer = true
+
+        guard let asset, let track else {
+            readerEOF = true
+            return
+        }
+        do {
+            let r = try AVAssetReader(asset: asset)
+            r.timeRange = CMTimeRange(start: CMTime(value: max(0, frame), timescale: 48_000), duration: .positiveInfinity)
+            var settings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+                AVSampleRateKey: sampleRate,
+                AVLinearPCMBitDepthKey: 32,
+                AVLinearPCMIsFloatKey: true,
+                AVLinearPCMIsBigEndianKey: false,
+                AVLinearPCMIsNonInterleaved: false
+            ]
+            if sourceChannel == nil && nativeChannels > 2 {
+                settings[AVNumberOfChannelsKey] = 2
+            }
+            let out = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
+            out.alwaysCopiesSampleData = false
+            guard r.canAdd(out) else {
+                readerEOF = true
+                return
+            }
+            r.add(out)
+            guard r.startReading() else {
+                readerEOF = true
+                return
+            }
+            reader = r
+            output = out
+        } catch {
+            readerEOF = true
+        }
+    }
+
+    private func pullNextBuffer(requestedFrame: Int64) -> Bool {
+        guard let output, !readerEOF else { return false }
+        while let sb = output.copyNextSampleBuffer() {
+            guard let block = CMSampleBufferGetDataBuffer(sb),
+                  let desc = CMSampleBufferGetFormatDescription(sb),
+                  let format = CMAudioFormatDescriptionGetStreamBasicDescription(desc) else { continue }
+            let chCount = max(1, Int(format.pointee.mChannelsPerFrame))
+            var totalLength = 0
+            var lengthAtOffset = 0
+            var rawPtr: UnsafeMutablePointer<Int8>?
+            let ptrStatus = CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: &lengthAtOffset, totalLengthOut: &totalLength, dataPointerOut: &rawPtr)
+            guard totalLength >= 4 * chCount else { continue }
+            let floatCount = totalLength / 4
+            let frames = floatCount / chCount
+            guard frames > 0 else { continue }
+
+            var trimFront = 0
+            var padFront = 0
+            if awaitingFirstBuffer {
+                let ptsSec = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb))
+                let ptsFrame = ptsSec.isFinite ? Int64((ptsSec * sampleRate).rounded()) : requestedFrame
+                if ptsFrame < requestedFrame {
+                    let skip = requestedFrame - ptsFrame
+                    if skip >= Int64(frames) {
+                        continue
+                    }
+                    trimFront = Int(skip)
+                } else if ptsFrame > requestedFrame {
+                    padFront = Int(min(Int64(48_000 * 10), ptsFrame - requestedFrame))
+                }
+                awaitingFirstBuffer = false
+                stagingStartFrame = requestedFrame
+                nextDecodedFrame = requestedFrame
+            } else {
+                stagingStartFrame = nextDecodedFrame
+            }
+
+            let copyFrames = frames - trimFront
+            let totalOut = padFront + copyFrames
+            stagingL.removeAll(keepingCapacity: true)
+            stagingR.removeAll(keepingCapacity: true)
+            stagingL.reserveCapacity(totalOut)
+            stagingR.reserveCapacity(totalOut)
+            if padFront > 0 {
+                stagingL.append(contentsOf: repeatElement(0, count: padFront))
+                stagingR.append(contentsOf: repeatElement(0, count: padFront))
+            }
+
+            func appendInterleaved(_ samples: UnsafePointer<Float>) {
+                if let ch = sourceChannel, ch >= 0, ch < chCount {
+                    for f in trimFront..<frames {
+                        let v = samples[f * chCount + ch]
+                        stagingL.append(v)
+                        stagingR.append(v)
+                    }
+                } else if chCount == 1 {
+                    for f in trimFront..<frames {
+                        let v = samples[f]
+                        stagingL.append(v)
+                        stagingR.append(v)
+                    }
+                } else {
+                    for f in trimFront..<frames {
+                        let base = f * chCount
+                        stagingL.append(samples[base])
+                        stagingR.append(samples[base + 1])
+                    }
+                }
+            }
+
+            if ptrStatus == kCMBlockBufferNoErr, lengthAtOffset >= totalLength, let rawPtr {
+                rawPtr.withMemoryRebound(to: Float.self, capacity: floatCount) { samples in
+                    appendInterleaved(samples)
+                }
+            } else {
+                if copyScratch.count < floatCount { copyScratch = [Float](repeating: 0, count: floatCount) }
+                let copyStatus = copyScratch.withUnsafeMutableBytes { dest in
+                    CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: totalLength, destination: dest.baseAddress!)
+                }
+                if copyStatus != kCMBlockBufferNoErr {
+                    readerEOF = true
+                    return false
+                }
+                copyScratch.withUnsafeBufferPointer { buf in
+                    appendInterleaved(buf.baseAddress!)
+                }
+            }
+
+            stagingOffset = 0
+            stagingCount = stagingL.count
+            nextDecodedFrame = stagingStartFrame + Int64(stagingCount)
+            return true
+        }
+        readerEOF = true
+        return false
+    }
+
+    private func readFromAssetReader(
+        fromFrame: Int64,
+        count: Int,
+        intoLeft left: inout [Float],
+        intoRight right: inout [Float]
+    ) {
+        let curFrame = stagingStartFrame + Int64(stagingOffset)
+        let stagedEnd = stagingStartFrame + Int64(stagingCount)
+        if reader == nil || fromFrame < curFrame || fromFrame > stagedEnd + Self.maxSequentialSkipFrames {
+            openAssetReader(at: fromFrame)
+        } else if fromFrame > curFrame {
+            var remainingSkip = fromFrame - curFrame
+            while remainingSkip > 0 {
+                let avail = stagingCount - stagingOffset
+                if avail > 0 {
+                    let take = min(Int64(avail), remainingSkip)
+                    stagingOffset += Int(take)
+                    remainingSkip -= take
+                } else {
+                    if !pullNextBuffer(requestedFrame: fromFrame) {
+                        return
+                    }
+                    let newCur = stagingStartFrame + Int64(stagingOffset)
+                    if newCur > fromFrame {
+                        return
+                    }
+                    remainingSkip = max(0, fromFrame - newCur)
+                }
+            }
+        }
+
+        var written = 0
+        while written < count {
+            let avail = stagingCount - stagingOffset
+            if avail <= 0 {
+                if !pullNextBuffer(requestedFrame: fromFrame + Int64(written)) {
+                    break
+                }
+                continue
+            }
+            let take = min(avail, count - written)
+            for i in 0..<take {
+                left[written + i] = stagingL[stagingOffset + i]
+                right[written + i] = stagingR[stagingOffset + i]
+            }
+            stagingOffset += take
+            written += take
+        }
+    }
+}
+
+final class StudioTimelineRenderer {
+    private final class TrackScratch {
+        var left: [Float]
+        var right: [Float]
+        var maxClipGain: [Float]
+        init(capacity: Int) {
+            left = [Float](repeating: 0, count: capacity)
+            right = [Float](repeating: 0, count: capacity)
+            maxClipGain = [Float](repeating: 0, count: capacity)
+        }
+        func ensureCapacity(_ capacity: Int) {
+            if left.count < capacity {
+                left = [Float](repeating: 0, count: capacity)
+                right = [Float](repeating: 0, count: capacity)
+                maxClipGain = [Float](repeating: 0, count: capacity)
+            }
+        }
+    }
+
+    let plan: StudioMixPlan
+    private var clipCursors: [Int]
+    private var readers: [StudioSourceReader?]
+    private var readerInitFailed: [Bool]
+    private var mixL: [Float]
+    private var mixR: [Float]
+    private var clipL: [Float]
+    private var clipR: [Float]
+    private var trackScratches = [Int: TrackScratch]()
+    private var activeTracks = [Int]()
+    private var activeTrackSet = Set<Int>()
+    private var activeRegions = [StudioVolumeRegion]()
+
+    init(plan: StudioMixPlan, initialCapacity: Int = 4096) {
+        self.plan = plan
+        clipCursors = [Int](repeating: 0, count: plan.lanes.count)
+        readers = [StudioSourceReader?](repeating: nil, count: plan.lanes.count)
+        readerInitFailed = [Bool](repeating: false, count: plan.lanes.count)
+        let cap = max(1, initialCapacity)
+        mixL = [Float](repeating: 0, count: cap)
+        mixR = [Float](repeating: 0, count: cap)
+        clipL = [Float](repeating: 0, count: cap)
+        clipR = [Float](repeating: 0, count: cap)
+    }
+
+    func seek(toFrame frame: Int64) {
+        for laneIdx in 0..<plan.lanes.count {
+            let clips = plan.lanes[laneIdx].clips
+            var lo = 0
+            var hi = clips.count
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if clips[mid].endFrame <= frame {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            clipCursors[laneIdx] = lo
+        }
+    }
+
+    private func readerForLane(_ laneIdx: Int) -> StudioSourceReader? {
+        if let existing = readers[laneIdx] { return existing }
+        if readerInitFailed[laneIdx] { return nil }
+        let lane = plan.lanes[laneIdx]
+        do {
+            let r = try StudioSourceReader(path: lane.sourcePath, sourceChannel: lane.sourceChannel)
+            readers[laneIdx] = r
+            return r
+        } catch {
+            readerInitFailed[laneIdx] = true
+            return nil
+        }
+    }
+
+    private func scratchForTrack(_ track: Int, frameCount: Int) -> TrackScratch {
+        if let existing = trackScratches[track] {
+            existing.ensureCapacity(frameCount)
+            return existing
+        }
+        let created = TrackScratch(capacity: max(4096, frameCount))
+        trackScratches[track] = created
+        return created
+    }
+
+    func renderBlock(startFrame: Int64, frameCount: Int) -> (left: [Float], right: [Float]) {
+        var outL = mixL
+        var outR = mixR
+        renderBlock(startFrame: startFrame, frameCount: frameCount, intoLeft: &outL, intoRight: &outR)
+        mixL = outL
+        mixR = outR
+        return (outL, outR)
+    }
+
+    func renderBlock(startFrame: Int64, frameCount: Int, intoLeft outL: inout [Float], intoRight outR: inout [Float]) {
+        guard frameCount > 0 else { return }
+        if outL.count < frameCount { outL = [Float](repeating: 0, count: frameCount) }
+        if outR.count < frameCount { outR = [Float](repeating: 0, count: frameCount) }
+        if clipL.count < frameCount { clipL = [Float](repeating: 0, count: frameCount) }
+        if clipR.count < frameCount { clipR = [Float](repeating: 0, count: frameCount) }
+        for i in 0..<frameCount {
+            outL[i] = 0
+            outR[i] = 0
+        }
+
+        let blockEndFrame = startFrame + Int64(frameCount)
+        activeTracks.removeAll(keepingCapacity: true)
+        activeTrackSet.removeAll(keepingCapacity: true)
+
+        for laneIdx in 0..<plan.lanes.count {
+            let clips = plan.lanes[laneIdx].clips
+            var cursor = clipCursors[laneIdx]
+            while cursor < clips.count && clips[cursor].endFrame <= startFrame {
+                cursor += 1
+            }
+            clipCursors[laneIdx] = cursor
+            var idx = cursor
+            while idx < clips.count && clips[idx].startFrame < blockEndFrame {
+                let pc = clips[idx]
+                let a = max(startFrame, pc.startFrame)
+                let b = min(blockEndFrame, pc.endFrame)
+                let n = Int(b - a)
+                if n > 0, let reader = readerForLane(laneIdx) {
+                    let srcStart = pc.sourceStartFrame + (a - pc.startFrame)
+                    reader.read(fromFrame: srcStart, count: n, intoLeft: &clipL, intoRight: &clipR)
+                    let scratch = scratchForTrack(pc.clip.track, frameCount: frameCount)
+                    if activeTrackSet.insert(pc.clip.track).inserted {
+                        activeTracks.append(pc.clip.track)
+                        for i in 0..<frameCount {
+                            scratch.left[i] = 0
+                            scratch.right[i] = 0
+                            scratch.maxClipGain[i] = 0
+                        }
+                    }
+                    let dstBase = Int(a - startFrame)
+                    let fadeIn = pc.clip.fadeIn
+                    let fadeOut = pc.clip.fadeOut
+                    let duration = pc.duration
+                    let baseClipGain = pc.clip.gain
+                    if fadeIn == 0 && fadeOut == 0 {
+                        let g = Float(baseClipGain)
+                        for i in 0..<n {
+                            let d = dstBase + i
+                            scratch.left[d] += clipL[i] * g
+                            scratch.right[d] += clipR[i] * g
+                            if g > scratch.maxClipGain[d] { scratch.maxClipGain[d] = g }
+                        }
+                    } else {
+                        let localStartFrame = a - pc.startFrame
+                        let invSR = 1.0 / StudioMixPlan.sampleRate
+                        for i in 0..<n {
+                            let localT = Double(localStartFrame + Int64(i)) * invSR
+                            let incoming = fadeIn > 0 ? min(1.0, max(0.0, localT / fadeIn)) : 1.0
+                            let outgoing = fadeOut > 0 ? min(1.0, max(0.0, (duration - localT) / fadeOut)) : 1.0
+                            let g = Float(baseClipGain * min(incoming, outgoing))
+                            let d = dstBase + i
+                            scratch.left[d] += clipL[i] * g
+                            scratch.right[d] += clipR[i] * g
+                            if g > scratch.maxClipGain[d] { scratch.maxClipGain[d] = g }
+                        }
+                    }
+                }
+                idx += 1
+            }
+        }
+
+        let invSR = 1.0 / StudioMixPlan.sampleRate
+        for trackID in activeTracks {
+            guard let scratch = trackScratches[trackID] else { continue }
+            let tv = plan.trackVolumes[trackID]
+            let baseGain = tv?.gain ?? 1.0
+            let timeOffset = tv?.timeOffset ?? 0.0
+            let blockStartSec = Double(startFrame) * invSR + timeOffset
+            let blockEndSec = Double(blockEndFrame) * invSR + timeOffset
+
+            activeRegions.removeAll(keepingCapacity: true)
+            if let regions = tv?.regions, !regions.isEmpty {
+                for r in regions {
+                    if r.start > blockEndSec { break }
+                    if r.end >= blockStartSec {
+                        activeRegions.append(r)
+                    }
+                }
+            }
+
+            if activeRegions.isEmpty {
+                let tg = Float(baseGain)
+                for i in 0..<frameCount {
+                    var l = scratch.left[i] * tg
+                    var r = scratch.right[i] * tg
+                    if scratch.maxClipGain[i] * tg > 1.000001 {
+                        l = studioSoftLimit(l)
+                        r = studioSoftLimit(r)
+                    }
+                    outL[i] += l
+                    outR[i] += r
+                }
+            } else {
+                for i in 0..<frameCount {
+                    let t = Double(startFrame + Int64(i)) * invSR + timeOffset
+                    var mul = 1.0
+                    for reg in activeRegions {
+                        mul *= reg.multiplier(at: t)
+                    }
+                    let tg = Float(baseGain * mul)
+                    var l = scratch.left[i] * tg
+                    var r = scratch.right[i] * tg
+                    if scratch.maxClipGain[i] * tg > 1.000001 {
+                        l = studioSoftLimit(l)
+                        r = studioSoftLimit(r)
+                    }
+                    outL[i] += l
+                    outR[i] += r
+                }
+            }
+        }
+
+        for i in 0..<frameCount {
+            let l = outL[i]
+            let r = outR[i]
+            outL[i] = l.isFinite ? max(-1.0, min(1.0, l)) : 0
+            outR[i] = r.isFinite ? max(-1.0, min(1.0, r)) : 0
+        }
+    }
+}
+
 final class AudioEngine {
     private static let silenceSource = Result { try StudioSilenceSource() }
+    private static let streamFormat = AVAudioFormat(standardFormatWithSampleRate: StudioMixPlan.sampleRate, channels: 2)!
+    private static let initialChunkFrames = 2048
+    private static let chunkFrames = 4096
+    private static let targetLookaheadBuffers = 8
+
+    private final class StreamSession {
+        let token = UUID()
+        let generation: UUID
+        let playbackID: String
+        let renderer: StudioTimelineRenderer
+        let totalFrames: Int64
+        let lock = NSLock()
+        var nextFrame: Int64
+        var queuedBuffers = 0
+        var finishedScheduling = false
+        var sampleL = [Float](repeating: 0, count: chunkFrames)
+        var sampleR = [Float](repeating: 0, count: chunkFrames)
+
+        init(generation: UUID, playbackID: String, renderer: StudioTimelineRenderer, startFrame: Int64) {
+            self.generation = generation
+            self.playbackID = playbackID
+            self.renderer = renderer
+            self.totalFrames = renderer.plan.totalFrames
+            self.nextFrame = startFrame
+        }
+    }
+
     var eventHandler: ((String, [String: Any]) -> Void)?
-    private var player: AVPlayer?
+    private var engine: AVAudioEngine?
+    private var playerNode: AVAudioPlayerNode?
+    private var timePitchNode: AVAudioUnitTimePitch?
+    private let playbackQueue = DispatchQueue(label: "studio.audio.playback", qos: .userInteractive)
+    private let playbackLock = NSLock()
+    private var activeStream: StreamSession?
+    private var configChangeObserver: NSObjectProtocol?
     private var playbackTimer: Timer?
-    private var endObserver: NSObjectProtocol?
+    private var activePlan: StudioMixPlan?
     private var activeDuration = 0.0
-    private var activeRender: StudioRender?
+    private var isPlaying = false
+    private var playbackAnchorTime = 0.0
+    private var lastKnownTime = 0.0
+    private var streamStartHostTime: UInt64 = 0
     private var requestedRate: Float = 1
     private var playbackGeneration = UUID()
-    private var seekGeneration = UUID()
-    private var isSeeking = false
     private var activePlaybackID = ""
+    private var testAudioTap: ((AVAudioPCMBuffer, AVAudioTime) -> Void)?
+    private var testAudioTapInstalled = false
     var mutedForTesting = false
     #if os(iOS)
     private var interruptionObserver: NSObjectProtocol?
@@ -398,11 +1168,106 @@ final class AudioEngine {
 
     deinit {
         playbackTimer?.invalidate()
-        if let endObserver = endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        playbackLock.lock()
+        activeStream = nil
+        playerNode?.stop()
+        playbackLock.unlock()
+        if testAudioTapInstalled {
+            timePitchNode?.removeTap(onBus: 0)
+            testAudioTapInstalled = false
+        }
+        engine?.stop()
+        if let configChangeObserver { NotificationCenter.default.removeObserver(configChangeObserver) }
         #if os(iOS)
         if let interruptionObserver { NotificationCenter.default.removeObserver(interruptionObserver) }
         if let routeChangeObserver { NotificationCenter.default.removeObserver(routeChangeObserver) }
         #endif
+    }
+
+    func installTestAudioTap(_ handler: @escaping (AVAudioPCMBuffer, AVAudioTime) -> Void) {
+        testAudioTap = handler
+        if let tp = timePitchNode, !testAudioTapInstalled {
+            tp.installTap(onBus: 0, bufferSize: 2048, format: Self.streamFormat) { [weak self] buffer, time in
+                self?.testAudioTap?(buffer, time)
+            }
+            testAudioTapInstalled = true
+        }
+    }
+
+    func removeTestAudioTap() {
+        testAudioTap = nil
+        if testAudioTapInstalled {
+            timePitchNode?.removeTap(onBus: 0)
+            testAudioTapInstalled = false
+        }
+    }
+
+    private func ensureEngineReady() throws -> (engine: AVAudioEngine, playerNode: AVAudioPlayerNode, timePitchNode: AVAudioUnitTimePitch) {
+        if let engine, let playerNode, let timePitchNode {
+            engine.mainMixerNode.outputVolume = mutedForTesting ? 0.0 : 1.0
+            if let _ = testAudioTap, !testAudioTapInstalled {
+                timePitchNode.installTap(onBus: 0, bufferSize: 2048, format: Self.streamFormat) { [weak self] buffer, time in
+                    self?.testAudioTap?(buffer, time)
+                }
+                testAudioTapInstalled = true
+            }
+            if !engine.isRunning {
+                try engine.start()
+            }
+            return (engine, playerNode, timePitchNode)
+        }
+        let eng = AVAudioEngine()
+        let node = AVAudioPlayerNode()
+        let tp = AVAudioUnitTimePitch()
+        eng.attach(node)
+        eng.attach(tp)
+        eng.connect(node, to: tp, format: Self.streamFormat)
+        eng.connect(tp, to: eng.mainMixerNode, format: Self.streamFormat)
+        eng.mainMixerNode.outputVolume = mutedForTesting ? 0.0 : 1.0
+        if let _ = testAudioTap {
+            tp.installTap(onBus: 0, bufferSize: 2048, format: Self.streamFormat) { [weak self] buffer, time in
+                self?.testAudioTap?(buffer, time)
+            }
+            testAudioTapInstalled = true
+        }
+        if let configChangeObserver { NotificationCenter.default.removeObserver(configChangeObserver) }
+        configChangeObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: eng,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, self.isPlaying, let plan = self.activePlan else { return }
+            let resumeTime = self.currentPlaybackTime()
+            do {
+                try self.startStreaming(plan: plan, startTime: resumeTime, generation: self.playbackGeneration, playbackID: self.activePlaybackID)
+            } catch {
+                self.pause()
+            }
+        }
+        try eng.start()
+        engine = eng
+        playerNode = node
+        timePitchNode = tp
+        return (eng, node, tp)
+    }
+
+    private func currentPlaybackTime() -> Double {
+        guard isPlaying, let node = playerNode,
+              let nodeTime = node.lastRenderTime,
+              nodeTime.isSampleTimeValid,
+              nodeTime.isHostTimeValid,
+              nodeTime.hostTime >= streamStartHostTime,
+              let pt = node.playerTime(forNodeTime: nodeTime),
+              pt.sampleRate > 0 else {
+            return min(activeDuration, max(0, lastKnownTime))
+        }
+        let elapsed = Double(pt.sampleTime) / pt.sampleRate
+        guard elapsed.isFinite, elapsed >= 0 else {
+            return min(activeDuration, max(0, lastKnownTime))
+        }
+        let computed = min(activeDuration, max(0, playbackAnchorTime + elapsed))
+        lastKnownTime = computed
+        return computed
     }
 
     #if os(iOS)
@@ -577,7 +1442,7 @@ final class AudioEngine {
     private static let assetCacheLock = NSLock()
     private static var assetCache = [String: CachedAudioAsset]()
 
-    private static func cachedAudioAsset(at path: String) throws -> (asset: AVURLAsset, track: AVAssetTrack, duration: Double) {
+    fileprivate static func cachedAudioAsset(at path: String) throws -> (asset: AVURLAsset, track: AVAssetTrack, duration: Double) {
         let fm = FileManager.default
         guard fm.fileExists(atPath: path) else { throw StudioError.message("Audio file not found: \(path)") }
         let attrs = try? fm.attributesOfItem(atPath: path)
@@ -619,7 +1484,7 @@ final class AudioEngine {
         for source in sources { sourceMap[source.id] = source }
         var assets = [String: (asset: AVURLAsset, track: AVAssetTrack, duration: Double)]()
         let composition = AVMutableComposition()
-        var lanes = [(track: Int, sourceKey: String, end: Double, compositionTrack: AVMutableCompositionTrack)]()
+        var lanes = [(track: Int, sourceKey: String, end: Double, cmEnd: CMTime, compositionTrack: AVMutableCompositionTrack)]()
         var trackLastEnvelope = [Int: Int]()
         var envelopes = [StudioRender.Envelope]()
         envelopes.reserveCapacity(clips.count)
@@ -658,21 +1523,35 @@ final class AudioEngine {
                 guard let newTrack = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
                     throw StudioError.message("Cannot create an audio track.")
                 }
-                lanes.append((clip.track, sourceKey, 0, newTrack)); index = lanes.count - 1
+                lanes.append((clip.track, sourceKey, 0, .zero, newTrack)); index = lanes.count - 1
+            }
+            let cmStart = CMTime(seconds: clip.start, preferredTimescale: 48_000)
+            let laneEnd = lanes[index].cmEnd
+            let insertBase: CMTime
+            if CMTimeCompare(laneEnd, cmStart) > 0, CMTimeGetSeconds(CMTimeSubtract(laneEnd, cmStart)) <= 2.0 / 48_000.0 {
+                insertBase = laneEnd
+            } else {
+                insertBase = cmStart
             }
             if clip.isSilence {
                 // A real zero-PCM segment is necessary: AVFoundation drops empty
                 // ranges at the end and cannot export an entirely empty track.
                 var offset = 0.0
+                var cursorCM = insertBase
                 while offset < actualDuration - 0.5 / 48_000 {
                     let length = min(StudioSilenceSource.duration, actualDuration - offset)
-                    let range = CMTimeRange(start: .zero, duration: CMTime(seconds: length, preferredTimescale: 48_000))
-                    try lanes[index].compositionTrack.insertTimeRange(range, of: sourceTrack, at: CMTime(seconds: clip.start + offset, preferredTimescale: 48_000))
+                    let durCM = CMTime(seconds: length, preferredTimescale: 48_000)
+                    let range = CMTimeRange(start: .zero, duration: durCM)
+                    try lanes[index].compositionTrack.insertTimeRange(range, of: sourceTrack, at: cursorCM)
+                    cursorCM = CMTimeAdd(cursorCM, durCM)
                     offset += length
                 }
+                lanes[index].cmEnd = cursorCM
             } else {
-                let range = CMTimeRange(start: CMTime(seconds: clip.sourceStart, preferredTimescale: 48_000), duration: CMTime(seconds: actualDuration, preferredTimescale: 48_000))
-                try lanes[index].compositionTrack.insertTimeRange(range, of: sourceTrack, at: CMTime(seconds: clip.start, preferredTimescale: 48_000))
+                let durCM = CMTime(seconds: actualDuration, preferredTimescale: 48_000)
+                let range = CMTimeRange(start: CMTime(seconds: clip.sourceStart, preferredTimescale: 48_000), duration: durCM)
+                try lanes[index].compositionTrack.insertTimeRange(range, of: sourceTrack, at: insertBase)
+                lanes[index].cmEnd = CMTimeAdd(insertBase, durCM)
             }
             // De-click discontinuous, abutting edits without moving the splice
             // or changing an explicit fade. Leave continuous source splits alone.
@@ -831,21 +1710,18 @@ final class AudioEngine {
         return LaneEnvelopeState(volume: endVol, flatStart: flatStart)
     }
 
-    private func startPlaybackTimer(for player: AVPlayer, generation: UUID, playbackID: String) {
+    private func startPlaybackTimer(generation: UUID, playbackID: String) {
         playbackTimer?.invalidate()
-        let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self, weak player] t in
-            guard let self = self, let player = player,
-                  self.player === player, self.playbackGeneration == generation else {
+        let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] t in
+            guard let self, self.isPlaying, self.playbackGeneration == generation else {
                 t.invalidate()
                 return
             }
-            if self.isSeeking { return }
-            let raw = CMTimeGetSeconds(player.currentTime())
-            let current = raw.isFinite ? min(self.activeDuration, max(0, raw)) : 0
-            let currentRate = Double(player.rate)
+            let current = self.currentPlaybackTime()
+            let currentRate = Double(self.requestedRate)
             self.eventHandler?("playback", [
                 "time": current,
-                "playing": player.rate != 0,
+                "playing": true,
                 "rate": currentRate,
                 "playbackId": playbackID
             ])
@@ -854,60 +1730,180 @@ final class AudioEngine {
         playbackTimer = timer
     }
 
+    private func renderChunkBuffer(session: StreamSession, count: Int) -> (buffer: AVAudioPCMBuffer, isFinal: Bool)? {
+        let remaining = session.totalFrames - session.nextFrame
+        guard remaining > 0 else {
+            session.finishedScheduling = true
+            return nil
+        }
+        let n = Int(min(Int64(count), remaining))
+        let start = session.nextFrame
+        session.renderer.renderBlock(startFrame: start, frameCount: n, intoLeft: &session.sampleL, intoRight: &session.sampleR)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: Self.streamFormat, frameCapacity: AVAudioFrameCount(n)) else {
+            return nil
+        }
+        buffer.frameLength = AVAudioFrameCount(n)
+        if let dstL = buffer.floatChannelData?[0], let dstR = buffer.floatChannelData?[1] {
+            session.sampleL.withUnsafeBufferPointer { srcL in
+                dstL.update(from: srcL.baseAddress!, count: n)
+            }
+            session.sampleR.withUnsafeBufferPointer { srcR in
+                dstR.update(from: srcR.baseAddress!, count: n)
+            }
+        }
+        session.nextFrame += Int64(n)
+        let isFinal = session.nextFrame >= session.totalFrames
+        if isFinal {
+            session.finishedScheduling = true
+        }
+        return (buffer, isFinal)
+    }
+
+    private func fillLookahead(for session: StreamSession, firstChunk: Bool = false) {
+        let target = Self.targetLookaheadBuffers
+        while true {
+            playbackLock.lock()
+            let isCurrent = activeStream?.token == session.token
+            playbackLock.unlock()
+            guard isCurrent else { return }
+
+            session.lock.lock()
+            let shouldSchedule = !session.finishedScheduling && session.queuedBuffers < target
+            let chunkCount = firstChunk ? Self.initialChunkFrames : Self.chunkFrames
+            if !shouldSchedule {
+                session.lock.unlock()
+                return
+            }
+            let rendered = renderChunkBuffer(session: session, count: chunkCount)
+            if rendered != nil {
+                session.queuedBuffers += 1
+            }
+            session.lock.unlock()
+
+            guard let (buffer, isFinal) = rendered else { return }
+            let token = session.token
+            let generation = session.generation
+            let playbackID = session.playbackID
+
+            playbackLock.lock()
+            guard activeStream?.token == token, let node = playerNode else {
+                playbackLock.unlock()
+                return
+            }
+            if isFinal {
+                node.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                    session.lock.lock()
+                    session.queuedBuffers = max(0, session.queuedBuffers - 1)
+                    session.lock.unlock()
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self else { return }
+                        self.playbackLock.lock()
+                        let stillCurrent = self.activeStream?.token == token
+                        if stillCurrent {
+                            self.activeStream = nil
+                            self.playerNode?.stop()
+                        }
+                        self.playbackLock.unlock()
+                        guard stillCurrent, self.playbackGeneration == generation else { return }
+                        self.playbackTimer?.invalidate()
+                        self.playbackTimer = nil
+                        self.isPlaying = false
+                        self.lastKnownTime = self.activeDuration
+                        self.engine?.pause()
+                        self.eventHandler?("playback", [
+                            "time": self.activeDuration,
+                            "playing": false,
+                            "rate": 0.0,
+                            "playbackId": playbackID
+                        ])
+                    }
+                }
+            } else {
+                node.scheduleBuffer(buffer, completionCallbackType: .dataConsumed) { [weak self] _ in
+                    session.lock.lock()
+                    session.queuedBuffers = max(0, session.queuedBuffers - 1)
+                    session.lock.unlock()
+                    self?.playbackQueue.async { [weak self] in
+                        self?.fillLookahead(for: session)
+                    }
+                }
+            }
+            playbackLock.unlock()
+            if firstChunk { return }
+        }
+    }
+
+    private func startStreaming(plan: StudioMixPlan, startTime: Double, generation: UUID, playbackID: String) throws {
+        let (_, node, tp) = try ensureEngineReady()
+        tp.rate = requestedRate
+        tp.bypass = abs(requestedRate - 1.0) < 1e-4
+
+        let startFrame = max(0, min(plan.totalFrames, Int64((startTime * StudioMixPlan.sampleRate).rounded())))
+        let renderer = StudioTimelineRenderer(plan: plan)
+        renderer.seek(toFrame: startFrame)
+        let session = StreamSession(generation: generation, playbackID: playbackID, renderer: renderer, startFrame: startFrame)
+
+        playbackLock.lock()
+        activeStream = session
+        node.stop()
+        playbackLock.unlock()
+
+        playbackAnchorTime = startTime
+        lastKnownTime = startTime
+        isPlaying = true
+
+        // Render and schedule the opening chunk synchronously for crisp startup, then fill lookahead asynchronously.
+        fillLookahead(for: session, firstChunk: true)
+        playbackQueue.async { [weak self] in
+            self?.fillLookahead(for: session)
+        }
+        streamStartHostTime = mach_absolute_time()
+        playbackLock.lock()
+        if activeStream?.token == session.token {
+            node.play()
+        }
+        playbackLock.unlock()
+    }
+
     func play(payload: [String: Any]) throws -> [String: Any] {
         #if os(iOS)
         activateAudioSessionIfNeeded()
         #endif
-        let rendered = try Self.render(payload: payload, buildMix: false)
-        let composition = rendered.composition
+        let plan = try StudioMixPlan(payload: payload)
         pause()
         let generation = UUID()
         playbackGeneration = generation
         let playbackID = payload["playbackId"] as? String ?? UUID().uuidString
         activePlaybackID = playbackID
-        playbackTimer?.invalidate(); playbackTimer = nil
-        if let endObserver = endObserver { NotificationCenter.default.removeObserver(endObserver); self.endObserver = nil }
-        activeDuration = CMTimeGetSeconds(composition.duration)
-        activeRender = rendered
-        let requestedTime = (payload["time"] as? NSNumber)?.doubleValue ?? 0
-        let time = min(activeDuration, max(0, requestedTime.isFinite ? requestedTime : 0))
-        let item = AVPlayerItem(asset: composition)
-        item.audioMix = try Self.mixStarting(at: time, rendered: rendered)
-        item.audioTimePitchAlgorithm = .timeDomain
-        let player = AVPlayer(playerItem: item)
-        player.automaticallyWaitsToMinimizeStalling = false
-        if mutedForTesting { player.isMuted = true }
-        self.player = player
+        activeDuration = plan.totalDuration
+        activePlan = plan
         requestedRate = Float(max(0.5, min(2.0, (payload["rate"] as? NSNumber)?.doubleValue ?? 1.0)))
-        isSeeking = true
-        let seekGen = UUID()
-        seekGeneration = seekGen
-        endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self, weak player] _ in
-            guard let self = self, self.player === player, self.playbackGeneration == generation else { return }
-            self.playbackTimer?.invalidate(); self.playbackTimer = nil
-            self.isSeeking = false
-            player?.pause()
-            self.eventHandler?("playback", ["time": self.activeDuration, "playing": false, "rate": 0.0, "playbackId": playbackID])
+        let requestedTime = (payload["time"] as? NSNumber)?.doubleValue ?? 0
+        let startTime = min(activeDuration, max(0, requestedTime.isFinite ? requestedTime : 0))
+        if plan.totalFrames == 0 || startTime >= activeDuration - 1.0 / 96_000.0 {
+            lastKnownTime = activeDuration
+            isPlaying = false
+            eventHandler?("playback", ["time": activeDuration, "playing": false, "rate": 0.0, "playbackId": playbackID])
+            return ["duration": activeDuration, "time": activeDuration, "playing": false, "rate": 0.0, "playbackId": playbackID]
         }
-        player.seek(to: CMTime(seconds: time, preferredTimescale: 48_000), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak player] finished in
-            guard finished, let self = self, let player = player,
-                  self.player === player, self.playbackGeneration == generation, self.seekGeneration == seekGen else { return }
-            self.isSeeking = false
-            player.playImmediately(atRate: self.requestedRate)
-            self.eventHandler?("playback", ["time": time, "playing": true, "rate": Double(self.requestedRate), "playbackId": playbackID])
-            self.startPlaybackTimer(for: player, generation: generation, playbackID: playbackID)
-        }
-        return ["duration": activeDuration, "time": time, "playing": true, "rate": Double(requestedRate), "playbackId": playbackID]
+        try startStreaming(plan: plan, startTime: startTime, generation: generation, playbackID: playbackID)
+        eventHandler?("playback", ["time": startTime, "playing": true, "rate": Double(requestedRate), "playbackId": playbackID])
+        startPlaybackTimer(generation: generation, playbackID: playbackID)
+        return ["duration": activeDuration, "time": startTime, "playing": true, "rate": Double(requestedRate), "playbackId": playbackID]
     }
 
     @discardableResult func pause() -> [String: Any] {
+        let time = currentPlaybackTime()
         playbackGeneration = UUID()
-        seekGeneration = UUID()
-        isSeeking = false
-        playbackTimer?.invalidate(); playbackTimer = nil
-        player?.pause()
-        let raw = player.map { CMTimeGetSeconds($0.currentTime()) } ?? 0
-        let time = raw.isFinite ? min(activeDuration, max(0, raw)) : 0
+        playbackTimer?.invalidate()
+        playbackTimer = nil
+        playbackLock.lock()
+        activeStream = nil
+        playerNode?.stop()
+        playbackLock.unlock()
+        isPlaying = false
+        lastKnownTime = time
+        engine?.pause()
         eventHandler?("playback", ["time": time, "playing": false, "rate": 0.0, "playbackId": activePlaybackID])
         return ["time": time, "playing": false, "rate": 0.0, "playbackId": activePlaybackID]
     }
@@ -915,41 +1911,33 @@ final class AudioEngine {
     func setRate(rate: Double) -> [String: Any] {
         let clamped = Float(max(0.5, min(2.0, rate.isFinite ? rate : 1.0)))
         requestedRate = clamped
-        let isPlaying = (player?.rate ?? 0) != 0
-        if isPlaying {
-            player?.playImmediately(atRate: clamped)
+        let currentlyPlaying = isPlaying
+        if currentlyPlaying, let tp = timePitchNode {
+            tp.rate = clamped
+            tp.bypass = abs(clamped - 1.0) < 1e-4
         }
-        let raw = player.map { CMTimeGetSeconds($0.currentTime()) } ?? 0
-        let current = raw.isFinite ? min(activeDuration, max(0, raw)) : 0
-        if isPlaying {
+        let current = currentPlaybackTime()
+        if currentlyPlaying {
             eventHandler?("playback", ["time": current, "playing": true, "rate": Double(clamped), "playbackId": activePlaybackID])
         }
-        return ["time": current, "playing": isPlaying, "rate": Double(clamped), "playbackId": activePlaybackID]
+        return ["time": current, "playing": currentlyPlaying, "rate": Double(clamped), "playbackId": activePlaybackID]
     }
 
     func seek(time: Double) -> [String: Any] {
         let value = min(activeDuration, max(0, time.isFinite ? time : 0))
-        if let rendered = activeRender, let updatedMix = try? Self.mixStarting(at: value, rendered: rendered) {
-            player?.currentItem?.audioMix = updatedMix
-        }
-        let wasPlaying = (player?.rate ?? 0) != 0
-        let generation = playbackGeneration
-        let seekGen = UUID()
-        seekGeneration = seekGen
-        isSeeking = true
-        player?.seek(to: CMTime(seconds: value, preferredTimescale: 48_000), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak player] finished in
-            guard finished, let self = self, let player = player,
-                  self.player === player, self.playbackGeneration == generation, self.seekGeneration == seekGen else { return }
-            self.isSeeking = false
-            if wasPlaying {
-                player.playImmediately(atRate: self.requestedRate)
+        let wasPlaying = isPlaying
+        lastKnownTime = value
+        if wasPlaying, let plan = activePlan {
+            if plan.totalFrames == 0 || value >= activeDuration - 1.0 / 96_000.0 {
+                pause()
+                return ["time": value, "playbackId": activePlaybackID]
             }
-            self.eventHandler?("playback", [
-                "time": value,
-                "playing": wasPlaying,
-                "rate": wasPlaying ? Double(self.requestedRate) : 0.0,
-                "playbackId": self.activePlaybackID
-            ])
+            do {
+                try startStreaming(plan: plan, startTime: value, generation: playbackGeneration, playbackID: activePlaybackID)
+            } catch {
+                pause()
+                return ["time": value, "playbackId": activePlaybackID]
+            }
         }
         eventHandler?("playback", [
             "time": value,
@@ -964,19 +1952,18 @@ final class AudioEngine {
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 try validateExportDestination(payload: payload, destination: destination)
-                let rendered = try render(payload: payload)
-                let composition = rendered.composition
+                let plan = try StudioMixPlan(payload: payload)
                 let temporary = destination.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).\(format)")
                 if format == "wav" {
                     do {
-                        try exportWAV(composition: composition, audioMix: rendered.audioMix, to: temporary, progress: progress)
+                        try exportWAV(plan: plan, to: temporary, progress: progress)
                         try validateExportDestination(payload: payload, destination: destination)
                         try publish(temporary: temporary, destination: destination)
                         completion(nil)
                     } catch { try? FileManager.default.removeItem(at: temporary); throw error }
                 } else {
                     do {
-                        try exportM4A(composition: composition, audioMix: rendered.audioMix, to: temporary, progress: progress)
+                        try exportM4A(plan: plan, to: temporary, progress: progress)
                         try validateExportDestination(payload: payload, destination: destination)
                         try publish(temporary: temporary, destination: destination)
                         completion(nil)
@@ -984,6 +1971,176 @@ final class AudioEngine {
                 }
             } catch { completion(error) }
         }
+    }
+
+    static func exportWAV(plan: StudioMixPlan, to url: URL, progress: (Double) -> Void) throws {
+        let sampleRate = StudioMixPlan.sampleRateInt
+        let channelCount = 2
+        let frameSize = channelCount * 2
+        guard plan.totalDuration.isFinite, plan.totalDuration > 0, plan.totalFrames > 0 else {
+            throw StudioError.message("The timeline is empty.")
+        }
+        let totalFrames = plan.totalFrames
+        let expectedSize = totalFrames * Int64(frameSize)
+        guard expectedSize < Int64(UInt32.max) - 36 else {
+            throw StudioError.message("This timeline exceeds the 4 GB WAV limit. Choose M4A or export a shorter edit.")
+        }
+        guard FileManager.default.createFile(atPath: url.path, contents: wavHeader(dataSize: UInt32(expectedSize), sampleRate: UInt32(sampleRate), channels: UInt16(channelCount))) else {
+            throw StudioError.message("Cannot create the output file.")
+        }
+        let file = try FileHandle(forWritingTo: url)
+        defer { try? file.close() }
+        try file.seekToEnd()
+
+        let renderer = StudioTimelineRenderer(plan: plan)
+        let blockFrames = 4096
+        var left = [Float](repeating: 0, count: blockFrames)
+        var right = [Float](repeating: 0, count: blockFrames)
+        var pcm = [Int16](repeating: 0, count: blockFrames * 2)
+        var cursor: Int64 = 0
+
+        while cursor < totalFrames {
+            let n = Int(min(Int64(blockFrames), totalFrames - cursor))
+            renderer.renderBlock(startFrame: cursor, frameCount: n, intoLeft: &left, intoRight: &right)
+            for i in 0..<n {
+                let lv = max(-32768.0, min(32767.0, (Double(left[i]) * 32768.0).rounded()))
+                let rv = max(-32768.0, min(32767.0, (Double(right[i]) * 32768.0).rounded()))
+                pcm[i * 2] = Int16(lv).littleEndian
+                pcm[i * 2 + 1] = Int16(rv).littleEndian
+            }
+            let byteCount = n * frameSize
+            let chunk = pcm.withUnsafeBytes { raw in
+                Data(bytes: raw.baseAddress!, count: byteCount)
+            }
+            try file.write(contentsOf: chunk)
+            cursor += Int64(n)
+            progress(min(1, Double(cursor) / Double(totalFrames)))
+        }
+        try file.synchronize()
+        progress(1)
+    }
+
+    static func exportM4A(plan: StudioMixPlan, to url: URL, progress: (Double) -> Void) throws {
+        let sampleRate = StudioMixPlan.sampleRateInt
+        let channelCount = 2
+        let frameSize = channelCount * 2
+        guard plan.totalDuration.isFinite, plan.totalDuration > 0, plan.totalFrames > 0 else {
+            throw StudioError.message("The timeline is empty.")
+        }
+        let writer = try AVAssetWriter(outputURL: url, fileType: .m4a)
+        let writerInput = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: sampleRate,
+            AVNumberOfChannelsKey: channelCount,
+            AVEncoderBitRateKey: 192_000
+        ])
+        writerInput.expectsMediaDataInRealTime = false
+        guard writer.canAdd(writerInput) else { throw StudioError.message("Cannot create an M4A export.") }
+        writer.add(writerInput)
+
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: Double(sampleRate),
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: UInt32(frameSize),
+            mFramesPerPacket: 1,
+            mBytesPerFrame: UInt32(frameSize),
+            mChannelsPerFrame: UInt32(channelCount),
+            mBitsPerChannel: 16,
+            mReserved: 0
+        )
+        var formatDesc: CMAudioFormatDescription?
+        let fmtStatus = CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault,
+            asbd: &asbd,
+            layoutSize: 0,
+            layout: nil,
+            magicCookieSize: 0,
+            magicCookie: nil,
+            extensions: nil,
+            formatDescriptionOut: &formatDesc
+        )
+        guard fmtStatus == noErr, let formatDesc else {
+            throw StudioError.message("Cannot initialize audio format for M4A export.")
+        }
+
+        guard writer.startWriting() else { throw writer.error ?? StudioError.message("Cannot create an M4A export.") }
+        writer.startSession(atSourceTime: .zero)
+
+        let renderer = StudioTimelineRenderer(plan: plan)
+        let blockFrames = 4096
+        var left = [Float](repeating: 0, count: blockFrames)
+        var right = [Float](repeating: 0, count: blockFrames)
+        var pcm = [Int16](repeating: 0, count: blockFrames * 2)
+        var cursor: Int64 = 0
+        let totalFrames = plan.totalFrames
+
+        while cursor < totalFrames {
+            let n = Int(min(Int64(blockFrames), totalFrames - cursor))
+            renderer.renderBlock(startFrame: cursor, frameCount: n, intoLeft: &left, intoRight: &right)
+            for i in 0..<n {
+                let lv = max(-32768.0, min(32767.0, (Double(left[i]) * 32768.0).rounded()))
+                let rv = max(-32768.0, min(32767.0, (Double(right[i]) * 32768.0).rounded()))
+                pcm[i * 2] = Int16(lv)
+                pcm[i * 2 + 1] = Int16(rv)
+            }
+            let byteCount = n * frameSize
+            var block: CMBlockBuffer?
+            let bbStatus = CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault,
+                memoryBlock: nil,
+                blockLength: byteCount,
+                blockAllocator: kCFAllocatorDefault,
+                customBlockSource: nil,
+                offsetToData: 0,
+                dataLength: byteCount,
+                flags: 0,
+                blockBufferOut: &block
+            )
+            guard bbStatus == kCMBlockBufferNoErr, let block else {
+                writer.cancelWriting()
+                throw StudioError.message("Cannot allocate audio buffer for M4A export.")
+            }
+            let copyStatus = pcm.withUnsafeBytes { raw in
+                CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: byteCount)
+            }
+            guard copyStatus == kCMBlockBufferNoErr else {
+                writer.cancelWriting()
+                throw StudioError.message("Cannot copy audio samples for M4A export.")
+            }
+            var sampleBuffer: CMSampleBuffer?
+            let pts = CMTime(value: cursor, timescale: Int32(sampleRate))
+            let sbStatus = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+                allocator: kCFAllocatorDefault,
+                dataBuffer: block,
+                formatDescription: formatDesc,
+                sampleCount: n,
+                presentationTimeStamp: pts,
+                packetDescriptions: nil,
+                sampleBufferOut: &sampleBuffer
+            )
+            guard sbStatus == noErr, let sampleBuffer else {
+                writer.cancelWriting()
+                throw StudioError.message("Cannot construct audio sample buffer for M4A export.")
+            }
+            while !writerInput.isReadyForMoreMediaData {
+                Thread.sleep(forTimeInterval: 0.002)
+            }
+            if !writerInput.append(sampleBuffer) {
+                writer.cancelWriting()
+                throw writer.error ?? StudioError.message("Audio export did not finish.")
+            }
+            cursor += Int64(n)
+            progress(min(0.99, Double(cursor) / Double(totalFrames)))
+        }
+        writerInput.markAsFinished()
+        let sem = DispatchSemaphore(value: 0)
+        writer.finishWriting { sem.signal() }
+        sem.wait()
+        guard writer.status == .completed else {
+            throw writer.error ?? StudioError.message("Audio export did not finish.")
+        }
+        progress(1)
     }
 
     static func exportM4A(composition: AVComposition, audioMix: AVAudioMix? = nil, to url: URL, progress: (Double) -> Void) throws {
@@ -1649,6 +2806,341 @@ final class AudioEngine {
         guard abs(lOutL0 - monoRefNormalized) < 0.005, abs(rOutL1 - monoRefNormalized) < 0.005 else {
             throw StudioError.message("Self-test: split-stereo loudness mismatch vs native mono (mono=\(monoRefNormalized), splitL=\(lOutL0), splitR=\(rOutL1)).")
         }
-        print("PASS: audio import, waveform peaks, reordered clip frequencies, timeline gap, overlapping tracks, audible fade/volume envelopes, seeking within fades, trailing and pure silence, WAV/M4A parity, review playback identity, invalid input rejection, original source protection (direct, symlink, hardlink), 3-speaker non-ripple merged render, track global/local volume mixing & soft limiter, playback speed clock sync, and split-stereo L/R channel isolation.")
+
+        print("Testing unified mixer multi-segment continuity across mono, split-stereo, 44.1kHz WAV, and M4A…")
+        let longMonoURL = directory.appendingPathComponent("long-mono-48k.wav")
+        let longMonoFrames = sampleRate * 24
+        var longMonoData = wavHeader(dataSize: UInt32(longMonoFrames * 2), sampleRate: UInt32(sampleRate), channels: 1)
+        for f in 0..<longMonoFrames {
+            var v = Int16(sin(Double(f) / Double(sampleRate) * 440.0 * 2 * .pi) * 8_000.0).littleEndian
+            withUnsafeBytes(of: &v) { longMonoData.append(contentsOf: $0) }
+        }
+        try longMonoData.write(to: longMonoURL)
+        let longMonoSrc = try inspect(url: longMonoURL)
+
+        let longSplitURL = directory.appendingPathComponent("long-split-48k.wav")
+        var longSplitData = wavHeader(dataSize: UInt32(longMonoFrames * 4), sampleRate: UInt32(sampleRate), channels: 2)
+        for f in 0..<longMonoFrames {
+            var lv = Int16(sin(Double(f) / Double(sampleRate) * 440.0 * 2 * .pi) * 8_000.0).littleEndian
+            var rv = Int16(sin(Double(f) / Double(sampleRate) * 660.0 * 2 * .pi) * 8_000.0).littleEndian
+            withUnsafeBytes(of: &lv) { longSplitData.append(contentsOf: $0) }
+            withUnsafeBytes(of: &rv) { longSplitData.append(contentsOf: $0) }
+        }
+        try longSplitData.write(to: longSplitURL)
+        let longSplitSrcs = try inspectSplitStereo(url: longSplitURL)
+
+        let long44URL = directory.appendingPathComponent("long-stereo-44k.wav")
+        let long44Frames = rate44 * 24
+        var long44Data = wavHeader(dataSize: UInt32(long44Frames * 4), sampleRate: UInt32(rate44), channels: 2)
+        for f in 0..<long44Frames {
+            var v = Int16(sin(Double(f) / Double(rate44) * 330.0 * 2 * .pi) * 8_000.0).littleEndian
+            withUnsafeBytes(of: &v) { long44Data.append(contentsOf: $0); long44Data.append(contentsOf: $0) }
+        }
+        try long44Data.write(to: long44URL)
+        let long44Src = try inspect(url: long44URL)
+
+        let longM4aURL = directory.appendingPathComponent("long-aac.m4a")
+        let longM4aSem = DispatchSemaphore(value: 0)
+        var longM4aErr: Error?
+        export(payload: [
+            "sources": [longMonoSrc],
+            "clips": [["id": "lm", "sourceId": longMonoSrc["id"]!, "sourceStart": 0.0, "duration": 24.0, "start": 0.0, "track": 0]]
+        ], to: longM4aURL, format: "m4a", progress: { _ in }) { err in longM4aErr = err; longM4aSem.signal() }
+        guard longM4aSem.wait(timeout: .now() + 60) == .success else { throw StudioError.message("Self-test: long M4A source export timed out.") }
+        if let longM4aErr { throw longM4aErr }
+        let longM4aSrc = try inspect(url: longM4aURL)
+
+        func renderRange(plan: StudioMixPlan, startFrame: Int64, frameCount: Int) -> ([Float], [Float]) {
+            let renderer = StudioTimelineRenderer(plan: plan)
+            renderer.seek(toFrame: startFrame)
+            var outL = [Float](repeating: 0, count: frameCount)
+            var outR = [Float](repeating: 0, count: frameCount)
+            var tmpL = [Float](repeating: 0, count: 4096)
+            var tmpR = [Float](repeating: 0, count: 4096)
+            var done = 0
+            while done < frameCount {
+                let n = min(4096, frameCount - done)
+                renderer.renderBlock(startFrame: startFrame + Int64(done), frameCount: n, intoLeft: &tmpL, intoRight: &tmpR)
+                for i in 0..<n {
+                    outL[done + i] = tmpL[i]
+                    outR[done + i] = tmpR[i]
+                }
+                done += n
+            }
+            return (outL, outR)
+        }
+        func sliceRms(_ samples: [Float], _ from: Double, _ to: Double) -> Double {
+            let i0 = max(0, min(samples.count, Int((from * Double(sampleRate)).rounded())))
+            let i1 = max(i0, min(samples.count, Int((to * Double(sampleRate)).rounded())))
+            guard i1 > i0 else { return 0 }
+            var sum = 0.0
+            for i in i0..<i1 { let v = Double(samples[i]); sum += v * v }
+            return sqrt(sum / Double(i1 - i0))
+        }
+
+        // Build 10 non-contiguous clips (cuts + gaps) with track gain 1.25, cosine region 0.5x on clip 5, and clip boost 2.0x on clip 7
+        var segClips = [[String: Any]]()
+        var segExpected = [(start: Double, end: Double, expectedRatio: Double)]()
+        var cursorT = 0.0
+        for i in 0..<10 {
+            let dur = 0.4
+            let gap = (i % 3 == 1) ? 0.2 : 0.0
+            let clipGain = (i == 7) ? 2.0 : 1.0
+            let isInRegion = (i == 5)
+            segClips.append([
+                "id": "seg\(i)",
+                "sourceId": "__SRC__",
+                "sourceStart": Double(i) * 2.0,
+                "duration": dur,
+                "start": cursorT,
+                "track": 0,
+                "gain": clipGain
+            ])
+            let expectedMul = 1.25 * clipGain * (isInRegion ? 0.5 : 1.0)
+            segExpected.append((cursorT, cursorT + dur, expectedMul))
+            cursorT += dur + gap
+        }
+        let regionWindow = segExpected[5]
+        let formatCases: [(String, [[String: Any]], String)] = [
+            ("mono-48k", [longMonoSrc], longMonoSrc["id"] as! String),
+            ("split-L-48k", longSplitSrcs, longSplitSrcs[0]["id"] as! String),
+            ("split-R-48k", longSplitSrcs, longSplitSrcs[1]["id"] as! String),
+            ("stereo-44k", [long44Src], long44Src["id"] as! String),
+            ("aac-m4a", [longM4aSrc], longM4aSrc["id"] as! String)
+        ]
+        for (label, srcs, sid) in formatCases {
+            let clipsForCase = segClips.map { c -> [String: Any] in
+                var copy = c; copy["sourceId"] = sid; return copy
+            }
+            let payload: [String: Any] = [
+                "sources": srcs,
+                "clips": clipsForCase,
+                "tracks": [[
+                    "id": 0,
+                    "gain": 1.25,
+                    "volumeRegions": [[
+                        "id": "vr",
+                        "start": regionWindow.start,
+                        "end": regionWindow.end,
+                        "gain": 0.5,
+                        "ramp": 0.05
+                    ]]
+                ]]
+            ]
+            let plan = try StudioMixPlan(payload: payload)
+            let (contL, contR) = renderRange(plan: plan, startFrame: 0, frameCount: Int(plan.totalFrames))
+            let tol = (label == "aac-m4a") ? 0.08 : 0.04
+            for (idx, exp) in segExpected.enumerated() {
+                let gotL = sliceRms(contL, exp.start + 0.08, exp.end - 0.08) / monoRefNormalized
+                let gotR = sliceRms(contR, exp.start + 0.08, exp.end - 0.08) / monoRefNormalized
+                let expected = min(exp.expectedRatio, 1.0 / monoRefNormalized)
+                guard abs(gotL - expected) < tol && abs(gotR - expected) < tol else {
+                    throw StudioError.message("Self-test: \(label) clip \(idx) wrong continuous level (got=\(gotL)/\(gotR), expected=\(expected)).")
+                }
+            }
+            // Compare restarted playback directly at clips 3, 6, 9 against continuous playback
+            for restartIdx in [3, 6, 9] {
+                let exp = segExpected[restartIdx]
+                let startF = Int64(((exp.start + 0.05) * Double(sampleRate)).rounded())
+                let countF = Int((0.25 * Double(sampleRate)).rounded())
+                let (reL, reR) = renderRange(plan: plan, startFrame: startF, frameCount: countF)
+                let contRatio = sliceRms(contL, exp.start + 0.08, exp.start + 0.28)
+                let reRatioL = sliceRms(reL, 0.03, 0.23)
+                let reRatioR = sliceRms(reR, 0.03, 0.23)
+                guard abs(reRatioL / max(1e-6, contRatio) - 1.0) < 0.03 && abs(reRatioR / max(1e-6, contRatio) - 1.0) < 0.03 else {
+                    throw StudioError.message("Self-test: \(label) restart at clip \(restartIdx) differed from continuous (cont=\(contRatio), restart=\(reRatioL)/\(reRatioR)).")
+                }
+            }
+            // Verify production export (WAV + M4A) matches for split-L and aac-m4a
+            if label == "split-L-48k" || label == "aac-m4a" {
+                let expWav = directory.appendingPathComponent("unified-\(label).wav")
+                let expM4a = directory.appendingPathComponent("unified-\(label).m4a")
+                let s1 = DispatchSemaphore(value: 0); var e1: Error?
+                export(payload: payload, to: expWav, format: "wav", progress: { _ in }) { err in e1 = err; s1.signal() }
+                guard s1.wait(timeout: .now() + 60) == .success else { throw StudioError.message("Self-test: unified WAV export timed out (\(label)).") }
+                if let e1 { throw e1 }
+                let wavBytes = try Data(contentsOf: expWav)
+                let s2 = DispatchSemaphore(value: 0); var e2: Error?
+                export(payload: payload, to: expM4a, format: "m4a", progress: { _ in }) { err in e2 = err; s2.signal() }
+                guard s2.wait(timeout: .now() + 60) == .success else { throw StudioError.message("Self-test: unified M4A export timed out (\(label)).") }
+                if let e2 { throw e2 }
+                let m4aSrc = try inspect(url: expM4a)
+                let m4aPlan = try StudioMixPlan(payload: ["sources": [m4aSrc], "clips": [["id": "chk", "sourceId": m4aSrc["id"]!, "sourceStart": 0.0, "duration": plan.totalDuration, "start": 0.0, "track": 0]]])
+                let (m4aL, _) = renderRange(plan: m4aPlan, startFrame: 0, frameCount: Int(m4aPlan.totalFrames))
+                for idx in [0, 3, 5, 7, 9] {
+                    let exp = segExpected[idx]
+                    let wR = stereoChannelRms(exp.start + 0.08, exp.end - 0.08, channel: 0, in: wavBytes) / monoRefNormalized
+                    let mR = sliceRms(m4aL, exp.start + 0.08, exp.end - 0.08) / monoRefNormalized
+                    guard abs(wR - exp.expectedRatio) < 0.08 && abs(mR - exp.expectedRatio) < 0.12 else {
+                        throw StudioError.message("Self-test: unified export mismatch on \(label) clip \(idx) (wav=\(wR), m4a=\(mR), expected=\(exp.expectedRatio)).")
+                    }
+                }
+            }
+        }
+
+        print("Testing soft-knee limiter ordering and per-sample boost isolation…")
+        let peakURL = directory.appendingPathComponent("loud-peak.wav")
+        let peakFrames = sampleRate * 4
+        var peakData = wavHeader(dataSize: UInt32(peakFrames * 2), sampleRate: UInt32(sampleRate), channels: 1)
+        for f in 0..<peakFrames {
+            // 0.85 peak sine for first 2s, 0.95 peak sine for next 2s
+            let amp = f < sampleRate * 2 ? 0.85 : 0.95
+            var v = Int16((sin(Double(f) / Double(sampleRate) * 440.0 * 2 * .pi) * amp * 32767.0).rounded()).littleEndian
+            withUnsafeBytes(of: &v) { peakData.append(contentsOf: $0) }
+        }
+        try peakData.write(to: peakURL)
+        let peakSrc = try inspect(url: peakURL)
+        let peakId = peakSrc["id"] as! String
+
+        // Case 1: 0.85 peak * clip gain 0.25 * track gain 3.0 = 0.75 * 0.85 = 0.6375 peak (NO soft-knee limiting!)
+        let orderPlan = try StudioMixPlan(payload: [
+            "sources": [peakSrc],
+            "clips": [["id": "ord", "sourceId": peakId, "sourceStart": 0.0, "duration": 1.0, "start": 0.0, "track": 0, "gain": 0.25]],
+            "tracks": [["id": 0, "gain": 3.0]]
+        ])
+        let (ordL, _) = renderRange(plan: orderPlan, startFrame: 0, frameCount: sampleRate)
+        let expectedLinearRms = 0.85 * 0.75 / sqrt(2.0)
+        let gotOrderRms = sliceRms(ordL, 0.1, 0.9)
+        guard abs(gotOrderRms / expectedLinearRms - 1.0) < 0.005 else {
+            throw StudioError.message("Self-test: soft-knee limiter crushed un-boosted effective gain (got=\(gotOrderRms), expected=\(expectedLinearRms)).")
+        }
+
+        // Case 2: Normal 0.95-peak clip (gain=1.0) continuously split after a boosted clip (gain=2.0) on same lane:
+        // normal clip must NOT be compressed, and zero boost leakage at the exact boundary frame.
+        let isoPlan = try StudioMixPlan(payload: [
+            "sources": [peakSrc],
+            "clips": [
+                ["id": "boost", "sourceId": peakId, "sourceStart": 2.0, "duration": 1.0, "start": 0.0, "track": 0, "gain": 2.0],
+                ["id": "norm", "sourceId": peakId, "sourceStart": 3.0, "duration": 1.0, "start": 1.0, "track": 0, "gain": 1.0]
+            ]
+        ])
+        let (isoL, _) = renderRange(plan: isoPlan, startFrame: 0, frameCount: sampleRate * 2)
+        let expectedNormRms = 0.95 / sqrt(2.0)
+        let gotNormRms = sliceRms(isoL, 1.1, 1.9)
+        guard abs(gotNormRms / expectedNormRms - 1.0) < 0.005 else {
+            throw StudioError.message("Self-test: boosted clip caused soft-knee compression on normal clip (got=\(gotNormRms), expected=\(expectedNormRms)).")
+        }
+        // Check exact boundary sample at t = 1.0s (frame 48000) and near-peak frame 48027
+        let boundaryCheckFrame = sampleRate + 27
+        let refFrame = sampleRate * 3 + 27
+        let expectedBoundarySample = sin(Double(refFrame) / Double(sampleRate) * 440.0 * 2 * .pi) * 0.95
+        guard abs(Double(isoL[sampleRate])) < 0.002,
+              abs(Double(isoL[boundaryCheckFrame]) - expectedBoundarySample) < 0.02 else {
+            throw StudioError.message("Self-test: clip boost leaked past clip boundary (got0=\(isoL[sampleRate]), got27=\(isoL[boundaryCheckFrame]), expected27=\(expectedBoundarySample)).")
+        }
+
+        print("Testing seek accuracy inside fades, volume regions, and clip boosts…")
+        let seekAccPlan = try StudioMixPlan(payload: [
+            "sources": [longMonoSrc],
+            "clips": [
+                ["id": "sa1", "sourceId": longMonoSrc["id"]!, "sourceStart": 0.0, "duration": 2.0, "start": 0.0, "track": 0, "fadeIn": 0.5, "fadeOut": 0.5, "gain": 1.0],
+                ["id": "sa2", "sourceId": longMonoSrc["id"]!, "sourceStart": 2.0, "duration": 1.0, "start": 2.0, "track": 0, "gain": 1.5]
+            ],
+            "tracks": [[
+                "id": 0,
+                "gain": 1.0,
+                "volumeRegions": [["id": "svr", "start": 0.6, "end": 1.4, "gain": 0.4, "ramp": 0.1]]
+            ]]
+        ])
+        let (saContL, _) = renderRange(plan: seekAccPlan, startFrame: 0, frameCount: Int(seekAccPlan.totalFrames))
+        for seekT in [0.15, 0.65, 1.0, 1.65, 2.2] {
+            let sf = Int64((seekT * Double(sampleRate)).rounded())
+            let (saSeekL, _) = renderRange(plan: seekAccPlan, startFrame: sf, frameCount: sampleRate / 4)
+            let cR = sliceRms(saContL, seekT, seekT + 0.25)
+            let sR = sliceRms(saSeekL, 0.0, 0.25)
+            guard abs(sR / max(1e-6, cR) - 1.0) < 0.01 else {
+                throw StudioError.message("Self-test: seek at \(seekT)s diverged from continuous mix (cont=\(cR), seek=\(sR)).")
+            }
+        }
+
+        print("Testing live AVAudioEngine multi-segment playback (continuous vs restart) and live seek…")
+        let liveEngine = AudioEngine()
+        liveEngine.mutedForTesting = true
+        let tapLock = NSLock()
+        var tapSamples = [Float]()
+        var tapActive = false
+        liveEngine.installTestAudioTap { buffer, _ in
+            guard let ch = buffer.floatChannelData?[0] else { return }
+            let n = Int(buffer.frameLength)
+            tapLock.lock()
+            if tapActive {
+                for i in 0..<n { tapSamples.append(ch[i]) }
+            }
+            tapLock.unlock()
+        }
+        // 6 non-contiguous split-stereo L clips (0.4s each = 2.4s total, played at 2.0x = ~1.2s wall clock)
+        let liveClips: [[String: Any]] = (0..<6).map { i in
+            ["id": "live\(i)", "sourceId": longSplitSrcs[0]["id"]!, "sourceStart": Double(i) * 2.0, "duration": 0.4, "start": Double(i) * 0.4, "track": 0]
+        }
+        let livePayload: [String: Any] = ["sources": longSplitSrcs, "clips": liveClips, "rate": 2.0, "time": 0.0, "playbackId": "live-cont"]
+        tapLock.lock(); tapSamples.removeAll(); tapActive = true; tapLock.unlock()
+        _ = try liveEngine.play(payload: livePayload)
+        RunLoop.current.run(until: Date().addingTimeInterval(1.35))
+        tapLock.lock(); tapActive = false; let contTap = tapSamples; tapLock.unlock()
+        liveEngine.pause()
+
+        // Split captured stream into 6 ~0.2s wall-clock bins (trimming leading silence before signal onset)
+        guard let firstLoudIdx = contTap.firstIndex(where: { abs($0) > 0.02 }) else {
+            liveEngine.removeTestAudioTap()
+            throw StudioError.message("Self-test: live AVAudioEngine produced no audible signal across split-stereo clips.")
+        }
+        let activeCont = Array(contTap[firstLoudIdx...])
+        let binFrames = Int(0.2 * Double(sampleRate))
+        var contBinRms = [Double]()
+        for i in 0..<5 {
+            let b0 = i * binFrames + binFrames / 6
+            let b1 = min(activeCont.count, (i + 1) * binFrames - binFrames / 6)
+            if b1 > b0 {
+                let s = activeCont[b0..<b1]
+                let r = sqrt(s.reduce(0.0) { $0 + Double($1) * Double($1) } / Double(s.count))
+                contBinRms.append(r)
+            }
+        }
+        guard contBinRms.count == 5, contBinRms.allSatisfy({ $0 > monoRefNormalized * 0.75 }) else {
+            liveEngine.removeTestAudioTap()
+            throw StudioError.message("Self-test: live AVAudioEngine dropped out across non-contiguous split-stereo clips (bins=\(contBinRms), ref=\(monoRefNormalized)).")
+        }
+
+        // Restart directly at clip 4 (t = 1.6s) and verify RMS matches clip 4 from continuous playback
+        var restartPayload = livePayload
+        restartPayload["time"] = 1.6
+        restartPayload["playbackId"] = "live-restart"
+        tapLock.lock(); tapSamples.removeAll(); tapActive = true; tapLock.unlock()
+        _ = try liveEngine.play(payload: restartPayload)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.35))
+        tapLock.lock(); tapActive = false; let restartTap = tapSamples; tapLock.unlock()
+        liveEngine.pause()
+        guard let reFirst = restartTap.firstIndex(where: { abs($0) > 0.02 }) else {
+            liveEngine.removeTestAudioTap()
+            throw StudioError.message("Self-test: live AVAudioEngine restart produced no audio.")
+        }
+        let reSlice = restartTap[reFirst..<min(restartTap.count, reFirst + Int(0.15 * Double(sampleRate)))]
+        let reRms = sqrt(reSlice.reduce(0.0) { $0 + Double($1) * Double($1) } / Double(max(1, reSlice.count)))
+        guard abs(reRms / max(1e-6, contBinRms[4]) - 1.0) < 0.25 else {
+            liveEngine.removeTestAudioTap()
+            throw StudioError.message("Self-test: live AVAudioEngine continuous vs restart RMS diverged (cont=\(contBinRms[4]), restart=\(reRms)).")
+        }
+
+        // Live seek while playing
+        var seekLiveEvents = [[String: Any]]()
+        liveEngine.eventHandler = { name, evt in if name == "playback" { seekLiveEvents.append(evt) } }
+        var seekLivePayload = livePayload
+        seekLivePayload["rate"] = 1.0
+        seekLivePayload["playbackId"] = "live-seek"
+        _ = try liveEngine.play(payload: seekLivePayload)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        tapLock.lock(); tapSamples.removeAll(); tapActive = true; tapLock.unlock()
+        _ = liveEngine.seek(time: 1.6)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.35))
+        tapLock.lock(); tapActive = false; let seekTap = tapSamples; tapLock.unlock()
+        liveEngine.pause()
+        liveEngine.removeTestAudioTap()
+        let seekPeak = seekTap.map(abs).max() ?? 0
+        let postSeekTimes = seekLiveEvents.filter { ($0["playing"] as? Bool) == true }.compactMap { $0["time"] as? Double }
+        guard seekPeak > Float(monoRefNormalized * 0.7), let lastSeekTime = postSeekTimes.last, lastSeekTime >= 1.65 else {
+            throw StudioError.message("Self-test: live seek while playing dropped audio or failed to advance clock (peak=\(seekPeak), lastTime=\(String(describing: postSeekTimes.last))).")
+        }
+
+        print("PASS: audio import, waveform peaks, reordered clip frequencies, timeline gap, overlapping tracks, audible fade/volume envelopes, seeking within fades, trailing and pure silence, WAV/M4A parity, review playback identity, invalid input rejection, original source protection (direct, symlink, hardlink), 3-speaker non-ripple merged render, track global/local volume mixing & soft limiter, playback speed clock sync, split-stereo L/R channel isolation, unified mixer multi-segment continuity & restart parity, limiter ordering & boost isolation, and live AVAudioEngine playback/seek.")
     }
 }
