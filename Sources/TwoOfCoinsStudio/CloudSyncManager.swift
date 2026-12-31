@@ -826,6 +826,9 @@ enum CloudSyncManager {
         }
         return try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
         #else
+        if let scoped = try? url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil) {
+            return scoped
+        }
         return try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
         #endif
     }
@@ -866,7 +869,13 @@ enum CloudSyncManager {
         }
         rootLock.unlock()
         var stale = false
-        guard let resolved = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else {
+        #if os(macOS)
+        let resolvedOpt = (try? URL(resolvingBookmarkData: data, options: .withSecurityScope, relativeTo: nil, bookmarkDataIsStale: &stale))
+            ?? (try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale))
+        #else
+        let resolvedOpt = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale)
+        #endif
+        guard let resolved = resolvedOpt else {
             return nil
         }
         if resolved.startAccessingSecurityScopedResource() {
@@ -943,7 +952,9 @@ enum CloudSyncManager {
             return fallback
         }
         #else
-        guard let url = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else {
+        let resolvedCustom = (try? URL(resolvingBookmarkData: data, options: .withSecurityScope, relativeTo: nil, bookmarkDataIsStale: &stale))
+            ?? (try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale))
+        guard let url = resolvedCustom else {
             if let path = UserDefaults.standard.string(forKey: customFolderPathKey), !path.isEmpty {
                 return URL(fileURLWithPath: path, isDirectory: true)
             }

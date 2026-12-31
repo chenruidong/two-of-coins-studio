@@ -24,6 +24,24 @@
 		B20000010000000000000001 /* web in Resources */ = {isa = PBXBuildFile; fileRef = F20000010000000000000001 /* web */; };
 		B20000020000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = F20000020000000000000001 /* Assets.xcassets */; };
 		B20000030000000000000001 /* silero_vad.onnx in Resources */ = {isa = PBXBuildFile; fileRef = F20000050000000000000001 /* silero_vad.onnx */; };
+		B30000010000000000000001 /* AudioEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000010000000000000001 /* AudioEngine.swift */; };
+		B30000020000000000000001 /* AudioPreprocess.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000020000000000000001 /* AudioPreprocess.swift */; };
+		B30000030000000000000001 /* AudioSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000030000000000000001 /* AudioSync.swift */; };
+		B30000040000000000000001 /* CutActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000040000000000000001 /* CutActivity.swift */; };
+		B30000050000000000000001 /* ProjectStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000050000000000000001 /* ProjectStore.swift */; };
+		B30000060000000000000001 /* ProjectValidator.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000060000000000000001 /* ProjectValidator.swift */; };
+		B30000070000000000000001 /* CloudSyncManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000070000000000000001 /* CloudSyncManager.swift */; };
+		B30000080000000000000001 /* StudioLanguage.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000080000000000000001 /* StudioLanguage.swift */; };
+		B30000090000000000000001 /* SpeechDetector.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000110000000000000001 /* SpeechDetector.swift */; };
+		B30000100000000000000001 /* TinyASRModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000120000000000000001 /* TinyASRModels.swift */; };
+		B30000110000000000000001 /* TinyASRTranscriber.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000130000000000000001 /* TinyASRTranscriber.swift */; };
+		B30000120000000000000001 /* App.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000150000000000000001 /* App.swift */; };
+		B30000130000000000000001 /* Transcriber.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000160000000000000001 /* Transcriber.swift */; };
+		B30000140000000000000001 /* TranscriptionModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000170000000000000001 /* TranscriptionModels.swift */; };
+		B30000150000000000000001 /* WordAligner.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000180000000000000001 /* WordAligner.swift */; };
+		B40000010000000000000001 /* web in Resources */ = {isa = PBXBuildFile; fileRef = F20000010000000000000001 /* web */; };
+		B40000020000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = F20000060000000000000001 /* Assets.xcassets */; };
+		B40000030000000000000001 /* silero_vad.onnx in Resources */ = {isa = PBXBuildFile; fileRef = F20000050000000000000001 /* silero_vad.onnx */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -38,6 +56,10 @@
 		F10000110000000000000001 /* SpeechDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechDetector.swift; sourceTree = "<group>"; };
 		F10000120000000000000001 /* TinyASRModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TinyASRModels.swift; sourceTree = "<group>"; };
 		F10000130000000000000001 /* TinyASRTranscriber.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TinyASRTranscriber.swift; sourceTree = "<group>"; };
+		F10000150000000000000001 /* App.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App.swift; sourceTree = "<group>"; };
+		F10000160000000000000001 /* Transcriber.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Transcriber.swift; sourceTree = "<group>"; };
+		F10000170000000000000001 /* TranscriptionModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptionModels.swift; sourceTree = "<group>"; };
+		F10000180000000000000001 /* WordAligner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WordAligner.swift; sourceTree = "<group>"; };
 		F10000090000000000000001 /* iPadApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = iPadApp.swift; sourceTree = "<group>"; };
 		F10000100000000000000001 /* StudioiPadViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioiPadViewController.swift; sourceTree = "<group>"; };
 		F10000140000000000000001 /* iPadAudioRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = iPadAudioRecorder.swift; sourceTree = "<group>"; };
@@ -46,11 +68,23 @@
 		F20000030000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = Info.plist; path = packaging/iPad/Info.plist; sourceTree = "<group>"; };
 		F20000040000000000000001 /* TwoOfCoinsStudioiPad.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = TwoOfCoinsStudioiPad.entitlements; path = packaging/iPad/TwoOfCoinsStudioiPad.entitlements; sourceTree = "<group>"; };
 		F20000050000000000000001 /* silero_vad.onnx */ = {isa = PBXFileReference; lastKnownFileType = file; name = silero_vad.onnx; path = .build/tinyasr/models/silero_vad.onnx; sourceTree = "<group>"; };
+		F20000060000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; name = Assets.xcassets; path = packaging/macOS/Assets.xcassets; sourceTree = "<group>"; };
+		F20000070000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = Info.plist; path = packaging/Info.plist; sourceTree = "<group>"; };
+		F20000080000000000000001 /* TwoOfCoinsStudioMac.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = TwoOfCoinsStudioMac.entitlements; path = packaging/TwoOfCoinsStudioMac.entitlements; sourceTree = "<group>"; };
+		F20000090000000000000001 /* whisper-cli.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = whisper-cli.entitlements; path = packaging/whisper-cli.entitlements; sourceTree = "<group>"; };
 		P10000010000000000000001 /* Two Of Coins Studio.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Two Of Coins Studio.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		P20000010000000000000001 /* Two Of Coins Studio.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Two Of Coins Studio.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
 		FR0000010000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		FR0000020000000000000001 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -84,6 +118,10 @@
 				F10000110000000000000001 /* SpeechDetector.swift */,
 				F10000120000000000000001 /* TinyASRModels.swift */,
 				F10000130000000000000001 /* TinyASRTranscriber.swift */,
+				F10000150000000000000001 /* App.swift */,
+				F10000160000000000000001 /* Transcriber.swift */,
+				F10000170000000000000001 /* TranscriptionModels.swift */,
+				F10000180000000000000001 /* WordAligner.swift */,
 			);
 			name = SharedCore;
 			path = Sources/TwoOfCoinsStudio;
@@ -108,6 +146,10 @@
 				F20000030000000000000001 /* Info.plist */,
 				F20000040000000000000001 /* TwoOfCoinsStudioiPad.entitlements */,
 				F20000050000000000000001 /* silero_vad.onnx */,
+				F20000060000000000000001 /* Assets.xcassets */,
+				F20000070000000000000001 /* Info.plist */,
+				F20000080000000000000001 /* TwoOfCoinsStudioMac.entitlements */,
+				F20000090000000000000001 /* whisper-cli.entitlements */,
 			);
 			name = Resources;
 			sourceTree = "<group>";
@@ -116,6 +158,7 @@
 			isa = PBXGroup;
 			children = (
 				P10000010000000000000001 /* Two Of Coins Studio.app */,
+				P20000010000000000000001 /* Two Of Coins Studio.app */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -140,6 +183,24 @@
 			productReference = P10000010000000000000001 /* Two Of Coins Studio.app */;
 			productType = "com.apple.product-type.application";
 		};
+		T20000010000000000000001 /* TwoOfCoinsStudioMac */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C20000020000000000000001 /* Build configuration list for PBXNativeTarget "TwoOfCoinsStudioMac" */;
+			buildPhases = (
+				S20000010000000000000001 /* Sources */,
+				FR0000020000000000000001 /* Frameworks */,
+				R20000010000000000000001 /* Resources */,
+				SH2000010000000000000001 /* Embed whisper-cli and licenses */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = TwoOfCoinsStudioMac;
+			productName = "Two Of Coins Studio";
+			productReference = P20000010000000000000001 /* Two Of Coins Studio.app */;
+			productType = "com.apple.product-type.application";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -151,6 +212,9 @@
 				LastUpgradeCheck = 1600;
 				TargetAttributes = {
 					T10000010000000000000001 = {
+						CreatedOnToolsVersion = 16.0;
+					};
+					T20000010000000000000001 = {
 						CreatedOnToolsVersion = 16.0;
 					};
 				};
@@ -170,6 +234,7 @@
 			projectRoot = "";
 			targets = (
 				T10000010000000000000001 /* TwoOfCoinsStudioiPad */,
+				T20000010000000000000001 /* TwoOfCoinsStudioMac */,
 			);
 		};
 /* End PBXProject section */
@@ -185,7 +250,39 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		R20000010000000000000001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B40000010000000000000001 /* web in Resources */,
+				B40000020000000000000001 /* Assets.xcassets in Resources */,
+				B40000030000000000000001 /* silero_vad.onnx in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		SH2000010000000000000001 /* Embed whisper-cli and licenses */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Embed whisper-cli and licenses";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "set -euo pipefail\nWHISPER_SRC=\"${PROJECT_DIR}/.build/whisper/bin/whisper-cli\"\nif [[ ! -x \"$WHISPER_SRC\" ]]; then\n  \"${PROJECT_DIR}/scripts/build-whisper.sh\"\nfi\nWHISPER_DST=\"${TARGET_BUILD_DIR}/${EXECUTABLE_FOLDER_PATH}/whisper-cli\"\ncp \"$WHISPER_SRC\" \"$WHISPER_DST\"\nchmod +x \"$WHISPER_DST\"\nLIC_DST=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/licenses\"\nmkdir -p \"$LIC_DST\"\ncp \"${PROJECT_DIR}/docs/WHISPER-LICENSE.txt\" \"$LIC_DST/\"\ncp \"${PROJECT_DIR}/docs/WHISPER-MODEL-LICENSE.txt\" \"$LIC_DST/\"\ncp \"${PROJECT_DIR}/docs/TINYASR-LICENSE.txt\" \"$LIC_DST/\"\ncp \"${PROJECT_DIR}/docs/SILERO-VAD-LICENSE.txt\" \"$LIC_DST/\"\nif [[ -n \"${EXPANDED_CODE_SIGN_IDENTITY:-}\" && \"${EXPANDED_CODE_SIGN_IDENTITY:-}\" != \"-\" ]]; then\n  codesign --force --options runtime --timestamp --entitlements \"${PROJECT_DIR}/packaging/whisper-cli.entitlements\" --sign \"${EXPANDED_CODE_SIGN_IDENTITY}\" \"$WHISPER_DST\"\nfi\n";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		S10000010000000000000001 /* Sources */ = {
@@ -206,6 +303,28 @@
 				B10000090000000000000001 /* iPadApp.swift in Sources */,
 				B10000100000000000000001 /* StudioiPadViewController.swift in Sources */,
 				B10000140000000000000001 /* iPadAudioRecorder.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		S20000010000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B30000010000000000000001 /* AudioEngine.swift in Sources */,
+				B30000020000000000000001 /* AudioPreprocess.swift in Sources */,
+				B30000030000000000000001 /* AudioSync.swift in Sources */,
+				B30000040000000000000001 /* CutActivity.swift in Sources */,
+				B30000050000000000000001 /* ProjectStore.swift in Sources */,
+				B30000060000000000000001 /* ProjectValidator.swift in Sources */,
+				B30000070000000000000001 /* CloudSyncManager.swift in Sources */,
+				B30000080000000000000001 /* StudioLanguage.swift in Sources */,
+				B30000090000000000000001 /* SpeechDetector.swift in Sources */,
+				B30000100000000000000001 /* TinyASRModels.swift in Sources */,
+				B30000110000000000000001 /* TinyASRTranscriber.swift in Sources */,
+				B30000120000000000000001 /* App.swift in Sources */,
+				B30000130000000000000001 /* Transcriber.swift in Sources */,
+				B30000140000000000000001 /* TranscriptionModels.swift in Sources */,
+				B30000150000000000000001 /* WordAligner.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -350,6 +469,102 @@
 			};
 			name = Release;
 		};
+		CF0000050000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = arm64;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = packaging/TwoOfCoinsStudioMac.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 432Q8M52L8;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = packaging/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/.build/tinyasr/macos",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 4.1.1;
+				OTHER_LDFLAGS = (
+					"-ltinyasr_bridge",
+					"-lz",
+					"-framework",
+					AppKit,
+					"-framework",
+					WebKit,
+					"-framework",
+					AVFoundation,
+					"-framework",
+					Accelerate,
+					"-framework",
+					MediaToolbox,
+					"-framework",
+					UniformTypeIdentifiers,
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.twoofcoins.studio;
+				PRODUCT_MODULE_NAME = TwoOfCoinsStudio;
+				PRODUCT_NAME = "Two Of Coins Studio";
+				SDKROOT = macosx;
+				SUPPORTED_PLATFORMS = macosx;
+				SWIFT_OBJC_BRIDGING_HEADER = "native/tinyasr-bridge/include/tinyasr_bridge.h";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		CF0000060000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = arm64;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = packaging/TwoOfCoinsStudioMac.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 432Q8M52L8;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = packaging/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/.build/tinyasr/macos",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 4.1.1;
+				OTHER_LDFLAGS = (
+					"-ltinyasr_bridge",
+					"-lz",
+					"-framework",
+					AppKit,
+					"-framework",
+					WebKit,
+					"-framework",
+					AVFoundation,
+					"-framework",
+					Accelerate,
+					"-framework",
+					MediaToolbox,
+					"-framework",
+					UniformTypeIdentifiers,
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.twoofcoins.studio;
+				PRODUCT_MODULE_NAME = TwoOfCoinsStudio;
+				PRODUCT_NAME = "Two Of Coins Studio";
+				SDKROOT = macosx;
+				SUPPORTED_PLATFORMS = macosx;
+				SWIFT_OBJC_BRIDGING_HEADER = "native/tinyasr-bridge/include/tinyasr_bridge.h";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -367,6 +582,15 @@
 			buildConfigurations = (
 				CF0000030000000000000001 /* Debug */,
 				CF0000040000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		C20000020000000000000001 /* Build configuration list for PBXNativeTarget "TwoOfCoinsStudioMac" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				CF0000050000000000000001 /* Debug */,
+				CF0000060000000000000001 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
