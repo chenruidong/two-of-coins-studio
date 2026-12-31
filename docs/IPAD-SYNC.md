@@ -18,7 +18,7 @@ The iPad app starts from the full Two Of Coins Studio feature set and adapts int
 
 ### Left Out on iPad
 - **Local Whisper Transcription & Multi-GB Model Downloads (`whisper-cli`)**: iPadOS does not permit spawning child binaries and multi-GB Whisper `large-v3` weights exceed comfortable iPad memory/battery budgets. Run transcription once on Mac — the resulting lightweight word-timed transcripts (`transcripts/*.json`) sync automatically over iCloud to iPad.
-- **macOS Desktop-Only Chrome**: Replaced Finder/menu-bar actions (`Reveal in Finder`, arbitrary-path `Save As`) with a dedicated iPad studio toolbar, Projects & iCloud browser, Files document pickers, and Local Source Audio Copies manager.
+- **macOS Desktop-Only Chrome**: Replaced Finder/menu-bar actions (`Reveal in Finder`, macOS `NSSavePanel`) with a dedicated iPad studio toolbar (including **Save As…** to name and save projects into iCloud Drive), Projects & iCloud browser, Files document pickers, and Local Source Audio Copies manager.
 
 ## How Mac ↔ iPad Sync Works
 

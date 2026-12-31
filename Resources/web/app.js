@@ -15,7 +15,7 @@ let selectedTracks=new Set(),trackMenuTarget=null;
 let transcriptHidden=false,libraryHidden=false,cursorSnap=true,segmentMagnet=true,rippleDelete=true,zoomPresetSeconds=DEFAULT_ZOOM_PRESET_SEC,zoomPresetFlashTimer=null,sourceMenuId=null,segmentMenuClipId=null,segmentMenuClipIds=[],pendingLaneClick=null;
 let projectDir=null,localVol=null,autoSaveTimer=null,pendingHistoryEntry=null,lastSyncDetails=null,recentProjects=[],lastSavedAt='',syncingHScroll=false,clipGainSnapshot=null,missingSourceIds=new Set(),autoSaveErrorNotified=false;
 let appPlatform='macOS',appDeviceName='',appCapabilities={transcription:true,transcriptionMode:'full',speechDetection:false,recording:false,cloudSync:true,localAudioVault:false,exportSourceCopies:false};
-let cloudRootInfo=null,isCloudProject=false,currentCloudSync=null,currentProjectKey='',currentLocalMedia=null,cloudConflicts=[],pendingCloudUpdate=null;
+let cloudRootInfo=null,isCloudProject=false,inActiveCloudRoot=true,projectFolderName='',projectLocationDisplay='',currentCloudSync=null,currentProjectKey='',currentLocalMedia=null,cloudConflicts=[],pendingCloudUpdate=null;
 let recordingState={active:false,paused:false,elapsed:0,level:0,peak:0,inputName:''};
 let ipadTouchMode='pan',touchHoldSelectTimer=null,touchLongPressTimer=null,touchLongPressFired=false,pinchState=null,touchPanMomentumRaf=null;
 const TOUCH_HOLD_SELECT_MS=240,TOUCH_CONTEXT_MENU_MS=780,TOUCH_PAN_SLOP_PX=10;
@@ -261,11 +261,15 @@ async function flushAutoSave(forceTranscripts=false){
         rememberSavedMedia(current,projectDir);
       }
       if(typeof res.isCloud==='boolean')isCloudProject=res.isCloud;
+      if(typeof res.inActiveCloudRoot==='boolean')inActiveCloudRoot=res.inActiveCloudRoot;
+      if(typeof res.projectFolderName==='string')projectFolderName=res.projectFolderName;
+      if(typeof res.projectLocationDisplay==='string')projectLocationDisplay=res.projectLocationDisplay;
       if(res.cloudSync){
         currentCloudSync=res.cloudSync;
         if(project===current)project={...project,cloudSync:res.cloudSync};
       }
       if(res.projectKey)currentProjectKey=res.projectKey;
+      if(res.localMedia)currentLocalMedia=res.localMedia;
       autoSaveErrorNotified=false;
       lastSavedAt=formatClock(res.savedAt)||lastSavedAt;
       if(project===current)setDirty(false);
@@ -284,7 +288,15 @@ async function ensureProjectDirForSources(){
   if(!isNative||projectDir)return projectDir;
   try{
     const res=await native('ensureProjectDir',{name:project.name});
-    if(res?.directory){projectDir=res.directory;updateSaveBadge();}
+    if(res?.directory){
+      projectDir=res.directory;
+      if(typeof res.isCloud==='boolean')isCloudProject=res.isCloud;
+      if(typeof res.inActiveCloudRoot==='boolean')inActiveCloudRoot=res.inActiveCloudRoot;
+      if(typeof res.projectFolderName==='string')projectFolderName=res.projectFolderName;
+      if(typeof res.projectLocationDisplay==='string')projectLocationDisplay=res.projectLocationDisplay;
+      updateSaveBadge();
+      renderCloudSyncStatus();
+    }
     return projectDir;
   }catch(_){return null;}
 }
@@ -4786,7 +4798,7 @@ function applyZoom(v){
   if($('zoomReadout')&&!$('zoomReadout').hidden)updateZoomReadout(scale,v);
   renderTimeline({layout:false});
 }
-async function newProject(){if(busy)return;try{const r=await native('newProject');if(r&&!r.cancelled){stop();projectDir=null;lastSavedAt='';localVol=null;isCloudProject=false;currentCloudSync=null;currentProjectKey='';currentLocalMedia=null;cloudConflicts=[];pendingCloudUpdate=null;loadProject(r);refreshRecentProjects();}}catch(e){fail(e);}}
+async function newProject(){if(busy)return;try{const r=await native('newProject');if(r&&!r.cancelled){stop();projectDir=null;lastSavedAt='';localVol=null;isCloudProject=false;inActiveCloudRoot=true;projectFolderName='';projectLocationDisplay='';currentCloudSync=null;currentProjectKey='';currentLocalMedia=null;cloudConflicts=[];pendingCloudUpdate=null;loadProject(r);refreshRecentProjects();}}catch(e){fail(e);}}
 function decodePeaksU16(b64){
   if(typeof b64!=='string'||!b64||typeof atob!=='function')return null;
   const bin=atob(b64),len=bin.length>>1,out=new Float32Array(len);
@@ -4834,6 +4846,9 @@ function loadProject(r){
     recordingState={active:false,paused:false,elapsed:0,level:0,peak:0,inputName:''};
     project=loaded;projectDir=r.directory||null;
     isCloudProject=Boolean(r.isCloud);
+    inActiveCloudRoot=typeof r.inActiveCloudRoot==='boolean'?r.inActiveCloudRoot:Boolean(r.isCloud);
+    projectFolderName=typeof r.projectFolderName==='string'?r.projectFolderName:'';
+    projectLocationDisplay=typeof r.projectLocationDisplay==='string'?r.projectLocationDisplay:'';
     currentCloudSync=r.cloudSync||loaded.cloudSync||null;
     currentProjectKey=r.projectKey||'';
     currentLocalMedia=r.localMedia||null;
@@ -5061,16 +5076,89 @@ if($('zoomPreset'))$('zoomPreset').onclick=()=>zoomToSeconds(zoomPresetSeconds);
 if($('zoomReadout'))$('zoomReadout').onclick=saveZoomPresetFromReadout;
 $('sources').onclick=e=>{const el=e.target.closest('[data-source]');if(!el)return;activeSource=el.dataset.source;if(e.target.closest('[data-add]')){const raw=e.target.closest('[data-add]').dataset.add;addSource(activeSource,raw==='music'?'music':raw==='voice'?'voice':Number(raw));}else if(e.target.closest('[data-transcribe]'))transcribe(activeSource);renderSources();};
 async function openCurrentProject(){if(busy)return;try{stop();const r=await native('openProject');if(r)loadProject(r);}catch(e){fail(e);}}
-async function saveCurrentProject(saveAs=false){
+function updateIPadSaveAsConfirmLabel(){
+  const btn=$('ipadSaveAsConfirm');
+  if(!btn)return;
+  const pick=$('ipadSaveAsDestPickFolder')?.checked;
+  ui(btn,pick?'Choose Folder & Save…':'Save to iCloud');
+}
+async function openIPadSaveAsDialog(){
+  if(busy||recordingState.active)return;
+  if(isNative){
+    try{
+      const status=await native('cloudStatus',{sources:project.sources});
+      if(status?.cloudRoot)cloudRootInfo=status.cloudRoot;
+      if(typeof status?.isCloud==='boolean')isCloudProject=status.isCloud;
+      if(typeof status?.inActiveCloudRoot==='boolean')inActiveCloudRoot=status.inActiveCloudRoot;
+      if(typeof status?.projectFolderName==='string')projectFolderName=status.projectFolderName;
+      if(typeof status?.projectLocationDisplay==='string')projectLocationDisplay=status.projectLocationDisplay;
+    }catch(_){}
+  }
+  const untitled=new Set(['','Untitled episode','未命名节目','Untitled podcast']);
+  const curName=(project.name||'').trim();
+  if($('ipadSaveAsName'))$('ipadSaveAsName').value=untitled.has(curName)?'':curName;
+  const cloudAvailable=Boolean(cloudRootInfo?.available);
+  if($('ipadSaveAsCloudRootPath')){
+    $('ipadSaveAsCloudRootPath').textContent=cloudAvailable
+      ?(cloudRootInfo.displayPath||L('iCloud Drive / Two Of Coins Studio'))
+      :L('iCloud Drive is unavailable. Choose a folder in Files instead.');
+  }
+  if($('ipadSaveAsDestCloudRoot')){
+    $('ipadSaveAsDestCloudRoot').disabled=!cloudAvailable;
+    $('ipadSaveAsDestCloudRoot').checked=cloudAvailable;
+  }
+  if($('ipadSaveAsDestPickFolder')){
+    $('ipadSaveAsDestPickFolder').checked=!cloudAvailable;
+  }
+  if($('ipadSaveAsCurrentLoc')){
+    if(projectLocationDisplay){
+      $('ipadSaveAsCurrentLoc').hidden=false;
+      $('ipadSaveAsCurrentLoc').textContent=`${L('Current folder')}: ${projectLocationDisplay}`;
+    }else{
+      $('ipadSaveAsCurrentLoc').hidden=true;
+      $('ipadSaveAsCurrentLoc').textContent='';
+    }
+  }
+  updateIPadSaveAsConfirmLabel();
+  I.apply($('ipadSaveAsDialog'));
+  $('ipadSaveAsDialog')?.showModal?.();
+}
+async function confirmIPadSaveAs(){
+  const rawName=($('ipadSaveAsName')?.value||'').trim();
+  const destination=$('ipadSaveAsDestPickFolder')?.checked?'pickFolder':'cloudRoot';
+  $('ipadSaveAsDialog')?.close?.();
+  await saveCurrentProject(true,{projectName:rawName||project.name||L('Untitled episode'),destination});
+}
+async function saveCurrentProject(saveAs=false,saveAsOptions=null){
   if(busy)return;
+  if(saveAs&&isIPad()&&!saveAsOptions){
+    await openIPadSaveAsDialog();
+    return;
+  }
   try{
     const payload=serializableProjectPayload(project,{omitCachedPeaks:!saveAs});
     saveEpoch++;savedMedia=null;
-    const r=await native('saveProject',{project:payload,uiState:currentUiState(),historyEntry:pendingHistoryEntry,syncDetails:lastSyncDetails,saveAs});
+    const req={project:payload,uiState:currentUiState(),historyEntry:pendingHistoryEntry,syncDetails:lastSyncDetails,saveAs};
+    if(saveAsOptions&&typeof saveAsOptions==='object'){
+      if(saveAsOptions.projectName)req.projectName=saveAsOptions.projectName;
+      if(saveAsOptions.destination)req.destination=saveAsOptions.destination;
+    }
+    const r=await native('saveProject',req);
     if(r&&!r.cancelled){
       if(r.directory)projectDir=r.directory;
+      if(typeof r.isCloud==='boolean')isCloudProject=r.isCloud;
+      if(typeof r.inActiveCloudRoot==='boolean')inActiveCloudRoot=r.inActiveCloudRoot;
+      if(typeof r.projectFolderName==='string')projectFolderName=r.projectFolderName;
+      if(typeof r.projectLocationDisplay==='string')projectLocationDisplay=r.projectLocationDisplay;
+      if(r.cloudRoot)cloudRootInfo=r.cloudRoot;
+      if(r.projectKey)currentProjectKey=r.projectKey;
+      if(r.localMedia)currentLocalMedia=r.localMedia;
       let nextProject=project;
       if(r.name)nextProject={...nextProject,name:r.name};
+      if(r.cloudSync){
+        currentCloudSync=r.cloudSync;
+        nextProject={...nextProject,cloudSync:r.cloudSync};
+      }
       if(r.remappedProcessedPaths&&typeof r.remappedProcessedPaths==='object'){
         const remap=r.remappedProcessedPaths;
         nextProject={
@@ -5090,9 +5178,17 @@ async function saveCurrentProject(saveAs=false){
       autoSaveErrorNotified=false;
       lastSavedAt=formatClock(r.savedAt)||lastSavedAt;
       pendingHistoryEntry=null;lastSyncDetails=null;pendingSopImport=null;pendingSopAfterModelInstall=null;pendingReplaceDrafts=false;
-    recordingState={active:false,paused:false,elapsed:0,level:0,peak:0,inputName:''};
+      recordingState={active:false,paused:false,elapsed:0,level:0,peak:0,inputName:''};
       setDirty(false);
-      toast('Project saved. Keep the original recordings in their current locations.');
+      renderIPadToolbar();
+      renderCloudSyncStatus();
+      if($('cloudSyncDialog')?.open)renderCloudSyncDialogContent();
+      refreshRecentProjects();
+      if(saveAs&&r.projectLocationDisplay){
+        toast(`Saved project to ${r.projectLocationDisplay}.`);
+      }else{
+        toast('Project saved. Keep the original recordings in their current locations.');
+      }
     }
   }catch(e){fail(e);}
 }
@@ -8271,6 +8367,8 @@ function openIPadMoreMenu(){
     {action:'addTrack',label:L('Add track'),disabled:reviewing},
     {sep:true},
     {action:'copyLocalAudio',label:L('Copy source audio to iPad…'),disabled:!project.sources.length},
+    {action:'save',label:L('Save Project'),disabled:recordingState.active},
+    {action:'saveAs',label:L('Save Project As…'),disabled:recordingState.active},
     {action:'cloudSync',label:L('iCloud Sync & Local Audio')},
     {action:'preprocess',label:L('Audio Preprocessing…'),disabled:reviewing||!project.sources.length},
     {sep:true},
@@ -8294,6 +8392,7 @@ function renderIPadToolbar(){
   bar.hidden=!isIPad();
   if(!isIPad())return;
   if($('ipadProjectTitle'))$('ipadProjectTitle').textContent=project.name||L('Untitled episode');
+  if($('ipadSaveAsBtn'))$('ipadSaveAsBtn').disabled=busy||recordingState.active;
   if($('ipadUndoBtn'))$('ipadUndoBtn').disabled=busy||!undoStack.length;
   if($('ipadRedoBtn'))$('ipadRedoBtn').disabled=busy||!redoStack.length;
   const reviewing=!!project.review;
@@ -8328,15 +8427,17 @@ function renderIPadToolbar(){
 }
 function renderCloudSyncStatus(){
   const synced=Boolean(isCloudProject);
+  const outsideActiveRoot=Boolean(synced&&projectDir&&inActiveCloudRoot===false&&cloudRootInfo?.available);
   const rev=currentCloudSync?.revision;
   const dev=currentCloudSync?.lastEditedByDevice;
   const label=synced?(rev?`iCloud · r${rev}`:'iCloud Synced'):'Local';
   if($('ipadSyncPill')){
-    $('ipadSyncPill').classList?.toggle?.('synced',synced&&!cloudConflicts.length&&!pendingCloudUpdate);
-    $('ipadSyncPill').classList?.toggle?.('warning',Boolean(cloudConflicts.length||pendingCloudUpdate));
+    $('ipadSyncPill').classList?.toggle?.('synced',synced&&!outsideActiveRoot&&!cloudConflicts.length&&!pendingCloudUpdate);
+    $('ipadSyncPill').classList?.toggle?.('warning',Boolean(outsideActiveRoot||cloudConflicts.length||pendingCloudUpdate));
     if($('ipadSyncPillText')){
       if(cloudConflicts.length)ui($('ipadSyncPillText'),'Conflict');
       else if(pendingCloudUpdate)ui($('ipadSyncPillText'),'Update ready');
+      else if(outsideActiveRoot)ui($('ipadSyncPillText'),'Other iCloud');
       else $('ipadSyncPillText').textContent=synced?(rev?`${L('iCloud')} · r${rev}`:L('iCloud')):L('Local');
     }
   }
@@ -8409,9 +8510,12 @@ async function reloadFromCloud(silent=false,fromDevice=''){
 }
 function renderCloudSyncDialogContent(){
   const synced=Boolean(isCloudProject);
+  const outsideActiveRoot=Boolean(synced&&projectDir&&inActiveCloudRoot===false&&cloudRootInfo?.available);
   if($('cloudSyncBadge')){
-    $('cloudSyncBadge').textContent=L(synced?'Synced via iCloud':'Local only');
-    $('cloudSyncBadge').classList?.toggle?.('synced',synced);
+    const badgeKey=outsideActiveRoot?'Different iCloud folder':(synced?'Synced via iCloud':'Local only');
+    $('cloudSyncBadge').textContent=L(badgeKey);
+    $('cloudSyncBadge').classList?.toggle?.('synced',synced&&!outsideActiveRoot);
+    $('cloudSyncBadge').classList?.toggle?.('warning',outsideActiveRoot);
   }
   if($('cloudSyncInfo')){
     const lines=[];
@@ -8423,15 +8527,30 @@ function renderCloudSyncDialogContent(){
     }else{
       lines.push(L('This project is stored locally on this device.'));
     }
+    if(projectLocationDisplay){
+      lines.push(`${L('Current folder')}: ${projectLocationDisplay}`);
+    }else if(projectDir){
+      lines.push(`${L('Current folder')}: ${projectDir}`);
+    }
+    if(outsideActiveRoot){
+      lines.push(L('This project is saved outside your currently linked iCloud folder. Sync it to copy it into your active iCloud folder, or use Save Project As… to pick a location.'));
+    }
     if(cloudRootInfo?.displayPath){
-      lines.push(`${L('iCloud folder')}: ${cloudRootInfo.displayPath}`);
+      lines.push(`${L('Active iCloud folder')}: ${cloudRootInfo.displayPath}`);
     }else if(cloudRootInfo&&!cloudRootInfo.available){
       lines.push(L('iCloud Drive is unavailable. Sign in to iCloud or link an iCloud Drive folder.'));
     }
     $('cloudSyncInfo').innerHTML=lines.map(l=>`<div>${escape(l)}</div>`).join('');
   }
   if($('cloudEnableSyncBtn')){
-    $('cloudEnableSyncBtn').hidden=synced||(!project.sources.length&&!project.clips.length);
+    const hasContent=Boolean(project.sources.length||project.clips.length);
+    const canSyncToActive=(!synced||outsideActiveRoot)&&hasContent;
+    $('cloudEnableSyncBtn').hidden=!canSyncToActive;
+    ui($('cloudEnableSyncBtn'),outsideActiveRoot?'Sync to active iCloud folder':'Sync Project to iCloud');
+  }
+  if($('cloudSaveAsBtn')){
+    $('cloudSaveAsBtn').hidden=!isIPad();
+    $('cloudSaveAsBtn').disabled=busy||recordingState.active;
   }
   if($('cloudCheckUpdatesBtn'))$('cloudCheckUpdatesBtn').hidden=!synced;
   if($('cloudRevealFolderBtn'))$('cloudRevealFolderBtn').hidden=isIPad();
@@ -8471,6 +8590,9 @@ async function openCloudSyncDialog(){
       const status=await native('cloudStatus',{sources:project.sources});
       if(status?.cloudRoot)cloudRootInfo=status.cloudRoot;
       if(typeof status?.isCloud==='boolean')isCloudProject=status.isCloud;
+      if(typeof status?.inActiveCloudRoot==='boolean')inActiveCloudRoot=status.inActiveCloudRoot;
+      if(typeof status?.projectFolderName==='string')projectFolderName=status.projectFolderName;
+      if(typeof status?.projectLocationDisplay==='string')projectLocationDisplay=status.projectLocationDisplay;
       if(status?.localMedia)currentLocalMedia=status.localMedia;
       if(Array.isArray(status?.conflicts))cloudConflicts=status.conflicts;
     }catch(_){}
@@ -8491,8 +8613,12 @@ async function syncCurrentProjectToCloud(){
     if(r&&!r.cancelled){
       if(r.directory)projectDir=r.directory;
       isCloudProject=true;
+      inActiveCloudRoot=typeof r.inActiveCloudRoot==='boolean'?r.inActiveCloudRoot:true;
+      if(typeof r.projectFolderName==='string')projectFolderName=r.projectFolderName;
+      if(typeof r.projectLocationDisplay==='string')projectLocationDisplay=r.projectLocationDisplay;
       if(r.cloudSync){currentCloudSync=r.cloudSync;project={...project,cloudSync:r.cloudSync};}
       if(r.projectKey)currentProjectKey=r.projectKey;
+      if(r.localMedia)currentLocalMedia=r.localMedia;
       if(r.cloudRoot)cloudRootInfo=r.cloudRoot;
       if(r.remappedProcessedPaths&&typeof r.remappedProcessedPaths==='object'){
         const remap=r.remappedProcessedPaths;
@@ -8624,7 +8750,13 @@ if($('topMenuLangBtn'))$('topMenuLangBtn').onclick=()=>toggleLanguage();
 
 // Wire iPad toolbar, touch actions, long-press, pinch-zoom, and iCloud Sync dialogs
 if($('ipadProjectsBtn'))$('ipadProjectsBtn').onclick=openIPadProjectsDialog;
+if($('ipadSaveAsBtn'))$('ipadSaveAsBtn').onclick=()=>saveCurrentProject(true);
 if($('ipadSyncPill'))$('ipadSyncPill').onclick=openCloudSyncDialog;
+if($('ipadSaveAsDestCloudRoot'))$('ipadSaveAsDestCloudRoot').onchange=updateIPadSaveAsConfirmLabel;
+if($('ipadSaveAsDestPickFolder'))$('ipadSaveAsDestPickFolder').onchange=updateIPadSaveAsConfirmLabel;
+if($('ipadSaveAsCancel'))$('ipadSaveAsCancel').onclick=()=>$('ipadSaveAsDialog')?.close?.();
+if($('ipadSaveAsConfirm'))$('ipadSaveAsConfirm').onclick=confirmIPadSaveAs;
+if($('ipadSaveAsName'))$('ipadSaveAsName').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();confirmIPadSaveAs();}};
 if($('cloudSyncOpenBtn'))$('cloudSyncOpenBtn').onclick=openCloudSyncDialog;
 if($('ipadUndoBtn'))$('ipadUndoBtn').onclick=()=>{triggerHaptic('light');history(true);};
 if($('ipadRedoBtn'))$('ipadRedoBtn').onclick=()=>{triggerHaptic('light');history(false);};
@@ -8659,6 +8791,8 @@ if($('ipadMoreMenu')){
     else if(act==='music')importMusic();
     else if(act==='addTrack')openAddTrackDialog();
     else if(act==='copyLocalAudio')relinkMissingAudio();
+    else if(act==='save')saveCurrentProject(false);
+    else if(act==='saveAs')saveCurrentProject(true);
     else if(act==='cloudSync')openCloudSyncDialog();
     else if(act==='preprocess')openPreprocessDialog();
     else if(act==='exportAudio')openExportDialog();
@@ -8676,12 +8810,30 @@ if($('cloudSyncResolveBtn'))$('cloudSyncResolveBtn').onclick=openCloudSyncDialog
 if($('cloudSyncDismissBtn'))$('cloudSyncDismissBtn').onclick=()=>{pendingCloudUpdate=null;renderCloudSyncBanner();renderCloudSyncStatus();};
 if($('ipadCopyAudioBtn'))$('ipadCopyAudioBtn').onclick=relinkMissingAudio;
 if($('ipadAudioDetailsBtn'))$('ipadAudioDetailsBtn').onclick=openCloudSyncDialog;
+function applyCloudRootChangeResult(r,toastMsg){
+  if(!r?.cloudRoot)return;
+  cloudRootInfo=r.cloudRoot;
+  if(typeof r.isCloud==='boolean')isCloudProject=r.isCloud;
+  if(typeof r.inActiveCloudRoot==='boolean')inActiveCloudRoot=r.inActiveCloudRoot;
+  if(typeof r.projectFolderName==='string')projectFolderName=r.projectFolderName;
+  if(typeof r.projectLocationDisplay==='string')projectLocationDisplay=r.projectLocationDisplay;
+  renderCloudSyncStatus();
+  if($('cloudSyncDialog')?.open)renderCloudSyncDialogContent();
+  refreshRecentProjects();
+  if($('ipadProjectsDialog')?.open)renderIPadProjectsList();
+  if(projectDir&&inActiveCloudRoot===false){
+    toast('Linked iCloud sync folder. Use "Sync to active iCloud folder" or "Save As…" to move the open project there.');
+  }else{
+    toast(toastMsg);
+  }
+}
 if($('cloudSyncClose'))$('cloudSyncClose').onclick=()=>$('cloudSyncDialog')?.close?.();
 if($('cloudEnableSyncBtn'))$('cloudEnableSyncBtn').onclick=syncCurrentProjectToCloud;
-if($('cloudCheckUpdatesBtn'))$('cloudCheckUpdatesBtn').onclick=async()=>{try{const s=await native('checkCloudUpdates',{sources:project.sources});if(s?.cloudRoot)cloudRootInfo=s.cloudRoot;if(Array.isArray(s?.conflicts))cloudConflicts=s.conflicts;renderCloudSyncDialogContent();toast('Checked iCloud for updates.');}catch(e){fail(e);}};
+if($('cloudSaveAsBtn'))$('cloudSaveAsBtn').onclick=()=>{$('cloudSyncDialog')?.close?.();saveCurrentProject(true);};
+if($('cloudCheckUpdatesBtn'))$('cloudCheckUpdatesBtn').onclick=async()=>{try{const s=await native('checkCloudUpdates',{sources:project.sources});if(s?.cloudRoot)cloudRootInfo=s.cloudRoot;if(typeof s?.isCloud==='boolean')isCloudProject=s.isCloud;if(typeof s?.inActiveCloudRoot==='boolean')inActiveCloudRoot=s.inActiveCloudRoot;if(typeof s?.projectLocationDisplay==='string')projectLocationDisplay=s.projectLocationDisplay;if(Array.isArray(s?.conflicts))cloudConflicts=s.conflicts;renderCloudSyncStatus();renderCloudSyncDialogContent();toast('Checked iCloud for updates.');}catch(e){fail(e);}};
 if($('cloudRevealFolderBtn'))$('cloudRevealFolderBtn').onclick=()=>native('revealCloudFolder').catch(fail);
-if($('cloudLinkFolderBtn'))$('cloudLinkFolderBtn').onclick=async()=>{try{const r=await native('linkCloudFolder');if(r?.cloudRoot){cloudRootInfo=r.cloudRoot;renderCloudSyncDialogContent();refreshRecentProjects();toast('Linked iCloud sync folder.');}}catch(e){fail(e);}};
-if($('cloudResetFolderBtn'))$('cloudResetFolderBtn').onclick=async()=>{try{const r=await native('unlinkCloudFolder');if(r?.cloudRoot){cloudRootInfo=r.cloudRoot;renderCloudSyncDialogContent();refreshRecentProjects();toast('Switched back to default iCloud folder.');}}catch(e){fail(e);}};
+if($('cloudLinkFolderBtn'))$('cloudLinkFolderBtn').onclick=async()=>{try{const r=await native('linkCloudFolder');applyCloudRootChangeResult(r,'Linked iCloud sync folder.');}catch(e){fail(e);}};
+if($('cloudResetFolderBtn'))$('cloudResetFolderBtn').onclick=async()=>{try{const r=await native('unlinkCloudFolder');applyCloudRootChangeResult(r,'Switched back to default iCloud folder.');}catch(e){fail(e);}};
 if($('cloudExportSourcesBtn'))$('cloudExportSourcesBtn').onclick=exportSourceCopiesForIPad;
 if($('cloudCopyAudioBtn'))$('cloudCopyAudioBtn').onclick=relinkMissingAudio;
 if($('cloudClearAudioBtn'))$('cloudClearAudioBtn').onclick=removeLocalAudioCopiesOnIPad;
@@ -8690,9 +8842,10 @@ if($('cloudUseOtherBtn'))$('cloudUseOtherBtn').onclick=()=>resolveCloudConflictC
 if($('cloudKeepBothBtn'))$('cloudKeepBothBtn').onclick=()=>resolveCloudConflictChoice('keepBoth');
 if($('ipadProjectsClose'))$('ipadProjectsClose').onclick=()=>$('ipadProjectsDialog')?.close?.();
 if($('ipadProjNewBtn'))$('ipadProjNewBtn').onclick=()=>{$('ipadProjectsDialog')?.close?.();newProject();};
+if($('ipadProjSaveAsBtn'))$('ipadProjSaveAsBtn').onclick=()=>{$('ipadProjectsDialog')?.close?.();saveCurrentProject(true);};
 if($('ipadProjOpenFilesBtn'))$('ipadProjOpenFilesBtn').onclick=()=>{$('ipadProjectsDialog')?.close?.();openCurrentProject();};
 if($('ipadProjRefreshBtn'))$('ipadProjRefreshBtn').onclick=()=>refreshRecentProjects();
-if($('ipadProjLinkCloudBtn'))$('ipadProjLinkCloudBtn').onclick=async()=>{try{const r=await native('linkCloudFolder');if(r?.cloudRoot){cloudRootInfo=r.cloudRoot;refreshRecentProjects();renderIPadProjectsList();toast('Linked iCloud sync folder.');}}catch(e){fail(e);}};
+if($('ipadProjLinkCloudBtn'))$('ipadProjLinkCloudBtn').onclick=async()=>{try{const r=await native('linkCloudFolder');applyCloudRootChangeResult(r,'Linked iCloud sync folder.');}catch(e){fail(e);}};
 if($('ipadProjectsList')){
   $('ipadProjectsList').onclick=async e=>{
     const btn=e.target.closest?.('[data-ipad-project-path]');

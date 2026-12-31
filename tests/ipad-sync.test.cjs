@@ -430,3 +430,125 @@ test('iPad touch hold-then-drag activates marquee selection instead of panning t
   const css = fs.readFileSync(path.join(web, 'styles.css'), 'utf8');
   assert.match(css, /\.platform-ipad \.timeline,\.platform-ipad \.timeline-scroll\{touch-action:none\}/);
 });
+
+test('iPad Save Project As dialog saves named project to iCloud root or picked folder and updates cloud status', async () => {
+  const ui = createIPadHarness(null, {
+    platform: 'iPadOS',
+    nativeHandler(msg) {
+      if (msg.action === 'cloudStatus') {
+        return {
+          cloudRoot: { available: true, mode: 'custom_bookmark', displayPath: 'Two of Coins Shared' },
+          isCloud: true,
+          inActiveCloudRoot: false,
+          directory: '/mobile/iCloud~com~twoofcoins~studio/Documents/projects/new_project_2',
+          projectFolderName: 'new_project_2',
+          projectLocationDisplay: 'iCloud Drive / Two Of Coins Studio / projects / new_project_2',
+          conflicts: []
+        };
+      }
+      if (msg.action === 'saveProject') {
+        assert.equal(msg.payload.saveAs, true);
+        return {
+          directory: `/icloud/Two of Coins Shared/projects/${msg.payload.projectName}`,
+          path: `/icloud/Two of Coins Shared/projects/${msg.payload.projectName}/project.podcaststudio`,
+          name: msg.payload.projectName,
+          savedAt: '2026-12-31T03:30:00Z',
+          isCloud: true,
+          inActiveCloudRoot: true,
+          projectFolderName: msg.payload.projectName,
+          projectLocationDisplay: `Two of Coins Shared / projects / ${msg.payload.projectName}`,
+          projectKey: 'sync-saved-as-1',
+          cloudSync: { syncId: 'sync-saved-as-1', revision: 1, lastEditedByDevice: 'iPad Pro', lastEditedByPlatform: 'iPadOS' }
+        };
+      }
+      return {};
+    }
+  });
+  await ui.flushMicrotasks();
+  ui.load(makeSampleCloudPayload(false));
+
+  // Toolbar Save As button opens the touch-friendly Save Project As dialog
+  await ui.el('ipadSaveAsBtn').click();
+  await ui.flushMicrotasks();
+  assert.equal(ui.el('ipadSaveAsDialog').open, true);
+  assert.match(ui.el('ipadSaveAsCloudRootPath').textContent, /Two of Coins Shared/);
+  assert.match(ui.el('ipadSaveAsCurrentLoc').textContent, /new_project_2/);
+
+  // User picks a custom name and selects "Choose iCloud / Files folder…"
+  ui.el('ipadSaveAsName').value = 'Ep 99 iPad Edit';
+  ui.el('ipadSaveAsDestCloudRoot').checked = false;
+  ui.el('ipadSaveAsDestPickFolder').checked = true;
+  ui.el('ipadSaveAsDestPickFolder').onchange();
+  assert.equal(ui.el('ipadSaveAsConfirm').textContent, 'Choose Folder & Save…');
+
+  await ui.el('ipadSaveAsConfirm').click();
+  await ui.flushMicrotasks();
+
+  const saveCall = ui.nativeCalls.find(c => c.action === 'saveProject');
+  assert.ok(saveCall, 'Expected saveProject native call');
+  assert.equal(saveCall.payload.saveAs, true);
+  assert.equal(saveCall.payload.projectName, 'Ep 99 iPad Edit');
+  assert.equal(saveCall.payload.destination, 'pickFolder');
+  assert.equal(ui.el('ipadSaveAsDialog').open, false);
+  assert.equal(ui.read('project.name'), 'Ep 99 iPad Edit');
+  assert.equal(ui.el('ipadProjectTitle').textContent, 'Ep 99 iPad Edit');
+  assert.equal(ui.read('isCloudProject'), true);
+  assert.equal(ui.read('inActiveCloudRoot'), true);
+});
+
+test('iCloud Sync dialog surfaces active-root mismatch after linking custom folder and enables re-sync', async () => {
+  const ui = createIPadHarness(null, {
+    platform: 'iPadOS',
+    nativeHandler(msg) {
+      if (msg.action === 'cloudStatus') {
+        return {
+          cloudRoot: { available: true, mode: 'custom_bookmark', displayPath: 'Two of Coins Shared' },
+          isCloud: true,
+          inActiveCloudRoot: false,
+          directory: '/mobile/iCloud~com~twoofcoins~studio/Documents/projects/new_project_2',
+          projectFolderName: 'new_project_2',
+          projectLocationDisplay: 'iCloud Drive / Two Of Coins Studio / projects / new_project_2',
+          conflicts: []
+        };
+      }
+      if (msg.action === 'syncProjectToCloud') {
+        return {
+          directory: '/icloud/Two of Coins Shared/projects/ep_42',
+          path: '/icloud/Two of Coins Shared/projects/ep_42/project.podcaststudio',
+          isCloud: true,
+          inActiveCloudRoot: true,
+          projectFolderName: 'ep_42',
+          projectLocationDisplay: 'Two of Coins Shared / projects / ep_42',
+          projectKey: 'sync-ep-42',
+          cloudSync: { syncId: 'sync-ep-42', revision: 5, lastEditedByDevice: 'iPad Pro' },
+          cloudRoot: { available: true, mode: 'custom_bookmark', displayPath: 'Two of Coins Shared' }
+        };
+      }
+      return {};
+    }
+  });
+  await ui.flushMicrotasks();
+  ui.load(makeSampleCloudPayload(false));
+
+  // Open iCloud Sync dialog: project is in old container, NOT in newly linked "Two of Coins Shared"
+  await ui.el('ipadSyncPill').click();
+  await ui.flushMicrotasks();
+
+  assert.equal(ui.el('cloudSyncDialog').open, true);
+  assert.equal(ui.el('cloudSyncBadge').textContent, 'Different iCloud folder');
+  assert.equal(ui.el('cloudSyncBadge').classList.contains('warning'), true);
+  assert.match(ui.el('cloudSyncInfo').innerHTML, /new_project_2/);
+  assert.match(ui.el('cloudSyncInfo').innerHTML, /Two of Coins Shared/);
+  assert.equal(ui.el('cloudEnableSyncBtn').hidden, false, 'Sync button must be visible when open project is outside linked iCloud folder');
+  assert.equal(ui.el('cloudEnableSyncBtn').textContent, 'Sync to active iCloud folder');
+  assert.equal(ui.el('cloudSaveAsBtn').hidden, false, 'Save Project As button should appear in iPad iCloud Sync dialog');
+
+  // Tapping Sync to active iCloud folder invokes syncProjectToCloud and updates state to synced
+  await ui.el('cloudEnableSyncBtn').click();
+  await ui.flushMicrotasks();
+
+  assert.ok(ui.nativeCalls.some(c => c.action === 'syncProjectToCloud'));
+  assert.equal(ui.read('inActiveCloudRoot'), true);
+  assert.equal(ui.el('cloudSyncBadge').textContent, 'Synced via iCloud');
+  assert.equal(ui.el('cloudEnableSyncBtn').hidden, true);
+});

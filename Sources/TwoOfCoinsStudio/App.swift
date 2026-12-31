@@ -385,7 +385,14 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             case "linkCloudFolder": linkCloudFolder(id: id)
             case "unlinkCloudFolder":
                 let root = CloudSyncManager.unlinkCustomFolder()
-                resolve(id: id, result: ["cloudRoot": root.dictionary])
+                let dir = projectDirectoryURL
+                resolve(id: id, result: [
+                    "cloudRoot": root.dictionary,
+                    "isCloud": dir.map { CloudSyncManager.isCloudProjectDirectory($0) } ?? false,
+                    "inActiveCloudRoot": dir.map { CloudSyncManager.isInActiveCloudRoot($0, root: root) } ?? false,
+                    "projectFolderName": dir?.lastPathComponent ?? "",
+                    "projectLocationDisplay": CloudSyncManager.displayLocation(for: dir, root: root)
+                ])
             case "revealFile":
                 if let path = payload["path"] as? String { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
                 resolve(id: id, result: [:])
@@ -906,11 +913,15 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let root = CloudSyncManager.resolveCloudRoot()
         let dir = projectDirectoryURL
         let isCloud = dir.map { CloudSyncManager.isCloudProjectDirectory($0) } ?? false
+        let inActiveCloudRoot = dir.map { CloudSyncManager.isInActiveCloudRoot($0, root: root) } ?? false
         let conflicts = (isCloud && dir != nil) ? CloudSyncManager.checkConflicts(in: dir!) : []
         var result: [String: Any] = [
             "cloudRoot": root.dictionary,
             "isCloud": isCloud,
+            "inActiveCloudRoot": inActiveCloudRoot,
             "directory": dir?.path ?? "",
+            "projectFolderName": dir?.lastPathComponent ?? "",
+            "projectLocationDisplay": CloudSyncManager.displayLocation(for: dir, root: root),
             "projectKey": currentProjectKey ?? "",
             "conflicts": conflicts
         ]
@@ -1046,7 +1057,14 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             }
             do {
                 let info = try CloudSyncManager.linkCustomFolder(url: url)
-                self.resolve(id: id, result: ["cloudRoot": info.dictionary])
+                let dir = self.projectDirectoryURL
+                self.resolve(id: id, result: [
+                    "cloudRoot": info.dictionary,
+                    "isCloud": dir.map { CloudSyncManager.isCloudProjectDirectory($0) } ?? false,
+                    "inActiveCloudRoot": dir.map { CloudSyncManager.isInActiveCloudRoot($0, root: info) } ?? false,
+                    "projectFolderName": dir?.lastPathComponent ?? "",
+                    "projectLocationDisplay": CloudSyncManager.displayLocation(for: dir, root: info)
+                ])
             } catch {
                 self.resolve(id: id, error: error)
             }

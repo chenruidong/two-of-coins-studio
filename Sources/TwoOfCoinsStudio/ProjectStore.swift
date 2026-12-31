@@ -170,12 +170,30 @@ enum ProjectStore {
         }
     }
 
-    static func ensureSubdirectories(in directory: URL) throws {
-        let fm = FileManager.default
-        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
-        try fm.createDirectory(at: directory.appendingPathComponent("transcripts", isDirectory: true), withIntermediateDirectories: true)
-        try fm.createDirectory(at: directory.appendingPathComponent("cache/peaks", isDirectory: true), withIntermediateDirectories: true)
-        try fm.createDirectory(at: directory.appendingPathComponent("cache/processed", isDirectory: true), withIntermediateDirectories: true)
+    static func ensureSubdirectories(in directory: URL, coordinated: Bool = false) throws {
+        func createAll(in base: URL) throws {
+            let fm = FileManager.default
+            try fm.createDirectory(at: base, withIntermediateDirectories: true)
+            try fm.createDirectory(at: base.appendingPathComponent("transcripts", isDirectory: true), withIntermediateDirectories: true)
+            try fm.createDirectory(at: base.appendingPathComponent("cache/peaks", isDirectory: true), withIntermediateDirectories: true)
+            try fm.createDirectory(at: base.appendingPathComponent("cache/processed", isDirectory: true), withIntermediateDirectories: true)
+        }
+        if !coordinated {
+            try createAll(in: directory)
+            return
+        }
+        var coordinatorError: NSError?
+        var createError: Error?
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(writingItemAt: directory, options: .forMerging, error: &coordinatorError) { targetDir in
+            do {
+                try createAll(in: targetDir)
+            } catch {
+                createError = error
+            }
+        }
+        if let createError { throw createError }
+        if let coordinatorError { throw coordinatorError }
     }
 
     private static let recentDirsDefaultsKey = "studio.recentProjectDirectories"
@@ -649,7 +667,7 @@ enum ProjectStore {
         guard JSONSerialization.isValidJSONObject(project) else {
             throw StudioError.message("The project could not be saved because its contents are invalid.")
         }
-        try ensureSubdirectories(in: directory)
+        try ensureSubdirectories(in: directory, coordinated: options.coordinated)
         let fm = FileManager.default
         let now = nowISO()
         let coordinated = options.coordinated
@@ -1023,7 +1041,7 @@ enum ProjectStore {
                 record["clipCount"] = clipsArray.count
             }
             if let details = entry["details"] { record["details"] = details }
-            try appendHistoryLine(record, to: historyURL, newCount: historyCount)
+            try appendHistoryLine(record, to: historyURL, newCount: historyCount, coordinated: coordinated)
         }
 
         recordRecentProject(directory: directory)
@@ -1152,44 +1170,62 @@ enum ProjectStore {
         return count
     }
 
-    private static func appendHistoryLine(_ record: [String: Any], to url: URL, newCount: Int) throws {
+    private static func appendHistoryLine(_ record: [String: Any], to url: URL, newCount: Int, coordinated: Bool = false) throws {
         let data = try JSONSerialization.data(withJSONObject: record, options: [.sortedKeys])
         var line = data
         line.append(0x0A)
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: url.path) {
-            try line.write(to: url, options: .atomic)
-            cacheHistoryCount(newCount, for: url)
-            return
-        }
-        // Use atomic read-append-write only for small logs (<= 1 MB); for larger logs,
-        // append directly so edits stay O(lineSize) instead of rewriting multi-MB history.
-        let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
-        if size <= 1 * 1024 * 1024, var existing = try? Data(contentsOf: url) {
-            if !existing.isEmpty && existing.last != 0x0A {
-                existing.append(0x0A)
+        func performAppend(at targetURL: URL) throws {
+            let fm = FileManager.default
+            if !fm.fileExists(atPath: targetURL.path) {
+                try line.write(to: targetURL, options: .atomic)
+                cacheHistoryCount(newCount, for: targetURL)
+                return
             }
-            existing.append(line)
-            try existing.write(to: url, options: .atomic)
-            cacheHistoryCount(newCount, for: url)
-            return
-        }
-        let handle = try FileHandle(forUpdating: url)
-        defer { try? handle.close() }
-        if size > 0 {
-            try handle.seek(toFileOffset: UInt64(size - 1))
-            if let last = try? handle.read(upToCount: 1), !last.isEmpty, last[0] != 0x0A {
-                try handle.seekToEnd()
-                try handle.write(contentsOf: Data([0x0A]))
+            // Use atomic read-append-write only for small logs (<= 1 MB); for larger logs,
+            // append directly so edits stay O(lineSize) instead of rewriting multi-MB history.
+            let size = (try? fm.attributesOfItem(atPath: targetURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+            if size <= 1 * 1024 * 1024, var existing = try? Data(contentsOf: targetURL) {
+                if !existing.isEmpty && existing.last != 0x0A {
+                    existing.append(0x0A)
+                }
+                existing.append(line)
+                try existing.write(to: targetURL, options: .atomic)
+                cacheHistoryCount(newCount, for: targetURL)
+                return
+            }
+            let handle = try FileHandle(forUpdating: targetURL)
+            defer { try? handle.close() }
+            if size > 0 {
+                try handle.seek(toFileOffset: UInt64(size - 1))
+                if let last = try? handle.read(upToCount: 1), !last.isEmpty, last[0] != 0x0A {
+                    try handle.seekToEnd()
+                    try handle.write(contentsOf: Data([0x0A]))
+                } else {
+                    try handle.seekToEnd()
+                }
             } else {
                 try handle.seekToEnd()
             }
-        } else {
-            try handle.seekToEnd()
+            try handle.write(contentsOf: line)
+            try? handle.close()
+            cacheHistoryCount(newCount, for: targetURL)
         }
-        try handle.write(contentsOf: line)
-        try? handle.close()
-        cacheHistoryCount(newCount, for: url)
+        if !coordinated {
+            try performAppend(at: url)
+            return
+        }
+        var coordinatorError: NSError?
+        var appendError: Error?
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(writingItemAt: url, options: .forMerging, error: &coordinatorError) { targetURL in
+            do {
+                try performAppend(at: targetURL)
+            } catch {
+                appendError = error
+            }
+        }
+        if let appendError { throw appendError }
+        if let coordinatorError { throw coordinatorError }
     }
 
     private static let minSampleDuration = 1.0 / 48_000.0

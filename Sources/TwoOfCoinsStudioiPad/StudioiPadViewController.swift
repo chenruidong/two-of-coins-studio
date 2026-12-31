@@ -18,6 +18,7 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
         case openProject(id: Any)
         case copyLocalSources(id: Any, sources: [[String: Any]])
         case linkCloudFolder(id: Any)
+        case saveProjectAs(id: Any, payload: [String: Any], projectName: String)
         case exportFile(id: Any, tempURL: URL)
     }
 
@@ -50,6 +51,7 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
             UIKeyCommand(title: StudioLanguage.text("Import Audio…"), action: #selector(importCommand), input: "i", modifierFlags: .command),
             UIKeyCommand(title: StudioLanguage.text("Open Project…"), action: #selector(openCommand), input: "o", modifierFlags: .command),
             UIKeyCommand(title: StudioLanguage.text("Save Project"), action: #selector(saveCommand), input: "s", modifierFlags: .command),
+            UIKeyCommand(title: StudioLanguage.text("Save Project As…"), action: #selector(saveAsCommand), input: "s", modifierFlags: [.command, .shift]),
             UIKeyCommand(title: StudioLanguage.text("Export Audio…"), action: #selector(exportCommand), input: "e", modifierFlags: .command),
             UIKeyCommand(title: StudioLanguage.text("Undo"), action: #selector(undoCommand), input: "z", modifierFlags: .command),
             UIKeyCommand(title: StudioLanguage.text("Redo"), action: #selector(redoCommand), input: "z", modifierFlags: [.command, .shift]),
@@ -61,6 +63,7 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
     @objc private func importCommand() { emit("command", ["command": "import"]) }
     @objc private func openCommand() { emit("command", ["command": "open"]) }
     @objc private func saveCommand() { emit("command", ["command": "save"]) }
+    @objc private func saveAsCommand() { emit("command", ["command": "saveAs"]) }
     @objc private func exportCommand() { emit("command", ["command": "export"]) }
     @objc private func undoCommand() { emit("command", ["command": "undo"]) }
     @objc private func redoCommand() { emit("command", ["command": "redo"]) }
@@ -410,7 +413,9 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
                 confirmDiscardIfNeeded(action: StudioLanguage.text("Open another project")) { [weak self] proceed in
                     guard let self else { return }
                     guard proceed else { self.resolve(id: id, result: ["cancelled": true]); return }
-                    self.loadProject(url: URL(fileURLWithPath: path), id: id)
+                    let targetURL = URL(fileURLWithPath: path)
+                    _ = CloudSyncManager.startAccessingRememberedFolder(for: targetURL)
+                    self.loadProject(url: targetURL, id: id)
                 }
             case "preprocessAudio": preprocessAudio(id: id, payload: payload)
             case "relinkSources", "copySourcesToLocalVault":
@@ -437,7 +442,14 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
             case "linkCloudFolder": presentCloudFolderPicker(id: id)
             case "unlinkCloudFolder":
                 let info = CloudSyncManager.unlinkCustomFolder()
-                resolve(id: id, result: ["cloudRoot": info.dictionary])
+                let dir = projectDirectoryURL
+                resolve(id: id, result: [
+                    "cloudRoot": info.dictionary,
+                    "isCloud": dir.map { CloudSyncManager.isCloudProjectDirectory($0) } ?? false,
+                    "inActiveCloudRoot": dir.map { CloudSyncManager.isInActiveCloudRoot($0, root: info) } ?? false,
+                    "projectFolderName": dir?.lastPathComponent ?? "",
+                    "projectLocationDisplay": CloudSyncManager.displayLocation(for: dir, root: info)
+                ])
             case "haptic":
                 let styleStr = (payload["style"] as? String) ?? "light"
                 let style: UIImpactFeedbackGenerator.FeedbackStyle = styleStr == "medium" ? .medium : .light
@@ -509,7 +521,7 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
 
     private func activeProjectKey(preferredName: String = "new_project") -> String {
         if let existing = currentProjectKey, !existing.isEmpty { return existing }
-        if let dir = projectDirectoryURL {
+        if let dir = projectDirectoryURL, ProjectStore.findManifest(in: dir) != nil {
             let key = CloudSyncManager.projectKey(for: dir)
             currentProjectKey = key
             return key
@@ -577,7 +589,7 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
         case .copyLocalSources(let id, _):
             pendingOperations -= 1
             resolve(id: id, result: ["cancelled": true])
-        case .openProject(let id), .linkCloudFolder(let id):
+        case .openProject(let id), .linkCloudFolder(let id), .saveProjectAs(let id, _, _):
             resolve(id: id, result: ["cancelled": true])
         case .exportFile(let id, let tempURL):
             try? FileManager.default.removeItem(at: tempURL)
@@ -665,6 +677,9 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
                 return
             }
             let started = url.startAccessingSecurityScopedResource()
+            if started {
+                CloudSyncManager.rememberExternalFolderBookmark(url: url)
+            }
             loadProject(url: url, id: id, securityScopedURL: started ? url : nil)
 
         case .linkCloudFolder(let id):
@@ -674,10 +689,34 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
             }
             do {
                 let info = try CloudSyncManager.linkCustomFolder(url: url)
-                resolve(id: id, result: ["cloudRoot": info.dictionary])
+                let dir = projectDirectoryURL
+                resolve(id: id, result: [
+                    "cloudRoot": info.dictionary,
+                    "isCloud": dir.map { CloudSyncManager.isCloudProjectDirectory($0) } ?? false,
+                    "inActiveCloudRoot": dir.map { CloudSyncManager.isInActiveCloudRoot($0, root: info) } ?? false,
+                    "projectFolderName": dir?.lastPathComponent ?? "",
+                    "projectLocationDisplay": CloudSyncManager.displayLocation(for: dir, root: info)
+                ])
             } catch {
                 resolve(id: id, error: error)
             }
+
+        case .saveProjectAs(let id, let payload, let projectName):
+            guard let folderURL = urls.first else {
+                resolve(id: id, result: ["cancelled": true])
+                return
+            }
+            let started = folderURL.startAccessingSecurityScopedResource()
+            if started {
+                CloudSyncManager.rememberExternalFolderBookmark(url: folderURL)
+            }
+            performSaveProjectAs(
+                id: id,
+                payload: payload,
+                projectName: projectName,
+                destinationParent: folderURL,
+                securityScopedURL: started ? folderURL : nil
+            )
 
         case .exportFile(let id, let tempURL):
             try? FileManager.default.removeItem(at: tempURL)
@@ -780,29 +819,45 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
     private func createDefaultProjectDirectory(preferredName: String) throws -> URL {
         let cloud = CloudSyncManager.resolveCloudRoot()
         if cloud.available, let projectsURL = cloud.projectsURL {
-            let fm = FileManager.default
-            try fm.createDirectory(at: projectsURL, withIntermediateDirectories: true)
-            let baseSlug = ProjectStore.slugify(preferredName)
-            var candidate = projectsURL.appendingPathComponent(baseSlug, isDirectory: true)
-            var suffix = 2
-            while fm.fileExists(atPath: candidate.path) {
-                candidate = projectsURL.appendingPathComponent("\(baseSlug)_\(suffix)", isDirectory: true)
-                suffix += 1
+            let isSingleProjectRoot = cloud.mode == "custom_bookmark"
+                && (ProjectStore.isProjectDirectory(projectsURL)
+                    || FileManager.default.fileExists(atPath: projectsURL.appendingPathComponent(".project.podcaststudio.icloud").path))
+            if !isSingleProjectRoot {
+                let fm = FileManager.default
+                var dirCoordErr: NSError?
+                NSFileCoordinator(filePresenter: nil).coordinate(writingItemAt: projectsURL, options: .forMerging, error: &dirCoordErr) { targetURL in
+                    try? fm.createDirectory(at: targetURL, withIntermediateDirectories: true)
+                }
+                if !fm.fileExists(atPath: projectsURL.path) {
+                    try fm.createDirectory(at: projectsURL, withIntermediateDirectories: true)
+                }
+                let baseSlug = ProjectStore.slugify(preferredName)
+                var candidate = projectsURL.appendingPathComponent(baseSlug, isDirectory: true)
+                var suffix = 2
+                while fm.fileExists(atPath: candidate.path) {
+                    candidate = projectsURL.appendingPathComponent("\(baseSlug)_\(suffix)", isDirectory: true)
+                    suffix += 1
+                }
+                try ProjectStore.ensureSubdirectories(in: candidate, coordinated: true)
+                return candidate
             }
-            try ProjectStore.ensureSubdirectories(in: candidate)
-            return candidate
         }
         return try ProjectStore.createProjectDirectory(preferredName: preferredName)
     }
 
     private func ensureProjectDir(id: Any, payload: [String: Any]) {
         do {
+            let root = CloudSyncManager.resolveCloudRoot()
             if let existing = projectDirectoryURL {
-                try ProjectStore.ensureSubdirectories(in: existing)
+                let isCloud = CloudSyncManager.isCloudProjectDirectory(existing)
+                try ProjectStore.ensureSubdirectories(in: existing, coordinated: isCloud)
                 resolve(id: id, result: [
                     "directory": existing.path,
                     "path": existing.appendingPathComponent("project.podcaststudio").path,
-                    "isCloud": CloudSyncManager.isCloudProjectDirectory(existing)
+                    "isCloud": isCloud,
+                    "inActiveCloudRoot": CloudSyncManager.isInActiveCloudRoot(existing, root: root),
+                    "projectFolderName": existing.lastPathComponent,
+                    "projectLocationDisplay": CloudSyncManager.displayLocation(for: existing, root: root)
                 ])
                 return
             }
@@ -811,10 +866,14 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
             projectDirectoryURL = dir
             let manifestURL = dir.appendingPathComponent("project.podcaststudio")
             projectURL = manifestURL
+            _ = activeProjectKey(preferredName: preferred)
             resolve(id: id, result: [
                 "directory": dir.path,
                 "path": manifestURL.path,
-                "isCloud": CloudSyncManager.isCloudProjectDirectory(dir)
+                "isCloud": CloudSyncManager.isCloudProjectDirectory(dir),
+                "inActiveCloudRoot": CloudSyncManager.isInActiveCloudRoot(dir, root: root),
+                "projectFolderName": dir.lastPathComponent,
+                "projectLocationDisplay": CloudSyncManager.displayLocation(for: dir, root: root)
             ])
         } catch {
             resolve(id: id, error: error)
@@ -832,6 +891,8 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
                 projectDirectoryURL = try createDefaultProjectDirectory(preferredName: name)
             }
             let dir = projectDirectoryURL!
+            let prevKey = activeProjectKey(preferredName: (project["name"] as? String) ?? "new_project")
+            let syncIdOverride = UUID(uuidString: prevKey) != nil ? prevKey : nil
             let historyEntry = payload["historyEntry"] as? [String: Any]
             let syncDetails = payload["syncDetails"] as? [String: Any]
             let uiState = payload["uiState"] as? [String: Any]
@@ -847,7 +908,9 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
                         historyEntry: historyEntry,
                         syncDetails: syncDetails,
                         uiState: uiState,
-                        forceWriteTranscripts: forceTranscripts
+                        forceWriteTranscripts: forceTranscripts,
+                        syncIdOverride: syncIdOverride,
+                        previousProjectKey: prevKey
                     )
                     let rev = ((result["cloudSync"] as? [String: Any])?["revision"] as? NSNumber)?.intValue ?? 0
                     let savedAt = (result["savedAt"] as? String) ?? ""
@@ -856,7 +919,12 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
                         if self.projectDirectoryURL == dir {
                             self.projectURL = dir.appendingPathComponent("project.podcaststudio")
                             if let pKey = result["projectKey"] as? String { self.currentProjectKey = pKey }
-                            self.cloudWatcher.noteLocalSave(revision: rev, updatedAt: savedAt)
+                            let watchedDir = self.cloudWatcher.presentedItemURL?.deletingLastPathComponent().standardizedFileURL
+                            if watchedDir != dir.standardizedFileURL {
+                                self.cloudWatcher.watch(projectDirectory: dir, revision: rev, updatedAt: savedAt)
+                            } else {
+                                self.cloudWatcher.noteLocalSave(revision: rev, updatedAt: savedAt)
+                            }
                             if self.saveGeneration == gen {
                                 self.dirty = false
                             }
@@ -877,12 +945,56 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
             resolve(id: id, error: StudioError.message("The project could not be saved because its contents are invalid."))
             return
         }
+        let saveAs = (payload["saveAs"] as? Bool) ?? false
+        if saveAs {
+            let projectName = (payload["projectName"] as? String) ?? (project["name"] as? String) ?? "new_project"
+            let destination = (payload["destination"] as? String) ?? "pickFolder"
+            if destination == "cloudRoot" {
+                let root = CloudSyncManager.resolveCloudRoot()
+                guard root.available, let projectsURL = root.projectsURL else {
+                    resolve(id: id, error: StudioError.message("iCloud Drive is not available. Sign in to iCloud Drive in System Settings and try again."))
+                    return
+                }
+                if root.mode == "custom_bookmark", ProjectStore.isProjectDirectory(projectsURL) {
+                    resolve(id: id, error: StudioError.message("Your linked iCloud folder is a single project folder. Choose another iCloud folder instead."))
+                    return
+                }
+                var coordErr: NSError?
+                NSFileCoordinator(filePresenter: nil).coordinate(writingItemAt: projectsURL, options: .forMerging, error: &coordErr) { targetURL in
+                    try? FileManager.default.createDirectory(at: targetURL, withIntermediateDirectories: true)
+                }
+                if !FileManager.default.fileExists(atPath: projectsURL.path) {
+                    try? FileManager.default.createDirectory(at: projectsURL, withIntermediateDirectories: true)
+                }
+                performSaveProjectAs(
+                    id: id,
+                    payload: payload,
+                    projectName: projectName,
+                    destinationParent: projectsURL,
+                    securityScopedURL: nil
+                )
+            } else {
+                activePickerMode = .saveProjectAs(id: id, payload: payload, projectName: projectName)
+                let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
+                picker.allowsMultipleSelection = false
+                let root = CloudSyncManager.resolveCloudRoot()
+                if let initialDir = root.projectsURL ?? root.rootURL,
+                   FileManager.default.fileExists(atPath: initialDir.path) {
+                    picker.directoryURL = initialDir
+                }
+                picker.delegate = self
+                present(picker, animated: true)
+            }
+            return
+        }
         do {
             if projectDirectoryURL == nil {
                 let name = (project["name"] as? String) ?? "new_project"
                 projectDirectoryURL = try createDefaultProjectDirectory(preferredName: name)
             }
             let dir = projectDirectoryURL!
+            let prevKey = activeProjectKey(preferredName: (project["name"] as? String) ?? "new_project")
+            let syncIdOverride = UUID(uuidString: prevKey) != nil ? prevKey : nil
             let historyEntry = payload["historyEntry"] as? [String: Any]
             let syncDetails = payload["syncDetails"] as? [String: Any]
             let uiState = payload["uiState"] as? [String: Any]
@@ -897,7 +1009,9 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
                         historyEntry: historyEntry,
                         syncDetails: syncDetails,
                         uiState: uiState,
-                        forceWriteTranscripts: true
+                        forceWriteTranscripts: true,
+                        syncIdOverride: syncIdOverride,
+                        previousProjectKey: prevKey
                     )
                     let rev = ((result["cloudSync"] as? [String: Any])?["revision"] as? NSNumber)?.intValue ?? 0
                     let savedAt = (result["savedAt"] as? String) ?? ""
@@ -917,6 +1031,84 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
             }
         } catch {
             resolve(id: id, error: error)
+        }
+    }
+
+    private func performSaveProjectAs(
+        id: Any,
+        payload: [String: Any],
+        projectName: String,
+        destinationParent: URL,
+        securityScopedURL: URL?
+    ) {
+        guard let project = payload["project"] as? [String: Any], JSONSerialization.isValidJSONObject(project) else {
+            securityScopedURL?.stopAccessingSecurityScopedResource()
+            resolve(id: id, error: StudioError.message("The project could not be saved because its contents are invalid."))
+            return
+        }
+        let currentDir = projectDirectoryURL
+        let prevKey = activeProjectKey(preferredName: projectName)
+        let uiState = payload["uiState"] as? [String: Any]
+        let historyEntry = payload["historyEntry"] as? [String: Any]
+        let syncDetails = payload["syncDetails"] as? [String: Any]
+        pendingOperations += 1
+        saveGeneration &+= 1
+        let gen = saveGeneration
+        saveQueue.async { [weak self] in
+            do {
+                let result = try CloudSyncManager.saveProjectAs(
+                    project: project,
+                    projectName: projectName,
+                    destinationParent: destinationParent,
+                    from: currentDir,
+                    previousProjectKey: prevKey,
+                    isIPad: true,
+                    uiState: uiState,
+                    historyEntry: historyEntry,
+                    syncDetails: syncDetails
+                )
+                DispatchQueue.main.async {
+                    guard let self else {
+                        securityScopedURL?.stopAccessingSecurityScopedResource()
+                        return
+                    }
+                    self.pendingOperations = max(0, self.pendingOperations - 1)
+                    if let securityScopedURL {
+                        if self.activeProjectSecurityScopedURL?.path != securityScopedURL.path {
+                            self.activeProjectSecurityScopedURL?.stopAccessingSecurityScopedResource()
+                            self.activeProjectSecurityScopedURL = securityScopedURL
+                        } else {
+                            securityScopedURL.stopAccessingSecurityScopedResource()
+                        }
+                    } else {
+                        self.activeProjectSecurityScopedURL?.stopAccessingSecurityScopedResource()
+                        self.activeProjectSecurityScopedURL = nil
+                    }
+                    if let dirStr = result["directory"] as? String {
+                        let newDir = URL(fileURLWithPath: dirStr, isDirectory: true)
+                        self.projectDirectoryURL = newDir
+                        self.projectURL = newDir.appendingPathComponent("project.podcaststudio")
+                        if let pKey = result["projectKey"] as? String { self.currentProjectKey = pKey }
+                        let rev = ((result["cloudSync"] as? [String: Any])?["revision"] as? NSNumber)?.intValue ?? 0
+                        let savedAt = (result["savedAt"] as? String) ?? ""
+                        self.cloudWatcher.watch(projectDirectory: newDir, revision: rev, updatedAt: savedAt)
+                    }
+                    if self.saveGeneration == gen { self.dirty = false }
+                    self.resolve(id: id, result: result)
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    if let self {
+                        self.pendingOperations = max(0, self.pendingOperations - 1)
+                        if let securityScopedURL, self.activeProjectSecurityScopedURL?.path != securityScopedURL.path {
+                            securityScopedURL.stopAccessingSecurityScopedResource()
+                        }
+                        self.resolve(id: id, error: error)
+                    } else {
+                        securityScopedURL?.stopAccessingSecurityScopedResource()
+                    }
+                }
+            }
         }
     }
 
@@ -1030,11 +1222,15 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
         DispatchQueue.global(qos: .userInitiated).async {
             let root = CloudSyncManager.resolveCloudRoot()
             let isCloud = dir.map { CloudSyncManager.isCloudProjectDirectory($0) } ?? false
+            let inActiveCloudRoot = dir.map { CloudSyncManager.isInActiveCloudRoot($0, root: root) } ?? false
             let conflicts = (isCloud && dir != nil) ? CloudSyncManager.checkConflicts(in: dir!) : []
             var result: [String: Any] = [
                 "cloudRoot": root.dictionary,
                 "isCloud": isCloud,
+                "inActiveCloudRoot": inActiveCloudRoot,
                 "directory": dir?.path ?? "",
+                "projectFolderName": dir?.lastPathComponent ?? "",
+                "projectLocationDisplay": CloudSyncManager.displayLocation(for: dir, root: root),
                 "projectKey": pKey ?? "",
                 "conflicts": conflicts
             ]
@@ -1053,6 +1249,7 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
         let uiState = payload["uiState"] as? [String: Any]
         let historyEntry = payload["historyEntry"] as? [String: Any]
         let currentDir = projectDirectoryURL
+        let prevKey = currentProjectKey
         pendingOperations += 1
         saveQueue.async { [weak self] in
             do {
@@ -1061,13 +1258,16 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
                     from: currentDir,
                     isIPad: true,
                     uiState: uiState,
-                    historyEntry: historyEntry
+                    historyEntry: historyEntry,
+                    previousProjectKey: prevKey
                 )
                 DispatchQueue.main.async {
                     guard let self else { return }
-                    self.pendingOperations -= 1
+                    self.pendingOperations = max(0, self.pendingOperations - 1)
                     if let dirStr = result["directory"] as? String {
                         let newDir = URL(fileURLWithPath: dirStr, isDirectory: true)
+                        self.activeProjectSecurityScopedURL?.stopAccessingSecurityScopedResource()
+                        self.activeProjectSecurityScopedURL = nil
                         self.projectDirectoryURL = newDir
                         self.projectURL = newDir.appendingPathComponent("project.podcaststudio")
                         self.currentProjectKey = result["projectKey"] as? String
@@ -1080,7 +1280,7 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
                 }
             } catch {
                 DispatchQueue.main.async {
-                    self?.pendingOperations -= 1
+                    self?.pendingOperations = max(0, (self?.pendingOperations ?? 1) - 1)
                     self?.resolve(id: id, error: error)
                 }
             }

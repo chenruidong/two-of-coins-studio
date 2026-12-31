@@ -5,6 +5,7 @@
 <div class="ipad-toolbar-left">
 <button id="ipadProjectsBtn" type="button" class="ipad-btn" title="Projects" aria-label="Projects" data-i18n-title="Projects" data-i18n-aria-label="Projects">☰ <span data-i18n="Projects">Projects</span></button>
 <span id="ipadProjectTitle" class="ipad-project-title"></span>
+<button id="ipadSaveAsBtn" type="button" class="ipad-btn ipad-save-as-btn" title="Save Project As…" aria-label="Save Project As…" data-i18n-title="Save Project As…" data-i18n-aria-label="Save Project As…"><span data-i18n="Save As…">Save As…</span></button>
 <button id="ipadSyncPill" type="button" class="ipad-sync-pill" title="iCloud sync &amp; local audio copies" data-i18n-title="iCloud sync &amp; local audio copies">☁ <span id="ipadSyncPillText" data-i18n="Local">Local</span></button>
 </div>
 <div class="ipad-toolbar-center">
@@ -87,6 +88,7 @@
 <p class="subtle" id="ipadProjectsSubtitle"></p>
 <div class="ipad-projects-actions">
 <button id="ipadProjNewBtn" type="button" class="primary" data-i18n="New Project">New Project</button>
+<button id="ipadProjSaveAsBtn" type="button" data-i18n="Save Project As…">Save Project As…</button>
 <button id="ipadProjOpenFilesBtn" type="button" data-i18n="Open from Files…">Open from Files…</button>
 <button id="ipadProjRefreshBtn" type="button" data-i18n="Refresh">Refresh</button>
 </div>
@@ -104,6 +106,7 @@
 <div id="cloudSyncInfo" class="ms-ref-info"></div>
 <div class="cloud-dialog-actions">
 <button id="cloudEnableSyncBtn" type="button" class="primary" data-i18n="Sync Project to iCloud">Sync Project to iCloud</button>
+<button id="cloudSaveAsBtn" type="button" hidden data-i18n="Save Project As…">Save Project As…</button>
 <button id="cloudCheckUpdatesBtn" type="button" data-i18n="Check for updates">Check for updates</button>
 <button id="cloudRevealFolderBtn" type="button" data-i18n="Reveal iCloud Folder">Reveal iCloud Folder</button>
 <button id="cloudLinkFolderBtn" type="button" data-i18n="Link iCloud folder…">Link iCloud folder…</button>
@@ -133,6 +136,23 @@
 </div>
 </div>
 <div class="dialog-actions"><button id="cloudSyncClose" type="button" class="primary" data-i18n="Close">Close</button></div>
+</dialog>
+<dialog id="ipadSaveAsDialog" aria-labelledby="ipadSaveAsTitle">
+<h2 id="ipadSaveAsTitle"><span data-i18n="Save Project As…">Save Project As…</span></h2>
+<p class="subtle" data-i18n="Save a named copy of this project to iCloud Drive so it appears in Files and syncs with your Mac. Raw audio stays local on this iPad.">Save a named copy of this project to iCloud Drive so it appears in Files and syncs with your Mac. Raw audio stays local on this iPad.</p>
+<div class="ms-section">
+<div class="add-track-field"><label for="ipadSaveAsName"><span data-i18n="Project name">Project name</span></label><input id="ipadSaveAsName" type="text" maxlength="80" placeholder="My Episode" data-i18n-placeholder="My Episode"></div>
+</div>
+<div class="ms-section">
+<div class="ms-section-head"><b data-i18n="Save location">Save location</b></div>
+<label id="ipadSaveAsCloudRootOption" class="format-option"><input id="ipadSaveAsDestCloudRoot" type="radio" name="ipadSaveAsDest" value="cloudRoot" checked><span><b data-i18n="Active iCloud Sync folder">Active iCloud Sync folder</b><small id="ipadSaveAsCloudRootPath"></small></span></label>
+<label class="format-option"><input id="ipadSaveAsDestPickFolder" type="radio" name="ipadSaveAsDest" value="pickFolder"><span><b data-i18n="Choose iCloud / Files folder…">Choose iCloud / Files folder…</b><small data-i18n="Browse iCloud Drive in Files and pick any folder for this project.">Browse iCloud Drive in Files and pick any folder for this project.</small></span></label>
+<div id="ipadSaveAsCurrentLoc" class="ms-ref-info ipad-save-as-current" hidden></div>
+</div>
+<div class="dialog-actions">
+<button id="ipadSaveAsCancel" type="button"><span data-i18n="Cancel">Cancel</span></button>
+<button id="ipadSaveAsConfirm" type="button" class="primary"><span data-i18n="Save to iCloud">Save to iCloud</span></button>
+</div>
 </dialog>
 <dialog id="sopSetupDialog" aria-labelledby="sopSetupTitle"><h2 id="sopSetupTitle"><span data-i18n="Two Of Coins Initial Setup">Two Of Coins Initial Setup</span></h2><p id="sopSetupSummary" class="sop-summary"></p><div class="sop-mode-options"><label class="format-option sop-option"><input id="sopModeAuto" type="radio" name="sopSetupMode" value="auto" checked><span><b><span data-i18n="Run Two Of Coins initial setup (default)">Run Two Of Coins initial setup (default)</span></b><small><span data-i18n="Automatically sync, clean, transcribe, and mute high-confidence filler words for this new project.">Automatically sync, clean, transcribe, and mute high-confidence filler words for this new project.</span></small></span></label><ol id="sopStepsList" class="sop-steps-list"></ol><label class="format-option sop-option sop-optout"><input id="sopModeManual" type="radio" name="sopSetupMode" value="manual"><span><b><span data-i18n="No, I want to manually process this project">No, I want to manually process this project</span></b><small><span data-i18n="Import the audio as-is without automatic sync, silence removal, transcription, or filler muting.">Import the audio as-is without automatic sync, silence removal, transcription, or filler muting.</span></small></span></label></div><div class="dialog-actions"><button id="sopSetupCancel" type="button"><span data-i18n="Cancel">Cancel</span></button><button id="sopSetupConfirm" type="button" class="primary"><span data-i18n="Start initial setup">Start initial setup</span></button></div></dialog>
 <dialog id="silenceDialog"><h2><span data-i18n="Insert silence">Insert silence</span></h2><p><span data-i18n="Add a pause at the nearest segment boundary. Later segments move to make room.">Add a pause at the nearest segment boundary. Later segments move to make room.</span></p><label><span data-i18n="Duration">Duration</span> <input id="silenceDuration" aria-label="Silence duration seconds" type="number" min="0.01" max="3600" step="0.1" value="1" data-i18n-aria-label="Silence duration seconds"> <span data-i18n="seconds">seconds</span></label><div class="dialog-actions"><button id="silenceCancel"><span data-i18n="Cancel">Cancel</span></button><button id="silenceConfirm" class="primary"><span data-i18n="Insert silence">Insert silence</span></button></div></dialog><dialog id="modelDialog" aria-labelledby="modelTitle"><div class="dialog-icon">✧</div><h2 id="modelTitle"><span data-i18n="Transcription model">Transcription model</span></h2><p id="modelDialogIntro"><span data-i18n="All models support Chinese and English. Transcription stays on your Mac.">All models support Chinese and English. Transcription stays on your Mac.</span></p><label class="model-label" for="modelChoice"><span data-i18n="Choose a model">Choose a model</span></label><select id="modelChoice" aria-describedby="modelDetail"></select><div id="modelDetail" class="model-detail"><b id="modelName"></b><span id="modelDescription"></span><span id="modelSize"></span><small id="modelState" role="status"></small></div><p id="modelDialogRetention" class="model-retention"><span data-i18n="Downloaded models and your choice stay on this Mac when you update the app. Switching models keeps your other downloads.">Downloaded models and your choice stay on this Mac when you update the app. Switching models keeps your other downloads.</span></p><p id="modelDialogTiming" class="model-timing"><span data-i18n="Smaller models may miss more words. Listen before using transcript timing to cut audio.">Smaller models may miss more words. Listen before using transcript timing to cut audio.</span></p><p id="modelError" class="model-error" role="alert" hidden></p><div class="dialog-actions"><button id="modelCancel"><span data-i18n="Cancel">Cancel</span></button><button id="modelInstall" class="primary"><span data-i18n="Download &amp; use">Download &amp; use</span></button></div></dialog>

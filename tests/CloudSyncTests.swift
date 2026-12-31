@@ -372,6 +372,125 @@ import CoreMedia
         let recDirVals = try recURL1.deletingLastPathComponent().resourceValues(forKeys: [.isExcludedFromBackupKey])
         try expect(recDirVals.isExcludedFromBackup == true, "Recording vault directory must be excluded from iCloud Backup")
 
-        print("PASS: Mac ↔ iPad & multi-Mac iCloud sync, LocalMediaVault (excluded from backup + split-stereo dedup + per-Mac external path map + direct recording allocator), canonical path preservation, processed cache isolation, mute edit round-trip, shared folder root resolution, evicted manifest/transcript placeholder hydration, and local cache cleanup.")
+        // 13. Switching active iCloud root makes an already-synced project in the old root report
+        //     inActiveCloudRoot == false, and publishToCloud publishes it into the NEW active root
+        //     while keeping LocalMediaVault copies mapped and raw audio out of iCloud.
+        let ipadStartedKey = UUID().uuidString
+        let ipadRecURL = try LocalMediaVault.allocateRecordingURL(projectKey: ipadStartedKey, preferredStem: "HostTake", date: fixedDate)
+        try writeWav(url: ipadRecURL, seconds: 1.0, channels: 1, freq: 380)
+        var ipadRecSrc = try AudioEngine.inspect(url: ipadRecURL)
+        ipadRecSrc["id"] = "s_ipad_rec"
+        ipadRecSrc["words"] = [["id": "w0", "text": "testing", "start": 0.1, "end": 0.5]]
+        ipadRecSrc["transcriptionModel"] = "tinyasr-zh-en"
+        try LocalMediaVault.recordLocalSource(sourceId: "s_ipad_rec", localURL: ipadRecURL, projectKey: ipadStartedKey)
+
+        let oldCloudProjDir = icloudDir.appendingPathComponent("projects/new_project_ipad", isDirectory: true)
+        let ipadStartedProj: [String: Any] = [
+            "version": 3,
+            "name": "未命名节目",
+            "mode": "single",
+            "sources": [ipadRecSrc],
+            "clips": [["id": "c_ipad", "sourceId": "s_ipad_rec", "sourceStart": 0.0, "duration": 1.0, "start": 0.0, "track": 0]]
+        ]
+        let ipadInitialSave = try CloudSyncManager.saveProject(
+            project: ipadStartedProj,
+            to: oldCloudProjDir,
+            isIPad: true,
+            forceWriteTranscripts: true,
+            syncIdOverride: ipadStartedKey,
+            previousProjectKey: ipadStartedKey
+        )
+        try expect((ipadInitialSave["projectKey"] as? String) == LocalMediaVault.sanitizeKey(ipadStartedKey), "Initial iPad save must preserve stable syncId/projectKey")
+        try expect((ipadInitialSave["inActiveCloudRoot"] as? Bool) == true, "Project saved under active iCloud root must report inActiveCloudRoot=true")
+
+        // Switch active iCloud root to a second iCloud Drive folder
+        let secondICloudRoot = root.appendingPathComponent("icloud-drive-custom", isDirectory: true)
+        try fm.createDirectory(at: secondICloudRoot, withIntermediateDirectories: true)
+        setenv("TWOOFCOINS_ICLOUD_DIR", secondICloudRoot.path, 1)
+        CloudSyncManager.invalidateCachedRoot()
+
+        try expect(CloudSyncManager.isInActiveCloudRoot(oldCloudProjDir) == false, "Project in previous iCloud root must report inActiveCloudRoot=false after switching iCloud folder")
+        var ipadStartedProjWithCS = ipadStartedProj
+        if let cs = ipadInitialSave["cloudSync"] as? [String: Any] {
+            ipadStartedProjWithCS["cloudSync"] = cs
+        }
+        let publishedToNewRoot = try CloudSyncManager.publishToCloud(
+            project: ipadStartedProjWithCS,
+            from: oldCloudProjDir,
+            isIPad: true,
+            previousProjectKey: ipadStartedKey
+        )
+        guard let migratedDirStr = publishedToNewRoot["directory"] as? String else {
+            throw StudioError.message("publishToCloud did not return directory when moving to new iCloud root")
+        }
+        let migratedDir = URL(fileURLWithPath: migratedDirStr, isDirectory: true)
+        try expect(CloudSyncManager.isInActiveCloudRoot(migratedDir) == true, "publishToCloud must place project inside the NEW active iCloud root")
+        try expect(migratedDir.resolvingSymlinksInPath().standardizedFileURL != oldCloudProjDir.resolvingSymlinksInPath().standardizedFileURL, "publishToCloud must move/copy out of old iCloud root into new active root")
+        try expect(fm.fileExists(atPath: migratedDir.appendingPathComponent("transcripts/s_ipad_rec.json").path), "Migrated iCloud project must preserve transcripts")
+        try expect(fm.fileExists(atPath: migratedDir.appendingPathComponent("cache/peaks/s_ipad_rec.u16").path), "Migrated iCloud project must preserve compact u16 peaks")
+
+        // 14. saveProjectAs saves a named copy to a user-chosen iCloud folder, avoids double-nesting
+        //     for matching empty folders, prevents overwriting unrelated folders, and keeps local audio cached.
+        let pickedICloudDest = secondICloudRoot.appendingPathComponent("CustomEpisodes", isDirectory: true)
+        try fm.createDirectory(at: pickedICloudDest, withIntermediateDirectories: true)
+        let savedAsRes = try CloudSyncManager.saveProjectAs(
+            project: ipadStartedProjWithCS,
+            projectName: "Episode 99 iPad",
+            destinationParent: pickedICloudDest,
+            from: migratedDir,
+            previousProjectKey: ipadStartedKey,
+            isIPad: true
+        )
+        guard let savedAsDirStr = savedAsRes["directory"] as? String else {
+            throw StudioError.message("saveProjectAs did not return directory")
+        }
+        let savedAsDir = URL(fileURLWithPath: savedAsDirStr, isDirectory: true)
+        try expect(savedAsDir.lastPathComponent == "Episode 99 iPad", "saveProjectAs must create folder named after user's chosen project name (got \(savedAsDir.lastPathComponent))")
+        try expect((savedAsRes["name"] as? String) == "Episode 99 iPad", "saveProjectAs must update project display name")
+        try expect((savedAsRes["isCloud"] as? Bool) == true, "saveProjectAs into iCloud folder must report isCloud=true")
+        try expect(fm.fileExists(atPath: savedAsDir.appendingPathComponent("project.podcaststudio").path), "saveProjectAs must write project.podcaststudio")
+        try expect(fm.fileExists(atPath: savedAsDir.appendingPathComponent("transcripts/s_ipad_rec.json").path), "saveProjectAs must copy transcripts")
+        let savedAsKey = (savedAsRes["projectKey"] as? String) ?? ""
+        try expect(!savedAsKey.isEmpty && savedAsKey != ipadStartedKey, "saveProjectAs to a new folder should mint a distinct syncId")
+        try expect(LocalMediaVault.localSourcePaths(for: savedAsKey)["s_ipad_rec"] != nil, "saveProjectAs must alias LocalMediaVault source paths so iPad keeps instant playback")
+
+        // Reloading the Save As project on iPad must resolve local audio with zero missing files
+        let reloadedSavedAs = try CloudSyncManager.loadProject(url: savedAsDir, isIPad: true)
+        try expect(((reloadedSavedAs["missingSourceIds"] as? [String]) ?? []).isEmpty, "Reloading Save As project on iPad must resolve aliased local audio")
+
+        // Selecting an empty folder already named after the project avoids double-nesting (<Name>/<Name>)
+        let preNamedEmpty = pickedICloudDest.appendingPathComponent("Direct Named Ep", isDirectory: true)
+        try fm.createDirectory(at: preNamedEmpty, withIntermediateDirectories: true)
+        let savedDirect = try CloudSyncManager.saveProjectAs(
+            project: ipadStartedProjWithCS,
+            projectName: "Direct Named Ep",
+            destinationParent: preNamedEmpty,
+            from: migratedDir,
+            previousProjectKey: ipadStartedKey,
+            isIPad: true
+        )
+        let savedDirectDir = URL(fileURLWithPath: (savedDirect["directory"] as? String) ?? "", isDirectory: true)
+        try expect(
+            savedDirectDir.resolvingSymlinksInPath().standardizedFileURL == preNamedEmpty.resolvingSymlinksInPath().standardizedFileURL,
+            "Selecting an empty folder with matching name must save directly inside it without double-nesting"
+        )
+
+        // Attempting to Save As inside an existing different project folder must throw a clear error
+        var threwNestedError = false
+        do {
+            _ = try CloudSyncManager.saveProjectAs(
+                project: ipadStartedProjWithCS,
+                projectName: "Bad Nest",
+                destinationParent: savedAsDir,
+                from: migratedDir,
+                previousProjectKey: ipadStartedKey,
+                isIPad: true
+            )
+        } catch {
+            threwNestedError = true
+        }
+        try expect(threwNestedError, "saveProjectAs must refuse to nest inside another existing project directory")
+
+        print("PASS: Mac ↔ iPad & multi-Mac iCloud sync, LocalMediaVault (excluded from backup + split-stereo dedup + per-Mac external path map + direct recording allocator + key aliasing), canonical path preservation, processed cache isolation, mute edit round-trip, shared folder root resolution, evicted manifest/transcript placeholder hydration, active-root re-sync, Save Project As, and local cache cleanup.")
     }
 }
