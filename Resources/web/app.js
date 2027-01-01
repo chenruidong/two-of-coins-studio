@@ -16,7 +16,8 @@ let transcriptHidden=false,libraryHidden=false,cursorSnap=true,segmentMagnet=tru
 let projectDir=null,localVol=null,autoSaveTimer=null,pendingHistoryEntry=null,lastSyncDetails=null,recentProjects=[],lastSavedAt='',syncingHScroll=false,clipGainSnapshot=null,missingSourceIds=new Set(),autoSaveErrorNotified=false;
 let appPlatform='macOS',appDeviceName='',appCapabilities={transcription:true,transcriptionMode:'full',speechDetection:false,recording:false,cloudSync:true,localAudioVault:false,exportSourceCopies:false};
 let cloudRootInfo=null,isCloudProject=false,inActiveCloudRoot=true,projectFolderName='',projectLocationDisplay='',currentCloudSync=null,currentProjectKey='',currentLocalMedia=null,cloudConflicts=[],pendingCloudUpdate=null;
-let recordingState={active:false,paused:false,elapsed:0,level:0,peak:0,inputName:''};
+let recordStereo=true;
+let recordingState={active:false,paused:false,elapsed:0,level:0,peak:0,levelL:0,levelR:0,channels:1,stereo:false,stereoFallback:false,inputName:''};
 let ipadTouchMode='pan',touchHoldSelectTimer=null,touchLongPressTimer=null,touchLongPressFired=false,pinchState=null,touchPanMomentumRaf=null;
 const TOUCH_HOLD_SELECT_MS=240,TOUCH_CONTEXT_MENU_MS=780,TOUCH_PAN_SLOP_PX=10;
 let spaciousLayoutState={active:false,bonusByKey:new Map()};
@@ -956,12 +957,23 @@ function handleRecordingStatusEvent(data){
   const st=data.state||'idle';
   const wasActive=recordingState.active;
   const active=st==='recording'||st==='paused';
+  const level=Number.isFinite(Number(data.level))?Math.max(0,Math.min(1,Number(data.level))):0;
+  const peak=Number.isFinite(Number(data.peak))?Math.max(0,Math.min(1,Number(data.peak))):0;
+  const channels=Number.isInteger(Number(data.channels))&&Number(data.channels)>=1?Number(data.channels):(data.stereo?2:1);
+  const stereo=typeof data.stereo==='boolean'?data.stereo:channels>=2;
+  const levelL=Number.isFinite(Number(data.levelL))?Math.max(0,Math.min(1,Number(data.levelL))):level;
+  const levelR=Number.isFinite(Number(data.levelR))?Math.max(0,Math.min(1,Number(data.levelR))):level;
   recordingState={
     active,
     paused:st==='paused',
     elapsed:Number.isFinite(Number(data.elapsed))?Number(data.elapsed):0,
-    level:Number.isFinite(Number(data.level))?Math.max(0,Math.min(1,Number(data.level))):0,
-    peak:Number.isFinite(Number(data.peak))?Math.max(0,Math.min(1,Number(data.peak))):0,
+    level,
+    peak,
+    levelL,
+    levelR,
+    channels,
+    stereo,
+    stereoFallback:Boolean(data.stereoFallback),
     inputName:typeof data.inputName==='string'?data.inputName:recordingState.inputName
   };
   renderRecordingBar();
@@ -976,8 +988,16 @@ function renderRecordingBar(){
   if($('recordingDot'))$('recordingDot').classList?.toggle?.('paused',recordingState.paused);
   if($('recordingStateLabel'))ui($('recordingStateLabel'),recordingState.paused?'Paused':'Recording');
   if($('recordingTimer'))$('recordingTimer').textContent=fmtRecTime(recordingState.elapsed);
+  if($('recordingModeBadge')){
+    $('recordingModeBadge').hidden=false;
+    ui($('recordingModeBadge'),recordingState.stereo?'Stereo L/R':'Mono');
+  }
   if($('recordingInputName'))$('recordingInputName').textContent=recordingState.inputName||'';
   if($('recordingMeterFill'))$('recordingMeterFill').style.width=`${Math.round(recordingState.level*100)}%`;
+  if($('recordingMeterSingle'))$('recordingMeterSingle').hidden=Boolean(recordingState.stereo);
+  if($('recordingStereoMeters'))$('recordingStereoMeters').hidden=!recordingState.stereo;
+  if($('recordingMeterFillL'))$('recordingMeterFillL').style.width=`${Math.round(recordingState.levelL*100)}%`;
+  if($('recordingMeterFillR'))$('recordingMeterFillR').style.width=`${Math.round(recordingState.levelR*100)}%`;
   if($('recordingPauseBtn')){
     ui($('recordingPauseBtn'),recordingState.paused?'Resume':'Pause');
     $('recordingPauseBtn').disabled=busy;
@@ -985,15 +1005,75 @@ function renderRecordingBar(){
   if($('recordingCancelBtn'))$('recordingCancelBtn').disabled=busy;
   if($('recordingStopBtn'))$('recordingStopBtn').disabled=busy;
 }
-async function addRecordedSourceToProject(source){
+async function addRecordedSourcesToProject(sources,meta={}){
+  const list=Array.isArray(sources)?sources.filter(Boolean):[];
+  if(!list.length)return {addedToLibraryOnly:false,stereoPair:false};
   await ensureProjectDirForSources();
+  if(list.length>=2){
+    const left=list[0],right=list[1];
+    const takeName=meta?.fileName||left.name;
+    // Empty project: build a sync-locked 2-track (Left/Right) multi-speaker project immediately
+    if(!project.sources.length&&!project.clips.length){
+      const speakers=list.map(src=>({name:src.name.replace(/\.[^.]+$/,'')||src.name,source:src}));
+      const alignedRes=buildAlignedResults(speakers);
+      const next=C.createMultiSpeakerProject({
+        name:project.name,
+        sources:list,
+        alignments:alignedRes.alignments,
+        method:'aligned',
+        trimPreRoll:false
+      });
+      lastSyncDetails=alignedRes;
+      checkpoint('record_audio','Recorded stereo L/R: '+takeName,{sourceIds:list.map(s=>s.id),name:takeName,channels:2,duration:left.duration});
+      project=next;
+      activeSource=left.id;
+      activeTrack=0;
+      activeLaneKey='0';
+      selectedTracks.clear();
+      speakerFilter='all';
+      renderedTracksSignature='';
+      renderedLabelsSignature='';
+      setFitScale();
+      changed(true);
+      return {addedToLibraryOnly:false,stereoPair:true};
+    }
+    checkpoint('record_audio','Recorded stereo L/R: '+takeName,{sourceIds:list.map(s=>s.id),name:takeName,channels:2,duration:left.duration});
+    activeSource=left.id;
+    const library=project.sources.concat(list);
+    if(C.isSyncLocked(project)){
+      project={...project,sources:library};
+      changed(true);
+      return {addedToLibraryOnly:true,stereoPair:true};
+    }
+    let tracks=tracksList().slice();
+    let speakers=tracks.filter(t=>t.role==='speaker');
+    while(speakers.length<2){
+      const idx=speakers.length;
+      const newTrack={id:C.nextTrackId(tracks),name:idx===0?'Voice (Left)':'Voice (Right)',role:'speaker',color:C.DEFAULT_COLORS[idx%C.DEFAULT_COLORS.length],muted:false,solo:false,gain:1,includeInExport:true};
+      tracks.push(newTrack);
+      speakers.push(newTrack);
+      renderedTracksSignature='';renderedLabelsSignature='';
+    }
+    const tL=speakers[0],tR=speakers[1];
+    const clips=project.clips.slice();
+    const start=clips.reduce((end,c)=>(c.track===tL.id||c.track===tR.id)?Math.max(end,c.start+c.duration):end,0);
+    clips.push({id:C.uid(),sourceId:left.id,sourceStart:0,duration:left.duration,start,track:tL.id});
+    clips.push({id:C.uid(),sourceId:right.id,sourceStart:0,duration:right.duration,start,track:tR.id});
+    project={...project,tracks,sources:library,clips};
+    activeTrack=tL.id;
+    activeLaneKey=laneKeyForTrack(tL.id);
+    setFitScale();
+    changed(true);
+    return {addedToLibraryOnly:false,stereoPair:true};
+  }
+  const source=list[0];
   checkpoint('record_audio','Recorded '+source.name,{sourceId:source.id,name:source.name,duration:source.duration});
   activeSource=source.id;
   const library=project.sources.concat([source]);
   if(C.isSyncLocked(project)){
     project={...project,sources:library};
     changed(true);
-    return;
+    return {addedToLibraryOnly:true,stereoPair:false};
   }
   const tracks=tracksList();
   let voice=tracks.find(t=>t.role==='speaker');
@@ -1010,14 +1090,30 @@ async function addRecordedSourceToProject(source){
   activeLaneKey=laneKeyForTrack(voice.id);
   setFitScale();
   changed(true);
+  return {addedToLibraryOnly:false,stereoPair:false};
+}
+async function addRecordedSourceToProject(source){
+  return addRecordedSourcesToProject(source?[source]:[]);
+}
+async function toggleRecordingStereoMode(){
+  if(recordingState.active)return;
+  const next=!recordStereo;
+  recordStereo=next;
+  if(isNative){
+    try{await native('setRecordingStereo',{stereo:next});}catch(_){}
+  }
+  toast(next?'Recording set to Stereo (2 tracks).':'Recording set to Mono (1 track).');
 }
 async function startIPadRecording(){
   if(busy||recordingState.active||!canRecord()||arrangementBlocked())return;
   stop();
   triggerHaptic('medium');
   try{
-    const res=await native('startRecording',{projectName:project.name});
-    handleRecordingStatusEvent(res||{state:'recording',elapsed:0,level:0,peak:0});
+    const res=await native('startRecording',{projectName:project.name,stereo:recordStereo});
+    handleRecordingStatusEvent(res||{state:'recording',elapsed:0,level:0,peak:0,levelL:0,levelR:0,channels:1,stereo:false});
+    if(res?.stereoFallback){
+      toast('This microphone supports mono only; recording 1 track.');
+    }
   }catch(e){
     fail(e,true);
   }
@@ -1027,7 +1123,7 @@ async function togglePauseIPadRecording(){
   triggerHaptic('light');
   try{
     const res=await native(recordingState.paused?'resumeRecording':'pauseRecording');
-    handleRecordingStatusEvent(res||{state:recordingState.paused?'recording':'paused',elapsed:recordingState.elapsed,level:0,peak:0,inputName:recordingState.inputName});
+    handleRecordingStatusEvent(res||{state:recordingState.paused?'recording':'paused',elapsed:recordingState.elapsed,level:0,peak:0,levelL:0,levelR:0,channels:recordingState.channels,stereo:recordingState.stereo,inputName:recordingState.inputName});
   }catch(e){
     fail(e,true);
   }
@@ -1040,7 +1136,7 @@ async function cancelIPadRecording(){
   }catch(e){
     fail(e);
   }
-  recordingState={active:false,paused:false,elapsed:0,level:0,peak:0,inputName:''};
+  recordingState={active:false,paused:false,elapsed:0,level:0,peak:0,levelL:0,levelR:0,channels:1,stereo:false,stereoFallback:false,inputName:''};
   renderRecordingBar();
   renderControls();
   renderIPadToolbar();
@@ -1049,28 +1145,39 @@ async function cancelIPadRecording(){
 async function stopIPadRecording(){
   if(busy||!recordingState.active)return;
   triggerHaptic('medium');
-  recordingState={active:false,paused:false,elapsed:0,level:0,peak:0,inputName:''};
+  recordingState={active:false,paused:false,elapsed:0,level:0,peak:0,levelL:0,levelR:0,channels:1,stereo:false,stereoFallback:false,inputName:''};
   renderRecordingBar();
   work('Saving recording…');
-  let recordedSource=null;
+  let recordedSources=[];
+  let addedInfo={addedToLibraryOnly:false,stereoPair:false};
   try{
     const r=await native('stopRecording');
     if(r?.projectKey&&!currentProjectKey)currentProjectKey=r.projectKey;
-    recordedSource=r?.source||null;
-    if(recordedSource){
-      await addRecordedSourceToProject(recordedSource);
+    recordedSources=Array.isArray(r?.sources)&&r.sources.length?r.sources:(r?.source?[r.source]:[]);
+    if(recordedSources.length){
+      addedInfo=await addRecordedSourcesToProject(recordedSources,r);
     }
   }catch(e){
     fail(e,true);
   }finally{
     finished();
   }
-  if(!recordedSource)return;
+  if(!recordedSources.length)return;
+  if(addedInfo.addedToLibraryOnly){
+    toast(addedInfo.stereoPair?'Stereo take added to Resource library (sync lock is active).':'Recording added to Resource library.');
+    return;
+  }
   if(canTranscribe()){
     if(transcriptHidden)setTranscriptHidden(false);
-    await transcribe(recordedSource.id);
+    if(recordedSources.length>=2&&C.isMultiSpeaker(project)){
+      await transcribe();
+    }else{
+      for(const s of recordedSources){
+        await transcribe(s.id);
+      }
+    }
   }else{
-    toast('Recording saved to timeline.');
+    toast(addedInfo.stereoPair?'Stereo recording split into 2 synced tracks.':'Recording saved to timeline.');
   }
 }
 function musicStartFor(trackId,duration,preferred=time){
@@ -8360,7 +8467,10 @@ function openIPadMoreMenu(){
     ...(hasMulti&&groupInfo&&groupInfo.action!=='none'?[{action:'group',label:groupInfo.action==='ungroup'?L('Ungroup'):L('Group segments'),disabled:reviewing}]:[]),
     {action:'silence',label:L('Insert silence'),disabled:reviewing||recordingState.active||C.isSyncedTrack(project,activeTrack)},
     {sep:true},
-    ...(canRecord()?[{action:'record',label:L('Record audio'),disabled:reviewing||recordingState.active}]:[]),
+    ...(canRecord()?[
+      {action:'record',label:L('Record audio'),disabled:reviewing||recordingState.active},
+      {action:'toggleRecordStereo',label:L(recordStereo?'Record mode: Stereo (2 tracks)':'Record mode: Mono (1 track)'),disabled:recordingState.active}
+    ]:[]),
     {action:'import',label:L('Import audio'),disabled:reviewing||recordingState.active},
     {action:'multispeaker',label:L('Multi-speaker sync'),disabled:reviewing},
     {action:'music',label:L('Import music'),disabled:reviewing},
@@ -8703,6 +8813,7 @@ function applyPlatformMode(info){
   if(info.deviceName)appDeviceName=info.deviceName;
   if(info.capabilities&&typeof info.capabilities==='object')appCapabilities={...appCapabilities,...info.capabilities};
   else if(appPlatform==='iPadOS')appCapabilities={...appCapabilities,transcription:true,transcriptionMode:'draft',speechDetection:true,recording:true,localAudioVault:true,exportSourceCopies:false};
+  if(typeof info.recordStereo==='boolean')recordStereo=info.recordStereo;
   if(info.cloudRoot)cloudRootInfo=info.cloudRoot;
   const ipad=isIPad();
   document.documentElement?.classList?.toggle?.('platform-ipad',ipad);
@@ -8786,6 +8897,7 @@ if($('ipadMoreMenu')){
     else if(act==='group')applyGroupSelectionAction(selectedClipIds(),'toggle');
     else if(act==='silence')openSilenceDialog();
     else if(act==='record')startIPadRecording();
+    else if(act==='toggleRecordStereo')toggleRecordingStereoMode();
     else if(act==='import')importAudio();
     else if(act==='multispeaker')openMultiSpeakerDialog();
     else if(act==='music')importMusic();

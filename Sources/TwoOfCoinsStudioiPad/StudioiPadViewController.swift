@@ -41,7 +41,15 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
     private var saveGeneration: UInt64 = 0
     private var appVersion: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.1.1" }
     private static let hideExportAckDefaultsKey = "studio.hideExportAckPrompt"
+    private static let recordStereoDefaultsKey = "studio.ipad.recordStereo"
     private let bgColor = UIColor(red: 0.125, green: 0.133, blue: 0.141, alpha: 1)
+
+    private static func defaultRecordStereo() -> Bool {
+        if UserDefaults.standard.object(forKey: recordStereoDefaultsKey) == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: recordStereoDefaultsKey)
+    }
 
     override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
 
@@ -463,6 +471,10 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
                 if nextDirty { saveGeneration &+= 1 }
                 dirty = nextDirty
                 resolve(id: id, result: [:])
+            case "setRecordingStereo":
+                let stereo = payload["stereo"] as? Bool ?? true
+                UserDefaults.standard.set(stereo, forKey: Self.recordStereoDefaultsKey)
+                resolve(id: id, result: ["recordStereo": stereo])
             case "appInfo":
                 DispatchQueue.global(qos: .userInitiated).async {
                     let cloudRoot = CloudSyncManager.resolveCloudRoot()
@@ -473,11 +485,13 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
                         "deviceName": CloudSyncManager.deviceName,
                         "language": StudioLanguage.current,
                         "hideExportAckPrompt": UserDefaults.standard.bool(forKey: Self.hideExportAckDefaultsKey),
+                        "recordStereo": Self.defaultRecordStereo(),
                         "capabilities": [
                             "transcription": true,
                             "transcriptionMode": "draft",
                             "speechDetection": SpeechDetector.isAvailable(),
                             "recording": true,
+                            "stereoRecording": true,
                             "cloudSync": true,
                             "localAudioVault": true,
                             "exportSourceCopies": false
@@ -735,6 +749,7 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
         _ = audio.pause()
         let preferredProject = (payload["projectName"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "new_project"
         let preferredTakeName = payload["name"] as? String
+        let preferStereo = (payload["stereo"] as? Bool) ?? Self.defaultRecordStereo()
         do {
             if projectDirectoryURL == nil {
                 let dir = try createDefaultProjectDirectory(preferredName: preferredProject)
@@ -743,7 +758,7 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
             }
             let pKey = activeProjectKey(preferredName: preferredProject)
             pendingOperations += 1
-            recorder.start(projectKey: pKey, preferredName: preferredTakeName) { [weak self] result, error in
+            recorder.start(projectKey: pKey, preferredName: preferredTakeName, preferStereo: preferStereo) { [weak self] result, error in
                 guard let self else { return }
                 if let error {
                     self.pendingOperations = max(0, self.pendingOperations - 1)

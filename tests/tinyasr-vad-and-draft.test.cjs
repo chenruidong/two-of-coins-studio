@@ -651,3 +651,102 @@ test('iPad direct recording streams live meter, saves to timeline, and immediate
   await uiFresh.flush();
   assert.equal(uiFresh.project().sources[0].words?.[0]?.text, 'Hello', 'Installing model automatically transcribes the just-recorded take');
 });
+
+test('iPad default stereo recording shows L/R meters, splits into 2 synced tracks, transcribes both, and supports Mono toggle', async () => {
+  const startPayloads = [];
+  let savedStereoPref = true;
+  const ui = createStudioHarness({
+    platform: 'iPadOS',
+    nativeHandler(msg) {
+      if (msg.action === 'setRecordingStereo') {
+        savedStereoPref = Boolean(msg.payload.stereo);
+        return { recordStereo: savedStereoPref };
+      }
+      if (msg.action === 'startRecording') {
+        startPayloads.push(msg.payload);
+        const isStereo = msg.payload.stereo !== false;
+        return {
+          state: 'recording', elapsed: 0,
+          level: 0.4, peak: 0.5, levelL: 0.4, levelR: 0.25,
+          channels: isStereo ? 2 : 1, stereo: isStereo, stereoFallback: false,
+          inputName: 'iPad Microphone', fileName: 'Recording_Stereo.wav'
+        };
+      }
+      if (msg.action === 'stopRecording') {
+        const dur = 5.0;
+        const left = {
+          id: 'rec_L', name: 'Recording_Stereo (Left)', path: '/ipad/LocalMedia/proj-st/Recording_Stereo.wav',
+          duration: dur, channels: 1, channelIndex: 0, sourceChannels: 2,
+          peaks: Array.from(makePeaks(dur, () => 0.45)), localCopyCached: true
+        };
+        const right = {
+          id: 'rec_R', name: 'Recording_Stereo (Right)', path: '/ipad/LocalMedia/proj-st/Recording_Stereo.wav',
+          duration: dur, channels: 1, channelIndex: 1, sourceChannels: 2,
+          peaks: Array.from(makePeaks(dur, () => 0.25)), localCopyCached: true
+        };
+        return {
+          projectKey: 'proj-st', duration: dur, fileName: 'Recording_Stereo.wav',
+          channels: 2, stereo: true, stereoFallback: false,
+          source: left, sources: [left, right]
+        };
+      }
+      if (msg.action === 'modelStatus') {
+        return {
+          supported: true, engine: 'tinyasr', quality: 'draft', installed: true, downloading: false,
+          model: 'tinyasr-bilingual',
+          models: [{ id: 'tinyasr-bilingual', label: 'Auto (ZH + EN)', detail: 'Offline iPad draft', bytes: 74_527_388, installed: true }]
+        };
+      }
+      if (msg.action === 'transcribe') {
+        return {
+          model: 'tinyasr-en', engine: 'tinyasr', quality: 'draft', language: 'en',
+          words: msg.payload.source.id === 'rec_L'
+            ? [{ id: 'wl0', text: 'LeftHost', start: 0.2, end: 0.9 }]
+            : [{ id: 'wr0', text: 'RightGuest', start: 1.2, end: 1.9 }]
+        };
+      }
+      return {};
+    }
+  });
+  await ui.flush();
+
+  // Default recording requests stereo: true and shows dual L/R meters + Stereo L/R badge
+  await ui.el('emptyRecord').onclick();
+  await ui.flush();
+  assert.equal(startPayloads[0].stereo, true, 'Default iPad recording must request stereo: true');
+  assert.equal(ui.el('recordingBar').hidden, false);
+  assert.equal(ui.el('recordingModeBadge').textContent, 'Stereo L/R');
+  assert.equal(ui.el('recordingStereoMeters').hidden, false);
+  assert.equal(ui.el('recordingMeterSingle').hidden, true);
+  assert.equal(ui.el('recordingMeterFillL').style.width, '40%');
+  assert.equal(ui.el('recordingMeterFillR').style.width, '25%');
+
+  // Stop & transcribe -> creates sync-locked 2-track multispeaker project and transcribes both L & R
+  await ui.el('recordingStopBtn').onclick();
+  await ui.flush();
+
+  const proj = ui.project();
+  assert.equal(proj.mode, 'multispeaker', 'Stereo recording on empty project must create multispeaker mode');
+  assert.equal(proj.sync?.locked, true, 'Stereo 2-track recording must be sync-locked');
+  assert.equal(proj.sync?.method, 'aligned', 'Stereo 2-track recording must use aligned method');
+  assert.equal(proj.sources.length, 2);
+  assert.equal(proj.sources[0].channelIndex, 0);
+  assert.equal(proj.sources[1].channelIndex, 1);
+  assert.equal(proj.clips.length, 2);
+  assert.equal(proj.clips[0].track, 0);
+  assert.equal(proj.clips[1].track, 1);
+  assert.equal(proj.sources[0].words?.[0]?.text, 'LeftHost', 'Left track should be auto-transcribed');
+  assert.equal(proj.sources[1].words?.[0]?.text, 'RightGuest', 'Right track should be auto-transcribed');
+
+  // Toggling stereo mode to Mono persists via setRecordingStereo and passes stereo: false on next start
+  await ui.eval('toggleRecordingStereoMode()');
+  await ui.flush();
+  assert.equal(savedStereoPref, false);
+  assert.equal(ui.read('recordStereo'), false);
+  await ui.el('ipadRecordBtn').onclick();
+  await ui.flush();
+  assert.equal(startPayloads[1].stereo, false);
+  assert.equal(ui.el('recordingModeBadge').textContent, 'Mono');
+  assert.equal(ui.el('recordingStereoMeters').hidden, true);
+  assert.equal(ui.el('recordingMeterSingle').hidden, false);
+});

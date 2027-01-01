@@ -2,8 +2,10 @@ import AVFoundation
 import Foundation
 import UIKit
 
-/// Native iPadOS microphone recorder producing 48 kHz 16-bit mono PCM WAV files directly inside
-/// the active project's LocalMediaVault, emitting live 15 Hz metering/timer updates over the JS bridge.
+/// Native iPadOS microphone recorder producing 48 kHz 16-bit PCM WAV files directly inside
+/// the active project's LocalMediaVault (stereo 2-channel by default when supported by the
+/// built-in iPad mic array or external interface, with automatic mono fallback), emitting
+/// live 15 Hz stereo/mono metering and timer updates over the JS bridge.
 final class iPadAudioRecorder: NSObject, AVAudioRecorderDelegate {
     enum State: String {
         case idle
@@ -16,6 +18,8 @@ final class iPadAudioRecorder: NSObject, AVAudioRecorderDelegate {
     private var recorder: AVAudioRecorder?
     private var outputURL: URL?
     private var activeProjectKey: String?
+    private var activeChannels: Int = 1
+    private var stereoRequested: Bool = true
     private var meterTimer: Timer?
     private var interruptionObserver: NSObjectProtocol?
     private var routeObserver: NSObjectProtocol?
@@ -54,7 +58,12 @@ final class iPadAudioRecorder: NSObject, AVAudioRecorderDelegate {
         }
     }
 
-    func start(projectKey: String, preferredName: String? = nil, completion: @escaping ([String: Any]?, Error?) -> Void) {
+    func start(
+        projectKey: String,
+        preferredName: String? = nil,
+        preferStereo: Bool = true,
+        completion: @escaping ([String: Any]?, Error?) -> Void
+    ) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             guard self.state == .idle else {
@@ -67,7 +76,12 @@ final class iPadAudioRecorder: NSObject, AVAudioRecorderDelegate {
                         completion(nil, StudioError.message("Microphone access is off. Enable Microphone for Two Of Coins Studio in iPad Settings."))
                         return
                     }
-                    self.beginRecordingLocked(projectKey: projectKey, preferredName: preferredName, completion: completion)
+                    self.beginRecordingLocked(
+                        projectKey: projectKey,
+                        preferredName: preferredName,
+                        preferStereo: preferStereo,
+                        completion: completion
+                    )
                 }
             }
         }
@@ -107,15 +121,29 @@ final class iPadAudioRecorder: NSObject, AVAudioRecorderDelegate {
                 return
             }
             let elapsed = rec.currentTime
+            let recordedChannels = self.activeChannels
+            let wasStereoRequested = self.stereoRequested
             self.stopMeterTimer()
             rec.stop()
             self.recorder = nil
             self.outputURL = nil
             self.activeProjectKey = nil
+            self.activeChannels = 1
             self.state = .idle
             UIApplication.shared.isIdleTimerDisabled = false
             self.restorePlaybackAudioSession()
-            self.emit("recordingStatus", ["state": "idle", "elapsed": elapsed, "level": 0.0, "peak": 0.0])
+            self.emit("recordingStatus", [
+                "state": "idle",
+                "elapsed": elapsed,
+                "level": 0.0,
+                "peak": 0.0,
+                "levelL": 0.0,
+                "levelR": 0.0,
+                "peakL": 0.0,
+                "peakR": 0.0,
+                "channels": recordedChannels,
+                "stereo": recordedChannels >= 2
+            ])
 
             guard elapsed >= 0.08, FileManager.default.fileExists(atPath: fileURL.path) else {
                 try? FileManager.default.removeItem(at: fileURL)
@@ -131,6 +159,34 @@ final class iPadAudioRecorder: NSObject, AVAudioRecorderDelegate {
 
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
+                    if recordedChannels >= 2,
+                       var splitSources = try? AudioEngine.inspectSplitStereo(url: fileURL, progress: { progress in
+                           self.emit("importProgress", ["name": fileURL.lastPathComponent, "progress": progress])
+                       }),
+                       splitSources.count >= 2 {
+                        for i in splitSources.indices {
+                            if let sid = splitSources[i]["id"] as? String {
+                                try? LocalMediaVault.recordLocalSource(sourceId: sid, localURL: fileURL, projectKey: pKey)
+                            }
+                            splitSources[i]["localCopyCached"] = true
+                            splitSources[i]["recordedOnDevice"] = CloudSyncManager.deviceName
+                        }
+                        let duration = (splitSources[0]["duration"] as? NSNumber)?.doubleValue ?? elapsed
+                        DispatchQueue.main.async {
+                            completion([
+                                "sources": splitSources,
+                                "source": splitSources[0],
+                                "channels": 2,
+                                "stereo": true,
+                                "stereoFallback": false,
+                                "duration": duration,
+                                "fileName": fileURL.lastPathComponent,
+                                "projectKey": pKey
+                            ], nil)
+                        }
+                        return
+                    }
+
                     var source = try AudioEngine.inspect(url: fileURL) { progress in
                         self.emit("importProgress", ["name": fileURL.lastPathComponent, "progress": progress])
                     }
@@ -142,7 +198,11 @@ final class iPadAudioRecorder: NSObject, AVAudioRecorderDelegate {
                     let duration = (source["duration"] as? NSNumber)?.doubleValue ?? elapsed
                     DispatchQueue.main.async {
                         completion([
+                            "sources": [source],
                             "source": source,
+                            "channels": 1,
+                            "stereo": false,
+                            "stereoFallback": wasStereoRequested,
                             "duration": duration,
                             "fileName": fileURL.lastPathComponent,
                             "projectKey": pKey
@@ -163,6 +223,7 @@ final class iPadAudioRecorder: NSObject, AVAudioRecorderDelegate {
         recorder = nil
         outputURL = nil
         activeProjectKey = nil
+        activeChannels = 1
         state = .idle
         UIApplication.shared.isIdleTimerDisabled = false
         if let fileURL {
@@ -170,7 +231,18 @@ final class iPadAudioRecorder: NSObject, AVAudioRecorderDelegate {
         }
         if wasActive {
             restorePlaybackAudioSession()
-            emit("recordingStatus", ["state": "idle", "elapsed": 0.0, "level": 0.0, "peak": 0.0])
+            emit("recordingStatus", [
+                "state": "idle",
+                "elapsed": 0.0,
+                "level": 0.0,
+                "peak": 0.0,
+                "levelL": 0.0,
+                "levelR": 0.0,
+                "peakL": 0.0,
+                "peakR": 0.0,
+                "channels": 1,
+                "stereo": false
+            ])
         }
         return ["cancelled": true]
     }
@@ -218,9 +290,106 @@ final class iPadAudioRecorder: NSObject, AVAudioRecorderDelegate {
         }
     }
 
+    private func currentStereoOrientation() -> AVAudioSession.StereoOrientation {
+        let orientation = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first(where: { $0.activationState == .foregroundActive })?
+            .interfaceOrientation
+            ?? UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first?.interfaceOrientation
+        switch orientation {
+        case .portrait: return .portrait
+        case .portraitUpsideDown: return .portraitUpsideDown
+        case .landscapeLeft: return .landscapeLeft
+        case .landscapeRight: return .landscapeRight
+        default: return .landscapeRight
+        }
+    }
+
+    /// Configures AVAudioSession built-in stereo polar pattern & orientation (or multi-channel
+    /// external input) when stereo is requested, returning the actual channel count (2 or 1).
+    private func configureInputChannels(session: AVAudioSession, preferStereo: Bool) -> Int {
+        let activeInput = session.preferredInput
+            ?? session.currentRoute.inputs.first
+            ?? session.availableInputs?.first
+
+        if !preferStereo {
+            if let input = activeInput, input.portType == .builtInMic,
+               let ds = input.selectedDataSource ?? input.dataSources?.first,
+               ds.supportedPolarPatterns?.contains(.omnidirectional) == true {
+                try? ds.setPreferredPolarPattern(.omnidirectional)
+                try? input.setPreferredDataSource(ds)
+            }
+            try? session.setPreferredInputNumberOfChannels(1)
+            return 1
+        }
+
+        var configuredBuiltInStereo = false
+        if let input = activeInput, input.portType == .builtInMic,
+           let dataSources = input.dataSources, !dataSources.isEmpty {
+            let preferredOrder: [AVAudioSession.Orientation] = [.front, .back, .bottom, .top]
+            let stereoDataSource: AVAudioSessionDataSourceDescription? = {
+                for orient in preferredOrder {
+                    if let match = dataSources.first(where: {
+                        $0.orientation == orient && ($0.supportedPolarPatterns?.contains(.stereo) == true)
+                    }) {
+                        return match
+                    }
+                }
+                return dataSources.first(where: { $0.supportedPolarPatterns?.contains(.stereo) == true })
+            }()
+            if let ds = stereoDataSource {
+                do {
+                    try ds.setPreferredPolarPattern(.stereo)
+                    try input.setPreferredDataSource(ds)
+                    try? session.setPreferredInputOrientation(currentStereoOrientation())
+                    configuredBuiltInStereo = true
+                } catch {
+                    configuredBuiltInStereo = false
+                }
+            }
+        }
+
+        if configuredBuiltInStereo {
+            if session.maximumInputNumberOfChannels >= 2 {
+                try? session.setPreferredInputNumberOfChannels(2)
+            }
+            return 2
+        }
+
+        if session.maximumInputNumberOfChannels >= 2 {
+            try? session.setPreferredInputNumberOfChannels(2)
+            if session.inputNumberOfChannels >= 2 {
+                return 2
+            }
+        }
+
+        try? session.setPreferredInputNumberOfChannels(1)
+        return 1
+    }
+
+    private func makeRecorder(url: URL, channels: Int) -> AVAudioRecorder? {
+        let settings: [String: Any] = [
+            AVFormatIDKey: Int(kAudioFormatLinearPCM),
+            AVSampleRateKey: 48_000.0,
+            AVNumberOfChannelsKey: channels,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsFloatKey: false,
+            AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue
+        ]
+        guard let rec = try? AVAudioRecorder(url: url, settings: settings) else { return nil }
+        rec.delegate = self
+        rec.isMeteringEnabled = true
+        guard rec.prepareToRecord(), rec.record() else { return nil }
+        return rec
+    }
+
     private func beginRecordingLocked(
         projectKey: String,
         preferredName: String?,
+        preferStereo: Bool,
         completion: @escaping ([String: Any]?, Error?) -> Void
     ) {
         do {
@@ -233,21 +402,18 @@ final class iPadAudioRecorder: NSObject, AVAudioRecorderDelegate {
             try session.setPreferredSampleRate(48_000)
             try session.setActive(true)
 
+            let targetChannels = configureInputChannels(session: session, preferStereo: preferStereo)
             let fileURL = try LocalMediaVault.allocateRecordingURL(projectKey: projectKey, preferredStem: preferredName)
-            let settings: [String: Any] = [
-                AVFormatIDKey: Int(kAudioFormatLinearPCM),
-                AVSampleRateKey: 48_000.0,
-                AVNumberOfChannelsKey: 1,
-                AVLinearPCMBitDepthKey: 16,
-                AVLinearPCMIsBigEndianKey: false,
-                AVLinearPCMIsFloatKey: false,
-                AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue
-            ]
 
-            let rec = try AVAudioRecorder(url: fileURL, settings: settings)
-            rec.delegate = self
-            rec.isMeteringEnabled = true
-            guard rec.prepareToRecord(), rec.record() else {
+            var actualChannels = targetChannels
+            var startedRecorder = makeRecorder(url: fileURL, channels: targetChannels)
+            if startedRecorder == nil && targetChannels > 1 {
+                try? FileManager.default.removeItem(at: fileURL)
+                try? session.setPreferredInputNumberOfChannels(1)
+                actualChannels = 1
+                startedRecorder = makeRecorder(url: fileURL, channels: 1)
+            }
+            guard let rec = startedRecorder else {
                 try? FileManager.default.removeItem(at: fileURL)
                 restorePlaybackAudioSession()
                 completion(nil, StudioError.message("Could not start microphone recording. Check that no other app is exclusively using the microphone."))
@@ -257,6 +423,8 @@ final class iPadAudioRecorder: NSObject, AVAudioRecorderDelegate {
             self.recorder = rec
             self.outputURL = fileURL
             self.activeProjectKey = projectKey
+            self.activeChannels = actualChannels
+            self.stereoRequested = preferStereo
             self.state = .recording
             UIApplication.shared.isIdleTimerDisabled = true
             startMeterTimer()
@@ -306,24 +474,57 @@ final class iPadAudioRecorder: NSObject, AVAudioRecorderDelegate {
     }
 
     private func currentStatusPayload() -> [String: Any] {
+        let isStereo = activeChannels >= 2
+        let fallback = stereoRequested && !isStereo
         guard let rec = recorder else {
-            return ["state": state.rawValue, "elapsed": 0.0, "level": 0.0, "peak": 0.0, "inputName": currentInputName()]
+            return [
+                "state": state.rawValue,
+                "elapsed": 0.0,
+                "level": 0.0,
+                "peak": 0.0,
+                "levelL": 0.0,
+                "levelR": 0.0,
+                "peakL": 0.0,
+                "peakR": 0.0,
+                "channels": activeChannels,
+                "stereo": isStereo,
+                "stereoFallback": fallback,
+                "inputName": currentInputName()
+            ]
         }
-        let level: Double
-        let peak: Double
+        let levelL: Double
+        let peakL: Double
+        let levelR: Double
+        let peakR: Double
         if state == .recording {
             rec.updateMeters()
-            level = normalizedMeter(decibels: rec.averagePower(forChannel: 0))
-            peak = normalizedMeter(decibels: rec.peakPower(forChannel: 0))
+            levelL = normalizedMeter(decibels: rec.averagePower(forChannel: 0))
+            peakL = normalizedMeter(decibels: rec.peakPower(forChannel: 0))
+            if isStereo {
+                levelR = normalizedMeter(decibels: rec.averagePower(forChannel: 1))
+                peakR = normalizedMeter(decibels: rec.peakPower(forChannel: 1))
+            } else {
+                levelR = levelL
+                peakR = peakL
+            }
         } else {
-            level = 0.0
-            peak = 0.0
+            levelL = 0.0
+            peakL = 0.0
+            levelR = 0.0
+            peakR = 0.0
         }
         return [
             "state": state.rawValue,
             "elapsed": rec.currentTime,
-            "level": level,
-            "peak": peak,
+            "level": max(levelL, levelR),
+            "peak": max(peakL, peakR),
+            "levelL": levelL,
+            "levelR": levelR,
+            "peakL": peakL,
+            "peakR": peakR,
+            "channels": activeChannels,
+            "stereo": isStereo,
+            "stereoFallback": fallback,
             "inputName": currentInputName(),
             "fileName": outputURL?.lastPathComponent ?? ""
         ]

@@ -1326,5 +1326,14 @@
   "Linked iCloud sync folder. Use \"Sync to active iCloud folder\" or \"Save As…\" to move the open project there.": "已关联 iCloud 同步文件夹。请使用“同步到当前 iCloud 文件夹”或“另存为…”将当前项目保存到该位置。",
   "The selected folder already contains another project. Choose a parent folder instead.": "所选文件夹中已包含另一个项目，请选择上级文件夹。",
   "Your linked iCloud folder is a single project folder. Link a parent folder or use Save Project As… to choose a destination folder.": "当前关联的 iCloud 文件夹是单个项目目录。请关联上级文件夹，或使用“项目另存为…”选择保存位置。",
-  "Your linked iCloud folder is a single project folder. Choose another iCloud folder instead.": "当前关联的 iCloud 文件夹是单个项目目录，请选择其他 iCloud 文件夹。"
+  "Your linked iCloud folder is a single project folder. Choose another iCloud folder instead.": "当前关联的 iCloud 文件夹是单个项目目录，请选择其他 iCloud 文件夹。",
+  "Stereo L/R": "立体声 左/右",
+  "Record mode: Stereo (2 tracks)": "录音模式：立体声（双轨）",
+  "Record mode: Mono (1 track)": "录音模式：单声道（单轨）",
+  "Recording set to Stereo (2 tracks).": "录音已设为立体声（默认拆分为双轨）。",
+  "Recording set to Mono (1 track).": "录音已设为单声道（单轨）。",
+  "This microphone supports mono only; recording 1 track.": "当前麦克风仅支持单声道，已切换为单轨录音。",
+  "Stereo recording split into 2 synced tracks.": "立体声录音已拆分为 2 条同步轨道。",
+  "Stereo take added to Resource library (sync lock is active).": "立体声录音已添加到素材库（同步已锁定）。",
+  "Recording added to Resource library.": "录音已添加到素材库。"
 }

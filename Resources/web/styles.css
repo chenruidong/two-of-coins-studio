@@ -842,6 +842,11 @@ body.platform-ipad{display:flex;flex-direction:column;height:100dvh}
 .recording-input-name{font-size:11px;color:#e0aeb4;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .recording-meter{flex:1 1 120px;min-width:90px;max-width:260px;height:8px;border-radius:999px;background:#1f1214;border:1px solid #6b333a;overflow:hidden}
 .recording-meter-fill{height:100%;width:0%;border-radius:999px;background:linear-gradient(90deg,#39bed5 0%,#edc16e 68%,#ff5b69 100%);transition:width 65ms linear}
+.recording-mode-badge{font-size:10px;font-weight:650;padding:2px 7px;border-radius:999px;background:#20454f;border:1px solid #3f8496;color:#bdeefb;white-space:nowrap}
+.recording-stereo-meters{display:flex;flex-direction:column;gap:4px;flex:1 1 130px;min-width:100px;max-width:260px}
+.recording-stereo-row{display:flex;align-items:center;gap:6px}
+.recording-stereo-row>span{font-size:9.5px;font-weight:700;color:#d6b2b6;width:10px;text-align:center}
+.recording-stereo-row .recording-meter{height:6px;flex:1;min-width:0;max-width:none}
 .recording-bar-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .recording-bar-actions button{min-height:32px;padding:5px 11px;font-size:12px;border-radius:7px;background:#48292e;border:1px solid #7c444b;color:#ffe8ea}
 .recording-stop-btn{background:var(--cyan)!important;border-color:#61cfe2!important;color:#082f36!important;font-weight:650}
