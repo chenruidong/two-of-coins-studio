@@ -394,10 +394,15 @@ final class iPadAudioRecorder: NSObject, AVAudioRecorderDelegate {
     ) {
         do {
             let session = AVAudioSession.sharedInstance()
+            // Avoid `.allowBluetooth` (16 kHz mono HFP) when stereo is requested so paired Bluetooth
+            // headphones don't override the built-in stereo mic array.
+            let categoryOptions: AVAudioSession.CategoryOptions = preferStereo
+                ? [.defaultToSpeaker, .allowBluetoothA2DP]
+                : [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
             try session.setCategory(
                 .playAndRecord,
                 mode: .default,
-                options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
+                options: categoryOptions
             )
             try session.setPreferredSampleRate(48_000)
             try session.setActive(true)
