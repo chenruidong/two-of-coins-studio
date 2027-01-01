@@ -67,6 +67,34 @@ enum AudioSync {
             }
             let searchWindow = (payload["searchWindowSeconds"] as? NSNumber)?.doubleValue ?? 600.0
             return try alignAuto(tracks: tracks, searchWindowSeconds: searchWindow, progress: progress)
+        } else if method == "room" {
+            guard tracks.count >= 2 else {
+                throw StudioError.message("Multi-speaker sync requires at least two speaker tracks.")
+            }
+            let anchor = tracks[0]
+            let others = Array(tracks.dropFirst())
+            var res = try alignByReferenceImpl(
+                reference: anchor,
+                tracks: others,
+                precomputedEnvelopes: [:],
+                minDriftSpanSeconds: 20.0,
+                maxWindows: 9,
+                progress: progress
+            )
+            let refOff = (res["referenceOffset"] as? Double) ?? 0.0
+            var allAligns = (res["alignments"] as? [[String: Any]]) ?? []
+            allAligns.insert([
+                "sourceId": anchor.id,
+                "name": anchor.name,
+                "rawOffset": 0.0,
+                "coarseOffset": 0.0,
+                "syncOffset": refOff,
+                "referenceOffset": refOff,
+                "confidence": 10.0
+            ], at: 0)
+            res["method"] = "room"
+            res["alignments"] = allAligns
+            return res
         } else {
             throw StudioError.message("Unsupported sync method.")
         }
@@ -665,6 +693,8 @@ enum AudioSync {
         reference: TrackInput,
         tracks: [TrackInput],
         precomputedEnvelopes: [String: EnvelopeData],
+        minDriftSpanSeconds: Double = 300.0,
+        maxWindows: Int = 7,
         progress: ((String, Double) -> Void)? = nil
     ) throws -> [String: Any] {
         let totalSteps = Double(tracks.count * 2 + 1)
@@ -676,7 +706,7 @@ enum AudioSync {
             refEnv = try extractEnvelope(url: URL(fileURLWithPath: reference.path), channelIndex: reference.channelIndex, sampleRate: 8000.0, hop: 80) // 100 Hz
         }
 
-        var rawResults = [(track: TrackInput, rawOffset: Double, coarseOffset: Double, confidence: Double, driftPpm: Double?, driftSeconds: Double?, windows: [[String: Any]])]()
+        var rawResults = [(track: TrackInput, rawOffset: Double, interceptOffset: Double?, coarseOffset: Double, confidence: Double, driftPpm: Double?, driftSeconds: Double?, windows: [[String: Any]])]()
         for (idx, track) in tracks.enumerated() {
             let baseProgress = Double(1 + idx * 2) / totalSteps
             progress?("Coarse aligning \(track.name)…", baseProgress)
@@ -696,13 +726,13 @@ enum AudioSync {
             var acceptedOffsets = [(center: Double, offset: Double, method: String, ratio: Double)]()
             var windowReports = [[String: Any]]()
 
-            if overlapEnd - overlapStart >= 10.0 {
-                let wSec = min(30.0, max(8.0, (overlapEnd - overlapStart) * 0.45))
-                let candidates = selectActiveWindows(rms: spkEnv.rms, startSec: overlapStart, endSec: overlapEnd, windowSec: wSec, maxWindows: 7)
+            if overlapEnd - overlapStart >= 6.0 {
+                let wSec = min(30.0, max(4.0, (overlapEnd - overlapStart) / Double(max(3, maxWindows))))
+                let candidates = selectActiveWindows(rms: spkEnv.rms, startSec: overlapStart, endSec: overlapEnd, windowSec: wSec, maxWindows: maxWindows)
                 let refURL = URL(fileURLWithPath: reference.path)
                 let spkRequests = candidates.compactMap { wStart -> (start: Double, duration: Double)? in
                     let wDur = min(wSec, overlapEnd - wStart)
-                    return wDur >= 6.0 ? (wStart, wDur) : nil
+                    return wDur >= 3.5 ? (wStart, wDur) : nil
                 }
                 let refRequests = spkRequests.map { req -> (start: Double, duration: Double) in
                     let rStart = max(0.0, req.start + coarseOffset - 3.0)
@@ -781,15 +811,18 @@ enum AudioSync {
 
             var driftPpm: Double? = nil
             var driftSeconds: Double? = nil
+            var interceptOffset: Double? = nil
             if acceptedOffsets.count >= 3 {
                 let span = (acceptedOffsets.map(\.center).max() ?? 0) - (acceptedOffsets.map(\.center).min() ?? 0)
-                if span >= 300.0 {
+                if span >= minDriftSpanSeconds {
                     let slope = theilSenSlope(points: acceptedOffsets.map { ($0.center, $0.offset) })
                     driftPpm = slope * 1_000_000.0
                     driftSeconds = slope * max(0, overlapEnd - overlapStart)
+                    let intercepts = acceptedOffsets.map { $0.offset - slope * $0.center }.sorted()
+                    interceptOffset = intercepts[intercepts.count / 2]
                 }
             }
-            rawResults.append((track, finalOffset, coarseOffset, confidence, driftPpm, driftSeconds, windowReports))
+            rawResults.append((track, finalOffset, interceptOffset, coarseOffset, confidence, driftPpm, driftSeconds, windowReports))
         }
         progress?("Finalizing multi-speaker offsets…", 1.0)
 
@@ -806,6 +839,7 @@ enum AudioSync {
                 "confidence": r.confidence,
                 "windows": r.windows
             ]
+            if let intercept = r.interceptOffset { dict["interceptOffset"] = intercept }
             if let ppm = r.driftPpm { dict["driftPpm"] = ppm }
             if let ds = r.driftSeconds { dict["driftSeconds"] = ds }
             return dict
@@ -816,6 +850,237 @@ enum AudioSync {
             "referenceOffset": refSyncOffset,
             "alignments": alignments
         ]
+    }
+
+    // MARK: - Path 3: Multi-Device Room Sync + Clock Drift Compensation
+
+    struct RoomPairAlignment {
+        let rawOffset: Double           // anchor_t - companion_t (at t=0 after drift correction if applied)
+        let anchorSyncOffset: Double    // >= 0 timeline offset for anchor device
+        let companionSyncOffset: Double // >= 0 timeline offset for companion device
+        let confidence: Double
+        let driftPpm: Double?
+        let driftSeconds: Double?
+        let driftCorrected: Bool
+        let alignedCompanionURL: URL
+    }
+
+    /// Aligns a companion room-mic recording (e.g., iPhone stereo WAV) against an anchor room-mic
+    /// recording (e.g., iPad stereo WAV) using acoustic envelope + multi-window GCC-PHAT correlation.
+    /// When significant linear clock drift is measured across the recording, resamples the companion
+    /// WAV into `driftCorrectedOutputURL` so both L & R channels stay phase-locked from start to finish.
+    static func alignRoomDevicePair(
+        anchorURL: URL,
+        companionURL: URL,
+        driftCorrectedOutputURL: URL? = nil,
+        minDriftPpmForResample: Double = 5.0,
+        minDriftSecondsForResample: Double = 0.015,
+        progress: ((String, Double) -> Void)? = nil
+    ) throws -> RoomPairAlignment {
+        let res = try alignByReferenceImpl(
+            reference: TrackInput(id: "anchor", name: anchorURL.lastPathComponent, path: anchorURL.path),
+            tracks: [TrackInput(id: "companion", name: companionURL.lastPathComponent, path: companionURL.path)],
+            precomputedEnvelopes: [:],
+            minDriftSpanSeconds: 20.0,
+            maxWindows: 9,
+            progress: progress
+        )
+        let aligns = (res["alignments"] as? [[String: Any]]) ?? []
+        let first = aligns.first ?? [:]
+        let medianOffset = (first["rawOffset"] as? Double) ?? 0.0
+        let interceptOffset = first["interceptOffset"] as? Double
+        let confidence = (first["confidence"] as? Double) ?? 0.0
+        let driftPpm = first["driftPpm"] as? Double
+        let driftSeconds = first["driftSeconds"] as? Double
+
+        var finalOffset = medianOffset
+        var alignedURL = companionURL
+        var corrected = false
+
+        if let outURL = driftCorrectedOutputURL,
+           let ppm = driftPpm, ppm.isFinite, abs(ppm) >= minDriftPpmForResample, abs(ppm) <= 500.0,
+           let ds = driftSeconds, ds.isFinite, abs(ds) >= minDriftSecondsForResample {
+            progress?("Compensating clock drift (\(String(format: "%+.1f", ppm)) ppm)…", 0.92)
+            try resampleForClockDrift(inputURL: companionURL, outputURL: outURL, driftPpm: ppm)
+            alignedURL = outURL
+            corrected = true
+            if let interceptOffset, interceptOffset.isFinite {
+                finalOffset = interceptOffset
+            }
+        }
+
+        let minOff = min(0.0, finalOffset)
+        let anchorSync = max(0.0, -minOff)
+        let companionSync = max(0.0, finalOffset - minOff)
+        return RoomPairAlignment(
+            rawOffset: finalOffset,
+            anchorSyncOffset: anchorSync,
+            companionSyncOffset: companionSync,
+            confidence: confidence,
+            driftPpm: driftPpm,
+            driftSeconds: driftSeconds,
+            driftCorrected: corrected,
+            alignedCompanionURL: alignedURL
+        )
+    }
+
+    /// Streaming multi-channel Catmull-Rom cubic PCM resampler that compensates linear clock drift
+    /// (`driftPpm = slope * 1e6`, where `t_ref(t_in) = offset0 + t_in * (1 + slope)`).
+    /// Preserves all channels (e.g., stereo L/R phase lock) using < 2 MB RAM even on multi-hour WAVs.
+    static func resampleForClockDrift(inputURL: URL, outputURL: URL, driftPpm: Double) throws {
+        guard driftPpm.isFinite, abs(driftPpm) <= 1000.0 else {
+            throw StudioError.message("Invalid clock drift correction factor.")
+        }
+        let slope = driftPpm / 1_000_000.0
+        let scale = 1.0 + slope // t_out = t_in * scale -> srcFrame = outFrame / scale
+        guard scale > 0.99 && scale < 1.01 else {
+            throw StudioError.message("Clock drift correction exceeds safe bounds.")
+        }
+
+        let asset = AVURLAsset(url: inputURL)
+        guard let track = asset.tracks(withMediaType: .audio).first else {
+            throw StudioError.message("Cannot read audio in \(inputURL.lastPathComponent).")
+        }
+        var nativeSR = 48_000.0
+        var nativeChannels = 1
+        if let desc = track.formatDescriptions.first {
+            let fmt = desc as! CMAudioFormatDescription
+            if let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt)?.pointee {
+                if asbd.mSampleRate > 0 { nativeSR = asbd.mSampleRate }
+                if asbd.mChannelsPerFrame > 0 { nativeChannels = min(8, Int(asbd.mChannelsPerFrame)) }
+            }
+        }
+        let sampleRate = UInt32(nativeSR.rounded())
+        let channels = nativeChannels
+
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: Double(sampleRate),
+            AVNumberOfChannelsKey: channels,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ])
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else { throw StudioError.message("This audio format cannot be decoded.") }
+        reader.add(output)
+        guard reader.startReading() else { throw reader.error ?? StudioError.message("Could not read this audio file.") }
+
+        let fm = FileManager.default
+        try fm.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let tempURL = outputURL.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).wav.tmp")
+        defer { try? fm.removeItem(at: tempURL) }
+
+        fm.createFile(atPath: tempURL.path, contents: AudioEngine.wavHeader(dataSize: 0, sampleRate: sampleRate, channels: UInt16(channels)))
+        let handle = try FileHandle(forWritingTo: tempURL)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+
+        var buffer = [Float]() // interleaved float samples starting at `bufferStartFrame`
+        var bufferStartFrame: Int64 = 0
+        var outFrame: Int64 = 0
+        var totalOutputBytes: Int64 = 0
+        var pcmChunk = Data()
+        pcmChunk.reserveCapacity(65_536)
+
+        @inline(__always)
+        func sampleAt(_ frameIdx: Int64, channel ch: Int, maxFrame: Int64) -> Float {
+            let clamped = max(bufferStartFrame, min(maxFrame - 1, frameIdx))
+            let local = Int(clamped - bufferStartFrame)
+            return buffer[local * channels + ch]
+        }
+
+        func drainAvailable(eof: Bool) throws {
+            let bufferedFrames = Int64(buffer.count / channels)
+            let availableEndFrame = bufferStartFrame + bufferedFrames
+            guard bufferedFrames > 0 else { return }
+            let safeLimit: Double = eof ? Double(availableEndFrame - 1) : Double(availableEndFrame - 3)
+            let invScale = 1.0 / scale
+
+            while true {
+                let srcPos = Double(outFrame) * invScale
+                if eof {
+                    if srcPos > Double(availableEndFrame - 1) + 1e-6 { break }
+                } else {
+                    if srcPos > safeLimit { break }
+                }
+                let i1 = Int64(floor(srcPos))
+                let t = Float(srcPos - Double(i1))
+                let t2 = t * t
+                let t3 = t2 * t
+                for ch in 0..<channels {
+                    let y0 = sampleAt(i1 - 1, channel: ch, maxFrame: availableEndFrame)
+                    let y1 = sampleAt(i1, channel: ch, maxFrame: availableEndFrame)
+                    let y2 = sampleAt(i1 + 1, channel: ch, maxFrame: availableEndFrame)
+                    let y3 = sampleAt(i1 + 2, channel: ch, maxFrame: availableEndFrame)
+                    // Catmull-Rom cubic interpolation
+                    let a0 = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3
+                    let a1 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3
+                    let a2 = -0.5 * y0 + 0.5 * y2
+                    let a3 = y1
+                    let val = ((a0 * t3) + (a1 * t2) + (a2 * t) + a3)
+                    let clamped = max(-1.0, min(1.0, val.isFinite ? val : 0.0))
+                    var s16 = Int16((clamped * 32_767.0).rounded()).littleEndian
+                    withUnsafeBytes(of: &s16) { pcmChunk.append(contentsOf: $0) }
+                }
+                outFrame += 1
+                if pcmChunk.count >= 65_536 {
+                    try handle.write(contentsOf: pcmChunk)
+                    totalOutputBytes += Int64(pcmChunk.count)
+                    pcmChunk.removeAll(keepingCapacity: true)
+                }
+            }
+
+            if !eof {
+                let nextNeeded = Int64(floor(Double(outFrame) * invScale)) - 2
+                let dropFrames = max(0, nextNeeded - bufferStartFrame)
+                if dropFrames > 4096 && dropFrames < bufferedFrames {
+                    buffer.removeFirst(Int(dropFrames) * channels)
+                    bufferStartFrame += dropFrames
+                }
+            }
+        }
+
+        while let sample = output.copyNextSampleBuffer() {
+            guard let block = CMSampleBufferGetDataBuffer(sample) else { continue }
+            let frames = CMSampleBufferGetNumSamples(sample)
+            var pointer: UnsafeMutablePointer<Int8>?
+            var totalLength = 0
+            guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLength, dataPointerOut: &pointer) == kCMBlockBufferNoErr,
+                  let pointer else { continue }
+            let safeFloats = min(frames * channels, totalLength / 4)
+            pointer.withMemoryRebound(to: Float.self, capacity: safeFloats) { ptr in
+                buffer.append(contentsOf: UnsafeBufferPointer(start: ptr, count: safeFloats))
+            }
+            try drainAvailable(eof: false)
+        }
+        if reader.status == .failed {
+            throw reader.error ?? StudioError.message("Audio decoding failed.")
+        }
+        try drainAvailable(eof: true)
+        if !pcmChunk.isEmpty {
+            try handle.write(contentsOf: pcmChunk)
+            totalOutputBytes += Int64(pcmChunk.count)
+            pcmChunk.removeAll()
+        }
+        guard totalOutputBytes <= Int64(UInt32.max - 44) else {
+            throw StudioError.message("Resampled audio exceeds the 4 GB WAV limit.")
+        }
+        try handle.seek(toFileOffset: 0)
+        try handle.write(contentsOf: AudioEngine.wavHeader(dataSize: UInt32(totalOutputBytes), sampleRate: sampleRate, channels: UInt16(channels)))
+        try handle.close()
+
+        if fm.fileExists(atPath: outputURL.path) {
+            _ = try fm.replaceItemAt(outputURL, withItemAt: tempURL)
+        } else {
+            try fm.moveItem(at: tempURL, to: outputURL)
+        }
+        var mutableOut = outputURL
+        var vals = URLResourceValues()
+        vals.isExcludedFromBackup = true
+        try? mutableOut.setResourceValues(vals)
     }
 
     // MARK: - Envelope & Active-Window Helpers

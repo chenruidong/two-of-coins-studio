@@ -16,7 +16,9 @@ let transcriptHidden=false,libraryHidden=false,cursorSnap=true,segmentMagnet=tru
 let projectDir=null,localVol=null,autoSaveTimer=null,pendingHistoryEntry=null,lastSyncDetails=null,recentProjects=[],lastSavedAt='',syncingHScroll=false,clipGainSnapshot=null,missingSourceIds=new Set(),autoSaveErrorNotified=false;
 let appPlatform='macOS',appDeviceName='',appCapabilities={transcription:true,transcriptionMode:'full',speechDetection:false,recording:false,cloudSync:true,localAudioVault:false,exportSourceCopies:false};
 let cloudRootInfo=null,isCloudProject=false,inActiveCloudRoot=true,projectFolderName='',projectLocationDisplay='',currentCloudSync=null,currentProjectKey='',currentLocalMedia=null,cloudConflicts=[],pendingCloudUpdate=null;
-let recordingState={active:false,paused:false,elapsed:0,level:0,peak:0,inputName:''};
+let recordingState={active:false,paused:false,elapsed:0,level:0,peak:0,levelLeft:0,levelRight:0,channels:2,stereoActive:true,inputName:''};
+let recordingCaptureMode='stereo';
+let roomMicState={searching:false,connected:false,connectedCount:0,companions:[]};
 let ipadTouchMode='pan',touchHoldSelectTimer=null,touchLongPressTimer=null,touchLongPressFired=false,pinchState=null,touchPanMomentumRaf=null;
 const TOUCH_HOLD_SELECT_MS=240,TOUCH_CONTEXT_MENU_MS=780,TOUCH_PAN_SLOP_PX=10;
 let spaciousLayoutState={active:false,bonusByKey:new Map()};
@@ -25,6 +27,7 @@ function canTranscribe(){return appCapabilities.transcription!==false;}
 function isDraftTranscriptionPlatform(){return appCapabilities.transcriptionMode==='draft'||(isIPad()&&canTranscribe());}
 function canDetectSpeech(){return isNative&&appCapabilities.speechDetection===true;}
 function canRecord(){return isNative&&appCapabilities.recording===true;}
+function canRoomMicPair(){return isNative&&appCapabilities.roomMicPairing===true;}
 function triggerHaptic(style='light'){if(isNative&&isIPad())native('haptic',{style}).catch(()=>{});}
 let requestId=0,pending=new Map(),toastTimer,renderQueued=false,playbackEpoch=0,playPending=false,wantsPlayback=false,transcriptRevision=0;
 function native(action,payload={}) {if(!isNative)return Promise.reject(Error(L('Open the macOS app to use audio, transcription, and project files.')));return new Promise((resolve,reject)=>{const id=String(++requestId);pending.set(id,{resolve,reject});window.webkit.messageHandlers.studio.postMessage({id,action,payload});});}
@@ -65,6 +68,16 @@ window.nativeEvent=(name,data)=>{
   }
   if(name==='projectOpened')loadProject(data);
   if(name==='recordingStatus')handleRecordingStatusEvent(data);
+  if(name==='roomMicStatus')handleRoomMicStatusEvent(data);
+  if(name==='companionRecordingReady')handleCompanionRecordingReady(data);
+  if(name==='roomMicSyncProgress'){
+    if(busy){
+      $('progressValue').value=data.progress??0;
+      if(data.message)$('progressDetail').textContent=L(data.message);
+    }else if(data.message){
+      toast(data.message);
+    }
+  }
   if(name==='cloudSyncUpdate')handleRemoteCloudSyncUpdate(data);
   if(name==='cloudSyncConflict'){
     cloudConflicts=Array.isArray(data?.conflicts)?data.conflicts:[];
@@ -956,17 +969,87 @@ function handleRecordingStatusEvent(data){
   const st=data.state||'idle';
   const wasActive=recordingState.active;
   const active=st==='recording'||st==='paused';
+  const level=Number.isFinite(Number(data.level))?Math.max(0,Math.min(1,Number(data.level))):0;
+  const levelLeft=Number.isFinite(Number(data.levelLeft))?Math.max(0,Math.min(1,Number(data.levelLeft))):level;
+  const levelRight=Number.isFinite(Number(data.levelRight))?Math.max(0,Math.min(1,Number(data.levelRight))):levelLeft;
+  const channels=Number.isFinite(Number(data.channels))?Number(data.channels):(recordingCaptureMode==='stereo'?2:1);
+  const stereoActive=typeof data.stereoActive==='boolean'?data.stereoActive:channels>=2;
   recordingState={
     active,
     paused:st==='paused',
     elapsed:Number.isFinite(Number(data.elapsed))?Number(data.elapsed):0,
-    level:Number.isFinite(Number(data.level))?Math.max(0,Math.min(1,Number(data.level))):0,
+    level,
     peak:Number.isFinite(Number(data.peak))?Math.max(0,Math.min(1,Number(data.peak))):0,
+    levelLeft,
+    levelRight,
+    channels,
+    stereoActive,
     inputName:typeof data.inputName==='string'?data.inputName:recordingState.inputName
   };
   renderRecordingBar();
   renderIPadToolbar();
   if(wasActive!==active)renderControls();
+}
+function handleRoomMicStatusEvent(data){
+  if(!data||typeof data!=='object')return;
+  roomMicState={
+    searching:Boolean(data.searching),
+    connected:Boolean(data.connected),
+    connectedCount:Number(data.connectedCount)||0,
+    companions:Array.isArray(data.companions)?data.companions:[]
+  };
+  renderIPadToolbar();
+  renderRecordingBar();
+  if($('roomMicDialog')?.open)renderRoomMicDialogContent();
+}
+function renderRoomMicDialogContent(){
+  if($('roomMicModeStereo'))$('roomMicModeStereo').checked=recordingCaptureMode==='stereo';
+  if($('roomMicModeMono'))$('roomMicModeMono').checked=recordingCaptureMode==='mono';
+  if($('roomMicModeStereo'))$('roomMicModeStereo').disabled=recordingState.active;
+  if($('roomMicModeMono'))$('roomMicModeMono').disabled=recordingState.active;
+  const connected=Boolean(roomMicState.connected);
+  const searching=Boolean(roomMicState.searching);
+  if($('roomMicStatusBadge')){
+    const key=connected?'iPhone connected':(searching?'Searching…':'Not paired');
+    $('roomMicStatusBadge').textContent=L(key);
+    $('roomMicStatusBadge').classList?.toggle?.('synced',connected);
+  }
+  if($('roomMicPeerList')){
+    const peers=roomMicState.companions||[];
+    if(!peers.length){
+      $('roomMicPeerList').innerHTML=`<div class="subtle">${escape(L(searching?'Searching nearby local Wi-Fi for an iPhone running Two Of Coins Studio…':'Open Two Of Coins Studio on your iPhone, then tap Pair iPhone over Wi-Fi.'))}</div>`;
+    }else{
+      $('roomMicPeerList').innerHTML=peers.map(p=>{
+        const st=p.recordingState==='transferring'&&p.transferProgress!=null
+          ?`${L('Transferring')} ${Math.round(p.transferProgress*100)}%`
+          :(p.recordingState==='syncing'?L('Syncing 4 tracks…'):(p.recordingState==='recording'?L('Recording'):L(p.connected?'Ready':'Connecting…')));
+        const chLabel=p.stereoActive!==false?L('Stereo 2ch'):L('Mono');
+        return `<div class="cloud-media-row"><div><b>📱 ${escape(p.name)}</b><small>${escape(chLabel)}${p.inputName?' · '+escape(p.inputName):''}</small></div><span class="cloud-media-pill${p.connected?' cached':''}">${escape(st)}</span></div>`;
+      }).join('');
+    }
+  }
+  if($('roomMicPairBtn')){
+    ui($('roomMicPairBtn'),searching?'Searching for iPhone…':'Pair iPhone over Wi-Fi');
+    $('roomMicPairBtn').disabled=searching;
+  }
+  if($('roomMicDisconnectBtn'))$('roomMicDisconnectBtn').hidden=!connected&&!searching;
+  if($('roomMicRecordNowBtn')){
+    const totalCh=(recordingCaptureMode==='stereo'?2:1)+(connected?2:0);
+    ui($('roomMicRecordNowBtn'),connected?`● Record ${totalCh} synced tracks`:(recordingCaptureMode==='stereo'?'● Record stereo (2 tracks)':'● Start recording'));
+    $('roomMicRecordNowBtn').disabled=busy||recordingState.active||!!project.review;
+  }
+}
+async function openRoomMicDialog(){
+  if(busy)return;
+  if(isNative&&canRoomMicPair()){
+    try{
+      const status=await native('roomMicStatus');
+      if(status)handleRoomMicStatusEvent(status);
+    }catch(_){}
+  }
+  renderRoomMicDialogContent();
+  I.apply($('roomMicDialog'));
+  $('roomMicDialog')?.showModal?.();
 }
 function renderRecordingBar(){
   const bar=$('recordingBar');
@@ -975,34 +1058,117 @@ function renderRecordingBar(){
   if(!recordingState.active)return;
   if($('recordingDot'))$('recordingDot').classList?.toggle?.('paused',recordingState.paused);
   if($('recordingStateLabel'))ui($('recordingStateLabel'),recordingState.paused?'Paused':'Recording');
+  if($('recordingModeBadge')){
+    ui($('recordingModeBadge'),recordingState.stereoActive?'Stereo 2ch':'Mono 1ch');
+  }
   if($('recordingTimer'))$('recordingTimer').textContent=fmtRecTime(recordingState.elapsed);
   if($('recordingInputName'))$('recordingInputName').textContent=recordingState.inputName||'';
-  if($('recordingMeterFill'))$('recordingMeterFill').style.width=`${Math.round(recordingState.level*100)}%`;
+  if($('recordingMeterFill'))$('recordingMeterFill').style.width=`${Math.round((recordingState.level||0)*100)}%`;
+  if($('recordingStereoMeters')&&$('recordingMeterFill')){
+    const stereo=Boolean(recordingState.stereoActive);
+    $('recordingStereoMeters').hidden=!stereo;
+    $('recordingMeterFill').hidden=stereo;
+    if(stereo){
+      if($('recordingMeterLeftFill'))$('recordingMeterLeftFill').style.width=`${Math.round((recordingState.levelLeft||0)*100)}%`;
+      if($('recordingMeterRightFill'))$('recordingMeterRightFill').style.width=`${Math.round((recordingState.levelRight||0)*100)}%`;
+    }
+  }
+  if($('recordingCompanionStatus')){
+    const activePeer=(roomMicState.companions||[]).find(p=>p.connected);
+    if(activePeer){
+      $('recordingCompanionStatus').hidden=false;
+      const pct=Math.round(Math.max(activePeer.levelLeft||0,activePeer.levelRight||0)*100);
+      $('recordingCompanionStatus').textContent=`📱 ${activePeer.name} · ${L(activePeer.stereoActive!==false?'2ch':'1ch')} (${pct}%)`;
+    }else{
+      $('recordingCompanionStatus').hidden=true;
+    }
+  }
   if($('recordingPauseBtn')){
     ui($('recordingPauseBtn'),recordingState.paused?'Resume':'Pause');
     $('recordingPauseBtn').disabled=busy;
   }
   if($('recordingCancelBtn'))$('recordingCancelBtn').disabled=busy;
-  if($('recordingStopBtn'))$('recordingStopBtn').disabled=busy;
+  if($('recordingStopBtn')){
+    $('recordingStopBtn').disabled=busy;
+    ui($('recordingStopBtn'),roomMicState.connected?'⏹ Stop & sync 4 tracks':'⏹ Stop & transcribe');
+  }
 }
-async function addRecordedSourceToProject(source){
+async function addRecordedSourcesToProject(sources,{awaitingCompanion=false}={}){
+  const list=(Array.isArray(sources)?sources:[sources]).filter(Boolean);
+  if(!list.length)return;
   await ensureProjectDirForSources();
-  checkpoint('record_audio','Recorded '+source.name,{sourceId:source.id,name:source.name,duration:source.duration});
-  activeSource=source.id;
-  const library=project.sources.concat([source]);
+  checkpoint('record_audio','Recorded '+list.map(s=>s.name).join(', '),{
+    sourceIds:list.map(s=>s.id),
+    channels:list.length,
+    duration:list[0].duration
+  });
+  activeSource=list[0].id;
+
+  // Stereo 2-track default capture on an empty or single-track project: build sync-locked L/R tracks!
+  if(list.length>=2&&!C.isSyncLocked(project)&&project.clips.length===0){
+    const existingMusic=project.sources.filter(s=>tracksList().some(t=>t.role==='music'&&project.clips.some(c=>c.track===t.id&&c.sourceId===s.id)));
+    const alignments=list.map(s=>({sourceId:s.id,name:s.name,syncOffset:0}));
+    const next=C.createMultiSpeakerProject({
+      name:project.name,
+      sources:[...project.sources,...list],
+      alignments,
+      method:'aligned',
+      musicSources:existingMusic,
+      trimPreRoll:false
+    });
+    project=next;
+    renderedTracksSignature='';renderedLabelsSignature='';
+    activeTrack=0;
+    activeLaneKey=laneKeyForTrack(0);
+    setFitScale();
+    changed(true);
+    return;
+  }
+
+  // Already sync-locked or has existing clips: add sources & append tracks/clips cleanly
+  const library=project.sources.concat(list);
   if(C.isSyncLocked(project)){
     project={...project,sources:library};
     changed(true);
     return;
   }
-  const tracks=tracksList();
+  const tracks=tracksList().slice();
+  const clips=project.clips.slice();
+  if(list.length>=2){
+    const start=clips.reduce((end,c)=>Math.max(end,c.start+c.duration),0);
+    let firstTrackId=null;
+    for(const src of list){
+      const tid=C.nextTrackId(tracks);
+      if(firstTrackId==null)firstTrackId=tid;
+      tracks.push({
+        id:tid,
+        name:src.name,
+        role:'speaker',
+        color:C.DEFAULT_COLORS[tracks.length%C.DEFAULT_COLORS.length],
+        muted:false,solo:false,gain:1,includeInExport:true,
+        sourceId:src.id,
+        syncOffset:start,
+        syncMethod:'aligned'
+      });
+      clips.push({id:C.uid(),sourceId:src.id,sourceStart:0,duration:src.duration,start,track:tid});
+    }
+    project={...project,mode:'multispeaker',sources:library,tracks,clips};
+    renderedTracksSignature='';renderedLabelsSignature='';
+    activeTrack=firstTrackId??0;
+    activeLaneKey=laneKeyForTrack(activeTrack);
+    setFitScale();
+    changed(true);
+    return;
+  }
+
+  const source=list[0];
   let voice=tracks.find(t=>t.role==='speaker');
   if(!voice){
     voice={id:C.nextTrackId(tracks),name:'Voice',role:'speaker',color:C.DEFAULT_COLORS[0],muted:false,solo:false,gain:1,includeInExport:true};
-    project={...project,tracks:[voice,...tracks]};
+    tracks.unshift(voice);
+    project={...project,tracks};
     renderedTracksSignature='';renderedLabelsSignature='';
   }
-  const clips=project.clips.slice();
   const start=clips.reduce((end,c)=>c.track===voice.id?Math.max(end,c.start+c.duration):end,0);
   clips.push({id:C.uid(),sourceId:source.id,sourceStart:0,duration:source.duration,start,track:voice.id});
   project={...project,sources:library,clips};
@@ -1011,13 +1177,132 @@ async function addRecordedSourceToProject(source){
   setFitScale();
   changed(true);
 }
+async function addRecordedSourceToProject(source){
+  return addRecordedSourcesToProject(source?[source]:[]);
+}
+async function handleCompanionRecordingReady(data){
+  if(!data||!Array.isArray(data.sources)||!data.sources.length)return;
+  const companionSources=data.sources;
+  const anchorIds=new Set(Array.isArray(data.anchorSourceIds)?data.anchorSourceIds:[]);
+  const anchorSyncOffset=Math.max(0,Number(data.anchorSyncOffset)||0);
+  const companionSyncOffset=Math.max(0,Number(data.companionSyncOffset)||0);
+  const rawOffset=Number.isFinite(Number(data.rawOffset))?Number(data.rawOffset):0;
+  const confidence=Number.isFinite(Number(data.confidence))?Number(data.confidence):undefined;
+  const driftPpm=Number.isFinite(Number(data.driftPpm))?Number(data.driftPpm):undefined;
+  const peerName=data.peerName||L('iPhone');
+
+  await ensureProjectDirForSources();
+  checkpoint('room_mic_sync',`Synced ${peerName} (${companionSources.length}ch)`,{
+    peerName,
+    channels:companionSources.length,
+    rawOffset,
+    ...(driftPpm!=null?{driftPpm}:{}),
+    driftCorrected:Boolean(data.driftCorrected)
+  });
+
+  const existingTracks=tracksList().map(t=>({...t}));
+  let existingClips=project.clips.map(c=>({...c}));
+  const existingSources=project.sources.slice();
+
+  // Compute timeline placement relative to the anchor iPad track(s)
+  const anchorTracks=existingTracks.filter(t=>t.role==='speaker'&&(anchorIds.size?anchorIds.has(t.sourceId):true));
+  const anchorBase=anchorTracks.length?Math.min(...anchorTracks.map(t=>Number(t.syncOffset)||0)):0;
+  let shiftExisting=0;
+  let compOffset=anchorBase+rawOffset;
+  if(compOffset<0){
+    shiftExisting=-compOffset;
+    compOffset=0;
+  }
+  if(shiftExisting>1e-6){
+    for(const t of existingTracks){
+      if(t.role==='speaker'||t.role==='reference'){
+        t.syncOffset=(Number(t.syncOffset)||0)+shiftExisting;
+      }
+    }
+    existingClips=existingClips.map(c=>{
+      const tr=existingTracks.find(t=>t.id===c.track);
+      if(tr&&(tr.role==='speaker'||tr.role==='reference')){
+        return {...c,start:(Number(c.start)||0)+shiftExisting};
+      }
+      return c;
+    });
+  }else if(!anchorTracks.length){
+    compOffset=companionSyncOffset;
+  }
+
+  // Ensure existing anchor tracks carry sourceId/syncOffset for sync-locked mode
+  for(const t of existingTracks){
+    if(t.role==='speaker'){
+      if(!t.sourceId){
+        const c=existingClips.find(x=>x.track===t.id&&x.sourceId);
+        if(c)t.sourceId=c.sourceId;
+      }
+      if(!Number.isFinite(t.syncOffset))t.syncOffset=anchorSyncOffset;
+      if(!t.syncMethod)t.syncMethod='room';
+    }
+  }
+
+  const nextTracks=existingTracks.slice();
+  const nextClips=existingClips.slice();
+  for(const src of companionSources){
+    const tid=C.nextTrackId(nextTracks);
+    nextTracks.push({
+      id:tid,
+      name:src.name,
+      role:'speaker',
+      color:C.DEFAULT_COLORS[nextTracks.length%C.DEFAULT_COLORS.length],
+      muted:false,
+      solo:false,
+      gain:1,
+      includeInExport:true,
+      sourceId:src.id,
+      syncOffset:compOffset,
+      syncMethod:'room',
+      ...(confidence!=null?{syncConfidence:confidence}:{}),
+      ...(driftPpm!=null?{driftPpm}:{})
+    });
+    nextClips.push({
+      id:C.uid(),
+      sourceId:src.id,
+      sourceStart:0,
+      duration:src.duration,
+      start:compOffset,
+      track:tid
+    });
+  }
+
+  const speakerCount=nextTracks.filter(t=>t.role==='speaker').length;
+  project={
+    ...project,
+    mode:'multispeaker',
+    sources:[...existingSources,...companionSources],
+    tracks:nextTracks,
+    clips:nextClips,
+    sync:{
+      ...(project.sync||{}),
+      locked:true,
+      method:'room'
+    }
+  };
+  renderedTracksSignature='';renderedLabelsSignature='';
+  setFitScale();
+  changed(true);
+  const driftMsg=data.driftCorrected&&driftPpm!=null
+    ?` (${L('drift corrected')}: ${driftPpm>=0?'+':''}${driftPpm.toFixed(1)} ppm)`
+    :'';
+  toast(`Synced ${speakerCount} room tracks with ${peerName}${driftMsg}. Use Mic bleed suppression & Preprocess for clear speakers.`);
+}
 async function startIPadRecording(){
   if(busy||recordingState.active||!canRecord()||arrangementBlocked())return;
   stop();
   triggerHaptic('medium');
   try{
-    const res=await native('startRecording',{projectName:project.name});
-    handleRecordingStatusEvent(res||{state:'recording',elapsed:0,level:0,peak:0});
+    const res=await native('startRecording',{
+      projectName:project.name,
+      captureMode:recordingCaptureMode,
+      includeCompanion:true
+    });
+    handleRecordingStatusEvent(res||{state:'recording',elapsed:0,level:0,peak:0,channels:recordingCaptureMode==='stereo'?2:1,stereoActive:recordingCaptureMode==='stereo'});
   }catch(e){
     fail(e,true);
   }
@@ -1027,7 +1312,7 @@ async function togglePauseIPadRecording(){
   triggerHaptic('light');
   try{
     const res=await native(recordingState.paused?'resumeRecording':'pauseRecording');
-    handleRecordingStatusEvent(res||{state:recordingState.paused?'recording':'paused',elapsed:recordingState.elapsed,level:0,peak:0,inputName:recordingState.inputName});
+    handleRecordingStatusEvent(res||{state:recordingState.paused?'recording':'paused',elapsed:recordingState.elapsed,level:0,peak:0,levelLeft:0,levelRight:0,channels:recordingState.channels,stereoActive:recordingState.stereoActive,inputName:recordingState.inputName});
   }catch(e){
     fail(e,true);
   }
@@ -1040,7 +1325,7 @@ async function cancelIPadRecording(){
   }catch(e){
     fail(e);
   }
-  recordingState={active:false,paused:false,elapsed:0,level:0,peak:0,inputName:''};
+  recordingState={active:false,paused:false,elapsed:0,level:0,peak:0,levelLeft:0,levelRight:0,channels:recordingCaptureMode==='stereo'?2:1,stereoActive:recordingCaptureMode==='stereo',inputName:''};
   renderRecordingBar();
   renderControls();
   renderIPadToolbar();
@@ -1049,28 +1334,34 @@ async function cancelIPadRecording(){
 async function stopIPadRecording(){
   if(busy||!recordingState.active)return;
   triggerHaptic('medium');
-  recordingState={active:false,paused:false,elapsed:0,level:0,peak:0,inputName:''};
+  recordingState={active:false,paused:false,elapsed:0,level:0,peak:0,levelLeft:0,levelRight:0,channels:recordingCaptureMode==='stereo'?2:1,stereoActive:recordingCaptureMode==='stereo',inputName:''};
   renderRecordingBar();
   work('Saving recording…');
-  let recordedSource=null;
+  let recordedSources=[];
+  let awaitingCompanion=false;
   try{
     const r=await native('stopRecording');
     if(r?.projectKey&&!currentProjectKey)currentProjectKey=r.projectKey;
-    recordedSource=r?.source||null;
-    if(recordedSource){
-      await addRecordedSourceToProject(recordedSource);
+    awaitingCompanion=Boolean(r?.awaitingCompanion);
+    recordedSources=Array.isArray(r?.sources)&&r.sources.length?r.sources:(r?.source?[r.source]:[]);
+    if(recordedSources.length){
+      await addRecordedSourcesToProject(recordedSources,{awaitingCompanion});
     }
   }catch(e){
     fail(e,true);
   }finally{
     finished();
   }
-  if(!recordedSource)return;
+  if(!recordedSources.length)return;
+  if(awaitingCompanion){
+    toast('iPad stereo tracks saved. Receiving & syncing iPhone stereo tracks…');
+    return;
+  }
   if(canTranscribe()){
     if(transcriptHidden)setTranscriptHidden(false);
-    await transcribe(recordedSource.id);
+    await transcribe(recordedSources[0].id);
   }else{
-    toast('Recording saved to timeline.');
+    toast(recordedSources.length>=2?'Stereo recording saved into 2 synced tracks.':'Recording saved to timeline.');
   }
 }
 function musicStartFor(trackId,duration,preferred=time){
@@ -8361,6 +8652,7 @@ function openIPadMoreMenu(){
     {action:'silence',label:L('Insert silence'),disabled:reviewing||recordingState.active||C.isSyncedTrack(project,activeTrack)},
     {sep:true},
     ...(canRecord()?[{action:'record',label:L('Record audio'),disabled:reviewing||recordingState.active}]:[]),
+    ...(canRoomMicPair()?[{action:'roomMic',label:L('Stereo & iPhone Room Mic…'),disabled:reviewing}]:[]),
     {action:'import',label:L('Import audio'),disabled:reviewing||recordingState.active},
     {action:'multispeaker',label:L('Multi-speaker sync'),disabled:reviewing},
     {action:'music',label:L('Import music'),disabled:reviewing},
@@ -8403,7 +8695,23 @@ function renderIPadToolbar(){
     $('ipadRecordBtn').classList?.toggle?.('recording',recActive);
     if($('ipadRecordLabel')){
       if(recActive)$('ipadRecordLabel').textContent=`${L('Stop')} · ${fmt(recordingState.elapsed)}`;
-      else ui($('ipadRecordLabel'),'Record');
+      else ui($('ipadRecordLabel'),roomMicState.connected?'Record 4ch':'Record');
+    }
+  }
+  if($('ipadRoomMicBtn')){
+    $('ipadRoomMicBtn').hidden=!canRoomMicPair();
+    $('ipadRoomMicBtn').disabled=busy||reviewing;
+    $('ipadRoomMicBtn').classList?.toggle?.('paired',Boolean(roomMicState.connected));
+    $('ipadRoomMicBtn').classList?.toggle?.('searching',Boolean(roomMicState.searching&&!roomMicState.connected));
+    if($('ipadRoomMicLabel')){
+      if(roomMicState.connected){
+        const peer=roomMicState.companions?.find(p=>p.connected);
+        $('ipadRoomMicLabel').textContent=peer?`${peer.name} (4ch)`:L('iPhone (4ch)');
+      }else if(roomMicState.searching){
+        ui($('ipadRoomMicLabel'),'Searching…');
+      }else{
+        ui($('ipadRoomMicLabel'),recordingCaptureMode==='stereo'?'Stereo · iPhone':'Mono · iPhone');
+      }
     }
   }
   const targets=clipAtPlayheadForMute();
@@ -8704,6 +9012,7 @@ function applyPlatformMode(info){
   if(info.capabilities&&typeof info.capabilities==='object')appCapabilities={...appCapabilities,...info.capabilities};
   else if(appPlatform==='iPadOS')appCapabilities={...appCapabilities,transcription:true,transcriptionMode:'draft',speechDetection:true,recording:true,localAudioVault:true,exportSourceCopies:false};
   if(info.cloudRoot)cloudRootInfo=info.cloudRoot;
+  if(info.roomMic)handleRoomMicStatusEvent(info.roomMic);
   const ipad=isIPad();
   document.documentElement?.classList?.toggle?.('platform-ipad',ipad);
   document.body?.classList?.toggle?.('platform-ipad',ipad);
@@ -8761,6 +9070,13 @@ if($('cloudSyncOpenBtn'))$('cloudSyncOpenBtn').onclick=openCloudSyncDialog;
 if($('ipadUndoBtn'))$('ipadUndoBtn').onclick=()=>{triggerHaptic('light');history(true);};
 if($('ipadRedoBtn'))$('ipadRedoBtn').onclick=()=>{triggerHaptic('light');history(false);};
 if($('ipadRecordBtn'))$('ipadRecordBtn').onclick=()=>{if(recordingState.active)stopIPadRecording();else startIPadRecording();};
+if($('ipadRoomMicBtn'))$('ipadRoomMicBtn').onclick=openRoomMicDialog;
+if($('roomMicClose'))$('roomMicClose').onclick=()=>$('roomMicDialog')?.close?.();
+if($('roomMicModeStereo'))$('roomMicModeStereo').onchange=()=>{if($('roomMicModeStereo').checked){recordingCaptureMode='stereo';renderRoomMicDialogContent();renderIPadToolbar();}};
+if($('roomMicModeMono'))$('roomMicModeMono').onchange=()=>{if($('roomMicModeMono').checked){recordingCaptureMode='mono';renderRoomMicDialogContent();renderIPadToolbar();}};
+if($('roomMicPairBtn'))$('roomMicPairBtn').onclick=async()=>{try{const r=await native('startRoomMicPairing');if(r)handleRoomMicStatusEvent(r);toast('Searching for iPhone running Two Of Coins Studio on local Wi-Fi…');}catch(e){fail(e);}};
+if($('roomMicDisconnectBtn'))$('roomMicDisconnectBtn').onclick=async()=>{try{const r=await native('stopRoomMicPairing',{disconnect:true});if(r)handleRoomMicStatusEvent(r);toast('Disconnected iPhone Room Mic.');}catch(e){fail(e);}};
+if($('roomMicRecordNowBtn'))$('roomMicRecordNowBtn').onclick=()=>{$('roomMicDialog')?.close?.();startIPadRecording();};
 if($('recordAudioBtn'))$('recordAudioBtn').onclick=startIPadRecording;
 if($('emptyRecord'))$('emptyRecord').onclick=startIPadRecording;
 if($('recordingPauseBtn'))$('recordingPauseBtn').onclick=togglePauseIPadRecording;
@@ -8786,6 +9102,7 @@ if($('ipadMoreMenu')){
     else if(act==='group')applyGroupSelectionAction(selectedClipIds(),'toggle');
     else if(act==='silence')openSilenceDialog();
     else if(act==='record')startIPadRecording();
+    else if(act==='roomMic')openRoomMicDialog();
     else if(act==='import')importAudio();
     else if(act==='multispeaker')openMultiSpeakerDialog();
     else if(act==='music')importMusic();

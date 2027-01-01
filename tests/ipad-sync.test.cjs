@@ -552,3 +552,105 @@ test('iCloud Sync dialog surfaces active-root mismatch after linking custom fold
   assert.equal(ui.el('cloudSyncBadge').textContent, 'Synced via iCloud');
   assert.equal(ui.el('cloudEnableSyncBtn').hidden, true);
 });
+
+test('iPad default stereo recording creates 2 synced L/R tracks and pairs with iPhone companion for 4 synced room tracks', async () => {
+  const mkPeaks = (len, amp) => Array.from({ length: len }, () => amp);
+  const ui = createIPadHarness(null, {
+    platform: 'iPadOS',
+    capabilities: { transcription: false, speechDetection: true, recording: true, stereoRecording: true, roomMicPairing: true, cloudSync: true, localAudioVault: true, exportSourceCopies: false },
+    nativeHandler(msg) {
+      if (msg.action === 'startRoomMicPairing') {
+        return { searching: true, connected: false, connectedCount: 0, companions: [] };
+      }
+      if (msg.action === 'startRecording') {
+        assert.equal(msg.payload.captureMode, 'stereo', 'iPad recording must default to stereo capture');
+        return {
+          state: 'recording',
+          elapsed: 0.2,
+          level: 0.5,
+          levelLeft: 0.5,
+          levelRight: 0.3,
+          channels: 2,
+          stereoActive: true,
+          inputName: 'iPad Microphone · Front (Stereo)',
+          companionLinked: true
+        };
+      }
+      if (msg.action === 'stopRecording') {
+        return {
+          takeId: 'take-4ch-1',
+          awaitingCompanion: true,
+          channels: 2,
+          stereoActive: true,
+          projectKey: 'sync-room-4ch',
+          sources: [
+            { id: 'ipad_l', name: 'iPad (Left)', path: '/ipad/LocalMedia/sync-room-4ch/take.wav', channelIndex: 0, channels: 1, sourceChannels: 2, duration: 12, peaks: [...mkPeaks(600, 0.7), ...mkPeaks(600, 0.05)] },
+            { id: 'ipad_r', name: 'iPad (Right)', path: '/ipad/LocalMedia/sync-room-4ch/take.wav', channelIndex: 1, channels: 1, sourceChannels: 2, duration: 12, peaks: [...mkPeaks(600, 0.12), ...mkPeaks(600, 0.05)] }
+          ]
+        };
+      }
+      if (msg.action === 'ensureProjectDir') {
+        return { directory: '/icloud/projects/room_ep', path: '/icloud/projects/room_ep/project.podcaststudio', isCloud: true, inActiveCloudRoot: true };
+      }
+      return {};
+    }
+  });
+  await ui.flushMicrotasks();
+
+  // Room Mic button visible on iPad; pairing event updates toolbar pill to 4ch connected state
+  assert.equal(ui.el('ipadRoomMicBtn').hidden, false);
+  ui.window.nativeEvent('roomMicStatus', {
+    searching: true,
+    connected: true,
+    connectedCount: 1,
+    companions: [{ name: 'iPhone 17', connected: true, recordingState: 'ready', channels: 2, stereoActive: true, levelLeft: 0.2, levelRight: 0.2 }]
+  });
+  assert.equal(ui.el('ipadRoomMicBtn').classList.contains('paired'), true);
+  assert.match(ui.el('ipadRoomMicLabel').textContent, /iPhone 17 \(4ch\)/);
+
+  // Start recording -> dual L/R stereo meters render in recording bar
+  await ui.el('ipadRecordBtn').click();
+  await ui.flushMicrotasks();
+  assert.equal(ui.el('recordingBar').hidden, false);
+  assert.equal(ui.el('recordingStereoMeters').hidden, false);
+  assert.equal(ui.el('recordingMeterLeftFill').style.width, '50%');
+  assert.equal(ui.el('recordingMeterRightFill').style.width, '30%');
+  assert.equal(ui.el('recordingModeBadge').textContent, 'Stereo 2ch');
+
+  // Stop recording -> creates 2 sync-locked iPad L/R speaker tracks immediately
+  await ui.el('recordingStopBtn').click();
+  await ui.flushMicrotasks();
+  assert.equal(ui.read('project.mode'), 'multispeaker');
+  assert.equal(ui.read('project.sync.locked'), true);
+  assert.equal(ui.read('project.tracks.filter(t => t.role === "speaker").length'), 2);
+  assert.deepEqual(ui.read('project.tracks.filter(t => t.role === "speaker").map(t => t.name)'), ['iPad (Left)', 'iPad (Right)']);
+
+  // Paired iPhone companion WAV arrives & aligns -> adds Tracks 3 & 4 synced with driftPpm!
+  ui.window.nativeEvent('companionRecordingReady', {
+    takeId: 'take-4ch-1',
+    peerName: 'iPhone 17',
+    anchorSourceIds: ['ipad_l', 'ipad_r'],
+    anchorSyncOffset: 0,
+    companionSyncOffset: 0.4,
+    rawOffset: 0.4,
+    confidence: 8.5,
+    driftPpm: -22.4,
+    driftCorrected: true,
+    sources: [
+      { id: 'iphone_l', name: 'iPhone 17 (Left)', path: '/ipad/LocalMedia/sync-room-4ch/iphone_synced.wav', channelIndex: 0, channels: 1, sourceChannels: 2, duration: 11.6, peaks: [...mkPeaks(580, 0.04), ...mkPeaks(580, 0.72)] },
+      { id: 'iphone_r', name: 'iPhone 17 (Right)', path: '/ipad/LocalMedia/sync-room-4ch/iphone_synced.wav', channelIndex: 1, channels: 1, sourceChannels: 2, duration: 11.6, peaks: [...mkPeaks(580, 0.04), ...mkPeaks(580, 0.14)] }
+    ]
+  });
+  await ui.flushMicrotasks();
+
+  const speakerTracks = ui.read('project.tracks.filter(t => t.role === "speaker")');
+  assert.equal(speakerTracks.length, 4, 'Must have 4 synced room speaker tracks (iPad L/R + iPhone L/R)');
+  assert.equal(ui.read('project.sync.method'), 'room');
+  assert.equal(speakerTracks[2].syncOffset, 0.4);
+  assert.equal(speakerTracks[3].syncOffset, 0.4);
+  assert.equal(speakerTracks[2].driftPpm, -22.4);
+
+  // Verify 4-track mic bleed suppression works cleanly across all 4 room tracks
+  const bleedRes = core.suppressMicBleed(ui.read('project'), { minMarginDb: 10, guardSec: 0.15 });
+  assert.ok(bleedRes.count > 0, 'Mic bleed suppression must suppress secondary far-mic bleed across the 4 room tracks');
+});

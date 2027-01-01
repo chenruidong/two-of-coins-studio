@@ -3,6 +3,22 @@ import AVFoundation
 
 @main
 enum AudioSyncTests {
+    static func writeStereoWav(url: URL, sampleRate: Int, left: [Float], right: [Float]) throws {
+        let frames = min(left.count, right.count)
+        let byteCount = frames * 2 * 2
+        var data = AudioEngine.wavHeader(dataSize: UInt32(byteCount), sampleRate: UInt32(sampleRate), channels: 2)
+        data.reserveCapacity(44 + byteCount)
+        for i in 0..<frames {
+            let lClamped = max(-1.0, min(1.0, left[i]))
+            let rClamped = max(-1.0, min(1.0, right[i]))
+            var l16 = Int16((lClamped * 32_767.0).rounded()).littleEndian
+            var r16 = Int16((rClamped * 32_767.0).rounded()).littleEndian
+            withUnsafeBytes(of: &l16) { data.append(contentsOf: $0) }
+            withUnsafeBytes(of: &r16) { data.append(contentsOf: $0) }
+        }
+        try data.write(to: url, options: .atomic)
+    }
+
     static func writeWav(url: URL, sampleRate: Int, samples: [Float]) throws {
         let byteCount = samples.count * 2
         var data = AudioEngine.wavHeader(dataSize: UInt32(byteCount), sampleRate: UInt32(sampleRate), channels: 1)
@@ -308,6 +324,78 @@ enum AudioSyncTests {
             throw StudioError.message("Auto-sync 2-speaker clap offset mismatch: \(a2_1 - a2_0) != 3.5")
         }
 
-        print("PASS: 2-speaker & 3-speaker clap sync (<5ms), single-track Zoom replacement sync (<15ms), Zoom AAC reference correlation (<15ms), and auto-sync Zoom acoustic/filename detection + clap fallback.")
+        // 7. Test 2-device 4-channel room stereo sync + streaming PCM clock-drift compensation
+        //    Synthesize a 60s room recording on iPad (2ch stereo) and iPhone (2ch stereo) where
+        //    iPhone starts 1.25s later AND runs +350 ppm faster (driftPpm ~ -350 ppm, ~21 ms drift over 60s).
+        let roomSR = 48_000
+        let roomDur = 60.0
+        let roomFrames = Int(roomDur * Double(roomSR))
+        var roomMono = [Float](repeating: 0, count: roomFrames)
+        for k in 0..<14 {
+            let t = 2.0 + Double(k) * 4.0
+            addSpeechBurst(to: &roomMono, start: t, duration: 2.3, freq: 210.0 + Double((k % 5) * 35), sampleRate: roomSR, seedInit: UInt64(5000 + k * 77))
+        }
+        let ipadL = roomMono
+        let ipadR = roomMono.map { $0 * 0.72 }
+        let ipadStereoURL = dir.appendingPathComponent("ipad_room_stereo.wav")
+        try writeStereoWav(url: ipadStereoURL, sampleRate: roomSR, left: ipadL, right: ipadR)
+
+        // Companion iPhone starts at anchor t = 1.25s and its clock runs faster by +350 ppm:
+        // t_anchor = 1.25 + t_phone * (1 - 350e-6)
+        let phoneStartOffset = 1.25
+        let trueSlope = -350.0e-6
+        let phoneFrames = Int(57.5 * Double(roomSR))
+        var phoneL = [Float](repeating: 0, count: phoneFrames)
+        var phoneR = [Float](repeating: 0, count: phoneFrames)
+        for i in 0..<phoneFrames {
+            let tPhone = Double(i) / Double(roomSR)
+            let tAnchor = phoneStartOffset + tPhone * (1.0 + trueSlope)
+            let fPos = tAnchor * Double(roomSR)
+            let idx = Int(floor(fPos))
+            if idx >= 0 && idx + 1 < roomFrames {
+                let frac = Float(fPos - Double(idx))
+                let s = roomMono[idx] * (1.0 - frac) + roomMono[idx + 1] * frac
+                phoneL[i] = s * 0.65
+                phoneR[i] = s * 0.85
+            }
+        }
+        let iphoneStereoURL = dir.appendingPathComponent("iphone_room_stereo.wav")
+        try writeStereoWav(url: iphoneStereoURL, sampleRate: roomSR, left: phoneL, right: phoneR)
+
+        let driftCorrectedURL = dir.appendingPathComponent("iphone_room_stereo_synced.wav")
+        let roomAlign = try AudioSync.alignRoomDevicePair(
+            anchorURL: ipadStereoURL,
+            companionURL: iphoneStereoURL,
+            driftCorrectedOutputURL: driftCorrectedURL
+        )
+        guard roomAlign.driftCorrected else {
+            throw StudioError.message("Room sync should apply PCM drift correction for 350 ppm / ~20 ms drift (got driftPpm=\(String(describing: roomAlign.driftPpm)), driftSec=\(String(describing: roomAlign.driftSeconds)))")
+        }
+        guard let measuredPpm = roomAlign.driftPpm, abs(measuredPpm - (-350.0)) < 25.0 else {
+            throw StudioError.message("Room sync measured driftPpm out of tolerance: \(String(describing: roomAlign.driftPpm)) != -350")
+        }
+        guard abs(roomAlign.rawOffset - phoneStartOffset) < 0.008 else {
+            throw StudioError.message("Room sync t=0 intercept offset mismatch: \(roomAlign.rawOffset) != \(phoneStartOffset)")
+        }
+        // Verify resampled companion WAV preserved 2 stereo channels and eliminated clock drift!
+        let splitSynced = try AudioEngine.inspectSplitStereo(url: driftCorrectedURL)
+        guard splitSynced.count == 2 else {
+            throw StudioError.message("Drift-compensated companion WAV must preserve 2 stereo channels")
+        }
+        let verifyAlign = try AudioSync.alignRoomDevicePair(
+            anchorURL: ipadStereoURL,
+            companionURL: driftCorrectedURL,
+            driftCorrectedOutputURL: nil
+        )
+        guard abs(verifyAlign.rawOffset - phoneStartOffset) < 0.005 else {
+            throw StudioError.message("Post-resampling residual offset mismatch: \(verifyAlign.rawOffset) != \(phoneStartOffset)")
+        }
+        if let residualPpm = verifyAlign.driftPpm {
+            guard abs(residualPpm) < 25.0 else {
+                throw StudioError.message("Post-resampling residual drift should be near zero, got \(residualPpm) ppm")
+            }
+        }
+
+        print("PASS: 2-speaker & 3-speaker clap sync (<5ms), single-track Zoom replacement sync (<15ms), Zoom AAC reference correlation (<15ms), auto-sync Zoom acoustic/filename detection + clap fallback, and 2-device 4-channel room stereo sync with streaming PCM clock-drift compensation.")
     }
 }

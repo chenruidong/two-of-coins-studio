@@ -25,8 +25,11 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
     private var webView: WKWebView!
     private let audio = AudioEngine()
     private let recorder = iPadAudioRecorder()
+    private let roomMicSession = RoomMicSessionManager(role: .host)
     private let transcriber = TinyASRTranscriber()
     private let cloudWatcher = CloudProjectWatcher()
+    private var activeRecordingTakeId: String?
+    private var lastHostRecordingByTakeId: [String: (fileURL: URL, projectKey: String, sourceIds: [String])] = [:]
     private var resourceDirectory: URL!
     private var projectURL: URL?
     private var projectDirectoryURL: URL?
@@ -102,6 +105,18 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
         transcriber.eventHandler = { [weak self] name, value in self?.emit(name, value) }
         cloudWatcher.onRemoteChange = { [weak self] info in self?.emit("cloudSyncUpdate", info) }
         cloudWatcher.onConflict = { [weak self] conflicts in self?.emit("cloudSyncConflict", ["conflicts": conflicts]) }
+        roomMicSession.onStatusChanged = { [weak self] status in
+            self?.emit("roomMicStatus", status)
+        }
+        roomMicSession.onReceivedCompanionAudio = { [weak self] peerName, takeId, channels, fileName, stagedURL in
+            self?.handleReceivedCompanionAudio(
+                peerName: peerName,
+                takeId: takeId,
+                channels: channels,
+                fileName: fileName,
+                stagedURL: stagedURL
+            )
+        }
 
         // Resolve iCloud container off the main thread at startup, materialize projects/,
         // and promote any devicectl-preloaded project into iCloud + mark local vault excluded from backup.
@@ -141,6 +156,7 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
 
     deinit {
         if recorder.isActive { _ = recorder.cancel() }
+        roomMicSession.stopAll()
         cloudWatcher.stop()
         activeProjectSecurityScopedURL?.stopAccessingSecurityScopedResource()
         activeProjectSecurityScopedURL = nil
@@ -381,12 +397,24 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
             case "startRecording":
                 startRecording(id: id, payload: payload)
             case "pauseRecording":
-                resolve(id: id, result: try recorder.pause())
+                let res = try recorder.pause()
+                if let takeId = activeRecordingTakeId {
+                    roomMicSession.sendHostCommand("pause", takeId: takeId)
+                }
+                resolve(id: id, result: res)
             case "resumeRecording":
-                resolve(id: id, result: try recorder.resume())
+                let res = try recorder.resume()
+                if let takeId = activeRecordingTakeId {
+                    roomMicSession.sendHostCommand("resume", takeId: takeId)
+                }
+                resolve(id: id, result: res)
             case "stopRecording":
                 stopRecording(id: id)
             case "cancelRecording":
+                if let takeId = activeRecordingTakeId {
+                    roomMicSession.sendHostCommand("cancel", takeId: takeId)
+                    activeRecordingTakeId = nil
+                }
                 if recorder.isActive {
                     let res = recorder.cancel()
                     pendingOperations = max(0, pendingOperations - 1)
@@ -394,6 +422,15 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
                 } else {
                     resolve(id: id, result: ["cancelled": true])
                 }
+            case "roomMicStatus":
+                resolve(id: id, result: roomMicSession.hostStatusDictionary())
+            case "startRoomMicPairing":
+                roomMicSession.startDiscovery()
+                resolve(id: id, result: roomMicSession.hostStatusDictionary())
+            case "stopRoomMicPairing":
+                let disconnect = (payload["disconnect"] as? Bool) ?? false
+                roomMicSession.stopDiscovery(disconnect: disconnect)
+                resolve(id: id, result: roomMicSession.hostStatusDictionary())
             case "exportAudio": exportAudio(id: id, payload: payload)
             case "exportSubtitles": exportSubtitles(id: id, payload: payload)
             case "ensureProjectDir": ensureProjectDir(id: id, payload: payload)
@@ -464,6 +501,7 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
                 dirty = nextDirty
                 resolve(id: id, result: [:])
             case "appInfo":
+                let roomMicSnapshot = roomMicSession.hostStatusDictionary()
                 DispatchQueue.global(qos: .userInitiated).async {
                     let cloudRoot = CloudSyncManager.resolveCloudRoot()
                     self.resolve(id: id, result: [
@@ -478,10 +516,13 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
                             "transcriptionMode": "draft",
                             "speechDetection": SpeechDetector.isAvailable(),
                             "recording": true,
+                            "stereoRecording": true,
+                            "roomMicPairing": true,
                             "cloudSync": true,
                             "localAudioVault": true,
                             "exportSourceCopies": false
                         ],
+                        "roomMic": roomMicSnapshot,
                         "cloudRoot": cloudRoot.dictionary
                     ])
                 }
@@ -735,6 +776,10 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
         _ = audio.pause()
         let preferredProject = (payload["projectName"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "new_project"
         let preferredTakeName = payload["name"] as? String
+        let modeStr = (payload["captureMode"] as? String)?.lowercased() ?? "stereo"
+        let captureMode: iPadAudioRecorder.CaptureMode = (modeStr == "mono") ? .mono : .stereo
+        let includeCompanion = (payload["includeCompanion"] as? Bool) ?? true
+        let takeId = UUID().uuidString
         do {
             if projectDirectoryURL == nil {
                 let dir = try createDefaultProjectDirectory(preferredName: preferredProject)
@@ -743,18 +788,43 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
             }
             let pKey = activeProjectKey(preferredName: preferredProject)
             pendingOperations += 1
-            recorder.start(projectKey: pKey, preferredName: preferredTakeName) { [weak self] result, error in
+            activeRecordingTakeId = takeId
+            let hostStem = preferredTakeName ?? "\(CloudSyncManager.deviceName) \(Self.takeTimestamp())"
+            recorder.start(
+                projectKey: pKey,
+                preferredName: hostStem,
+                captureMode: captureMode,
+                splitStereoOnStop: true
+            ) { [weak self] result, error in
                 guard let self else { return }
                 if let error {
+                    self.activeRecordingTakeId = nil
                     self.pendingOperations = max(0, self.pendingOperations - 1)
                     self.resolve(id: id, error: error)
                 } else {
-                    self.resolve(id: id, result: result)
+                    if includeCompanion && self.roomMicSession.hasConnectedCompanion {
+                        self.roomMicSession.sendHostCommand("start", takeId: takeId, extra: [
+                            "stereo": captureMode == .stereo,
+                            "takeName": "iPhone \(Self.takeTimestamp())"
+                        ])
+                    }
+                    var enriched = result ?? [:]
+                    enriched["takeId"] = takeId
+                    enriched["companionLinked"] = includeCompanion && self.roomMicSession.hasConnectedCompanion
+                    self.resolve(id: id, result: enriched)
                 }
             }
         } catch {
+            activeRecordingTakeId = nil
             resolve(id: id, error: error)
         }
+    }
+
+    private static func takeTimestamp() -> String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyy-MM-dd HH-mm-ss"
+        return fmt.string(from: Date())
     }
 
     private func stopRecording(id: Any) {
@@ -762,10 +832,135 @@ final class StudioiPadViewController: UIViewController, WKScriptMessageHandler, 
             resolve(id: id, error: StudioError.message("No recording is in progress."))
             return
         }
+        let takeId = activeRecordingTakeId ?? UUID().uuidString
+        let waitingForCompanion = roomMicSession.hasConnectedCompanion
+        if waitingForCompanion {
+            roomMicSession.sendHostCommand("stop", takeId: takeId)
+        }
+        activeRecordingTakeId = nil
         recorder.stop { [weak self] result, error in
             guard let self else { return }
             self.pendingOperations = max(0, self.pendingOperations - 1)
-            self.resolve(id: id, result: result, error: error)
+            if var res = result {
+                res["takeId"] = takeId
+                res["awaitingCompanion"] = waitingForCompanion
+                if let fileStr = res["fileURL"] as? String,
+                   let pKey = res["projectKey"] as? String {
+                    let sids = ((res["sources"] as? [[String: Any]]) ?? []).compactMap { $0["id"] as? String }
+                    self.lastHostRecordingByTakeId[takeId] = (
+                        fileURL: URL(fileURLWithPath: fileStr),
+                        projectKey: pKey,
+                        sourceIds: sids
+                    )
+                }
+                self.resolve(id: id, result: res, error: nil)
+            } else {
+                self.resolve(id: id, result: nil, error: error)
+            }
+        }
+    }
+
+    private func handleReceivedCompanionAudio(
+        peerName: String,
+        takeId: String,
+        channels: Int,
+        fileName: String,
+        stagedURL: URL
+    ) {
+        let hostTake = lastHostRecordingByTakeId[takeId]
+        let pKey = hostTake?.projectKey ?? activeProjectKey()
+        let anchorURL = hostTake?.fileURL
+        let anchorSourceIds = hostTake?.sourceIds ?? []
+        pendingOperations += 1
+        emit("roomMicSyncProgress", [
+            "peerName": peerName,
+            "message": StudioLanguage.text("Syncing \(peerName) stereo tracks…"),
+            "progress": 0.1
+        ])
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            defer {
+                try? FileManager.default.removeItem(at: stagedURL)
+                DispatchQueue.main.async { self?.pendingOperations = max(0, (self?.pendingOperations ?? 1) - 1) }
+            }
+            do {
+                let rawLocalURL = try LocalMediaVault.copyImportedAudioToLocalVault(url: stagedURL, projectKey: pKey)
+                var finalURL = rawLocalURL
+                var anchorSyncOffset = 0.0
+                var companionSyncOffset = 0.0
+                var rawOffset = 0.0
+                var confidence = 0.0
+                var driftPpm: Double? = nil
+                var driftSeconds: Double? = nil
+                var driftCorrected = false
+
+                if let anchorURL, FileManager.default.fileExists(atPath: anchorURL.path) {
+                    let driftOutURL = LocalMediaVault.projectMediaDirectory(for: pKey)
+                        .appendingPathComponent(rawLocalURL.deletingPathExtension().lastPathComponent + "_synced.wav")
+                    let alignment = try AudioSync.alignRoomDevicePair(
+                        anchorURL: anchorURL,
+                        companionURL: rawLocalURL,
+                        driftCorrectedOutputURL: driftOutURL
+                    ) { msg, prog in
+                        self?.emit("roomMicSyncProgress", [
+                            "peerName": peerName,
+                            "message": msg,
+                            "progress": 0.1 + 0.7 * prog
+                        ])
+                    }
+                    finalURL = alignment.alignedCompanionURL
+                    anchorSyncOffset = alignment.anchorSyncOffset
+                    companionSyncOffset = alignment.companionSyncOffset
+                    rawOffset = alignment.rawOffset
+                    confidence = alignment.confidence
+                    driftPpm = alignment.driftPpm
+                    driftSeconds = alignment.driftSeconds
+                    driftCorrected = alignment.driftCorrected
+                }
+
+                let displayBase = "\(peerName) · \(rawLocalURL.deletingPathExtension().lastPathComponent)"
+                var sources: [[String: Any]]
+                if channels >= 2, let pair = try? AudioEngine.inspectSplitStereo(url: finalURL, displayName: displayBase, progress: { p in
+                    self?.emit("roomMicSyncProgress", [
+                        "peerName": peerName,
+                        "message": StudioLanguage.text("Inspecting \(peerName) stereo channels…"),
+                        "progress": 0.8 + 0.2 * p
+                    ])
+                }) {
+                    sources = pair
+                } else {
+                    var single = try AudioEngine.inspect(url: finalURL)
+                    single["name"] = displayBase
+                    sources = [single]
+                }
+
+                for i in sources.indices {
+                    if let sid = sources[i]["id"] as? String {
+                        try? LocalMediaVault.recordLocalSource(sourceId: sid, localURL: finalURL, projectKey: pKey)
+                    }
+                    sources[i]["localCopyCached"] = true
+                    sources[i]["recordedOnDevice"] = peerName
+                }
+
+                var payload: [String: Any] = [
+                    "takeId": takeId,
+                    "peerName": peerName,
+                    "projectKey": pKey,
+                    "sources": sources,
+                    "anchorSourceIds": anchorSourceIds,
+                    "anchorSyncOffset": anchorSyncOffset,
+                    "companionSyncOffset": companionSyncOffset,
+                    "rawOffset": rawOffset,
+                    "confidence": confidence,
+                    "driftCorrected": driftCorrected,
+                    "channels": sources.count
+                ]
+                if let ppm = driftPpm { payload["driftPpm"] = ppm }
+                if let ds = driftSeconds { payload["driftSeconds"] = ds }
+
+                self?.emit("companionRecordingReady", payload)
+            } catch {
+                self?.emit("error", ["message": "Could not sync \(peerName) recording: \(error.localizedDescription)"])
+            }
         }
     }
 

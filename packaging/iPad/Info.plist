@@ -44,7 +44,14 @@
         <string>audio</string>
     </array>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Two Of Coins Studio uses the microphone to record podcast audio directly into your episode.</string>
+    <string>Two Of Coins Studio uses the microphone to record stereo podcast audio directly into your episode.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Two Of Coins Studio connects your iPad and iPhone over local Wi-Fi to record synced 4-track stereo room audio together.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_twocoins-mic._tcp</string>
+        <string>_twocoins-mic._udp</string>
+    </array>
     <key>UIApplicationSceneManifest</key>
     <dict>
         <key>UIApplicationSupportsMultipleScenes</key>
@@ -62,6 +69,12 @@
             </array>
         </dict>
     </dict>
+    <key>UISupportedInterfaceOrientations</key>
+    <array>
+        <string>UIInterfaceOrientationPortrait</string>
+        <string>UIInterfaceOrientationLandscapeLeft</string>
+        <string>UIInterfaceOrientationLandscapeRight</string>
+    </array>
     <key>UISupportedInterfaceOrientations~ipad</key>
     <array>
         <string>UIInterfaceOrientationLandscapeLeft</string>

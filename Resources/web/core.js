@@ -4318,7 +4318,7 @@
     }
     if(p.sync!==undefined){
       if(!p.sync||typeof p.sync!=='object'||typeof p.sync.locked!=='boolean')throw Error('Invalid sync configuration.');
-      if(p.sync.method!==undefined&&!['clap','zoom','manual','aligned'].includes(p.sync.method))throw Error('Invalid sync method.');
+      if(p.sync.method!==undefined&&!['clap','zoom','manual','aligned','room'].includes(p.sync.method))throw Error('Invalid sync method.');
       if(p.sync.collapsedRanges!==undefined){
         if(!Array.isArray(p.sync.collapsedRanges)||p.sync.collapsedRanges.length>10000)throw Error('Invalid collapsed sync ranges.');
         let prev=-Infinity;

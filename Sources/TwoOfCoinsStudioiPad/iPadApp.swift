@@ -33,15 +33,19 @@ final class StudioiPadSceneDelegate: UIResponder, UIWindowSceneDelegate {
         guard let windowScene = scene as? UIWindowScene else { return }
         CloudSyncManager.warmDeviceNameOnMainThread()
         let window = UIWindow(windowScene: windowScene)
-        let controller = StudioiPadViewController()
-        if let firstURL = connectionOptions.urlContexts.first?.url {
-            controller.enqueueExternalURL(firstURL)
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            window.rootViewController = iPhoneCompanionViewController()
+        } else {
+            let controller = StudioiPadViewController()
+            if let firstURL = connectionOptions.urlContexts.first?.url {
+                controller.enqueueExternalURL(firstURL)
+            }
+            window.rootViewController = controller
+            self.rootController = controller
         }
-        window.rootViewController = controller
         window.backgroundColor = UIColor(red: 0.125, green: 0.133, blue: 0.141, alpha: 1)
         window.makeKeyAndVisible()
         self.window = window
-        self.rootController = controller
     }
 
     func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
